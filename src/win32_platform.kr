@@ -567,10 +567,16 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
             win_push_ev(xw, 1, 0xFF50, mod, 0) // Home
         } else if vk == 0x23 {
             win_push_ev(xw, 1, 0xFF57, mod, 0) // End
+        } else if vk == 0x21 {
+            win_push_ev(xw, 1, 0xFF55, mod, 0) // PageUp
+        } else if vk == 0x22 {
+            win_push_ev(xw, 1, 0xFF56, mod, 0) // PageDown
         } else if vk == 0x2E {
             win_push_ev(xw, 1, 0xFFFF, mod, 0) // Delete
         } else if vk == 0x71 {
             win_push_ev(xw, 1, 0xFFBF, mod, 0) // F2
+        } else if vk == 0x72 {
+            win_push_ev(xw, 1, 0xFFC0, mod, 0) // F3
         } else if vk == 0x77 {
             win_push_ev(xw, 1, 0xFFC5, mod, 0) // F8
         } else if vk == 0x7B {
@@ -581,6 +587,7 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
             else if vk == 0x30 || vk == 0x60 { win_push_ev(xw, 1, 48, mod, 0) } // Ctrl+0 / Ctrl+Num0
             else if vk == 0xBF { win_push_ev(xw, 1, 47, mod, 0) }               // Ctrl+/
             else if vk == 0x08 { win_push_ev(xw, 1, 8, mod, 0) }                // Ctrl+Backspace
+            else if vk == 0x20 { win_push_ev(xw, 1, 32, mod, 0) }               // Ctrl+Space
         }
         return 0
     }

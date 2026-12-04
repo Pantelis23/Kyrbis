@@ -68,6 +68,20 @@ static u64 g_diag_fnames = 0 // 32 * 128B
 static u64 g_diag_lines  = 0 // 32 * 8B
 static u64 g_diag_sev    = 0 // 32 * 8B (1=error, 2=warning)
 
+// Persistent find query (F3 / Shift+F3 + live match highlighting)
+static u64 g_find_buf    = 0 // 128B
+static u64 g_find_len    = 0
+
+// Inline Autocomplete popup (Ctrl+Space)
+static u64 g_ac_open       = 0
+static u64 g_ac_cnt        = 0
+static i64 g_ac_sel        = 0
+static u64 g_ac_prefix_len = 0
+static u64 g_ac_items      = 0 // 12 * 64B
+static i64 g_cur_scr_x     = 0
+static i64 g_cur_scr_y     = 0
+static i64 g_ed_tot_lines  = 1
+
 // Compile & Run status / Console output
 static u64 g_run_busy   = 0
 static u64 g_run_state  = 0 // 0=ready, 1=compiling, 2=ok, 3=compile_err, 4=runtime_err
@@ -505,6 +519,8 @@ fn ide_core_init(u64 is_mobile) {
         g_diag_fnames    = ide_mem_alloc(32 * 128)
         g_diag_lines     = ide_mem_alloc(32 * 8)
         g_diag_sev       = ide_mem_alloc(32 * 8)
+        g_find_buf       = ide_mem_alloc(128)
+        g_ac_items       = ide_mem_alloc(12 * 64)
         g_err_fname      = ide_mem_alloc(128)
         g_clip_buf       = ide_mem_alloc(524288)
         g_undo_pool      = ide_mem_alloc(16 * 524288)
@@ -525,6 +541,28 @@ fn ide_proj_add(u64 fname) {
     if g_proj_cnt >= 128 || g_proj_pool == 0 { return }
     ic_strcpy(g_proj_pool + g_proj_cnt * 128, fname, 124)
     g_proj_cnt = g_proj_cnt + 1
+}
+
+fn ic_ends_with(u64 nm, u64 nl, u64 suf) -> u64 {
+    u64 sl = ic_strlen(suf)
+    if nl < sl { return 0 }
+    u64 i = 0
+    while i < sl {
+        if load8(nm + (nl - sl) + i) != load8(suf + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn ic_is_proj_file(u64 nm, u64 nl) -> u64 {
+    if nl == 0 { return 0 }
+    if ic_streq(nm, "Makefile") != 0 || ic_streq(nm, "LICENSE") != 0 { return 1 }
+    if ic_ends_with(nm, nl, ".kr") != 0 || ic_ends_with(nm, nl, ".md") != 0 { return 1 }
+    if ic_ends_with(nm, nl, ".sh") != 0 || ic_ends_with(nm, nl, ".txt") != 0 { return 1 }
+    if ic_ends_with(nm, nl, ".json") != 0 || ic_ends_with(nm, nl, ".toml") != 0 { return 1 }
+    if ic_ends_with(nm, nl, ".yml") != 0 || ic_ends_with(nm, nl, ".yaml") != 0 { return 1 }
+    if ic_ends_with(nm, nl, ".c") != 0 || ic_ends_with(nm, nl, ".h") != 0 { return 1 }
+    return 0
 }
 
 // ---- Parse All Compiler Diagnostics (Errors + Warnings) from Console Output ----
@@ -1202,35 +1240,10 @@ fn ic_prompt_submit() {
         ic_strcpy(g_status_msg, "CREATED ", 150)
         ic_strcat(g_status_msg, 8, g_prompt_buf, 150)
     } else if mode == 3 {
-        // Find next occurrence of g_prompt_buf in active tab
-        u64 buf = tab_buf(g_tab_cur)
-        u64 len = tab_len(g_tab_cur)
-        u64 start = tab_cur(g_tab_cur) + 1
-        if start >= len { start = 0 }
-        u64 pass = 0
-        while pass < 2 {
-            u64 p = start
-            u64 end = len
-            if pass == 1 { p = 0; end = start }
-            while p + g_prompt_len <= end {
-                u64 ok = 1
-                u64 k = 0
-                while k < g_prompt_len {
-                    if load8(buf + p + k) != load8(g_prompt_buf + k) { ok = 0; break }
-                    k = k + 1
-                }
-                if ok != 0 {
-                    tab_set_sel(g_tab_cur, p)
-                    tab_set_cur(g_tab_cur, p + g_prompt_len)
-                    ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
-                    ic_strcpy(g_status_msg, "MATCH FOUND", 150)
-                    return
-                }
-                p = p + 1
-            }
-            pass = pass + 1
-        }
-        ic_strcpy(g_status_msg, "NO MATCH FOUND", 150)
+        // Find next occurrence of g_prompt_buf in active tab and persist for F3/Shift+F3
+        ic_strcpy(g_find_buf, g_prompt_buf, 124)
+        g_find_len = g_prompt_len
+        ic_find_step(1)
     } else if mode == 4 {
         // Open project directory
         ic_strcpy(g_req_dir_path, g_prompt_buf, 250)
@@ -1309,6 +1322,176 @@ fn ic_prompt_submit() {
     } else if mode == 7 {
         // Project-Wide Search (Ctrl+Shift+F)
         ic_search_project(g_prompt_buf, g_prompt_len)
+    }
+}
+
+fn ic_find_step(i64 dir) {
+    if g_find_len == 0 {
+        ic_prompt_open(3, "")
+        return
+    }
+    u64 buf = tab_buf(g_tab_cur)
+    u64 len = tab_len(g_tab_cur)
+    if len < g_find_len {
+        ic_strcpy(g_status_msg, "NO MATCH FOUND", 150)
+        return
+    }
+    if dir >= 0 {
+        u64 start = tab_cur(g_tab_cur) + 1
+        if start >= len { start = 0 }
+        u64 pass = 0
+        while pass < 2 {
+            u64 p = start
+            u64 end = len
+            if pass == 1 { p = 0; end = start }
+            while p + g_find_len <= end {
+                u64 ok = 1; u64 k = 0
+                while k < g_find_len {
+                    if load8(buf + p + k) != load8(g_find_buf + k) { ok = 0; break }
+                    k = k + 1
+                }
+                if ok != 0 {
+                    tab_set_sel(g_tab_cur, p)
+                    tab_set_cur(g_tab_cur, p + g_find_len)
+                    ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+                    ic_strcpy(g_status_msg, "MATCH FOUND", 150)
+                    return
+                }
+                p = p + 1
+            }
+            pass = pass + 1
+        }
+    } else {
+        i64 cur = tab_cur(g_tab_cur)
+        i64 anc = tab_sel(g_tab_cur)
+        if anc >= 0 && anc < cur { cur = anc }
+        i64 start = cur - 1
+        if start > len - g_find_len { start = len - g_find_len }
+        u64 pass = 0
+        while pass < 2 {
+            i64 p = start
+            i64 lim = 0
+            if pass == 1 { p = len - g_find_len; lim = start + 1 }
+            while p >= lim && p >= 0 {
+                u64 ok = 1; u64 k = 0
+                while k < g_find_len {
+                    if load8(buf + p + k) != load8(g_find_buf + k) { ok = 0; break }
+                    k = k + 1
+                }
+                if ok != 0 {
+                    tab_set_sel(g_tab_cur, p)
+                    tab_set_cur(g_tab_cur, p + g_find_len)
+                    ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+                    ic_strcpy(g_status_msg, "PREV MATCH", 150)
+                    return
+                }
+                p = p - 1
+            }
+            pass = pass + 1
+        }
+    }
+    ic_strcpy(g_status_msg, "NO MATCH FOUND", 150)
+}
+
+// ---- Inline Autocomplete (Ctrl+Space) ----
+
+fn ic_ac_add(u64 word, u64 wlen, u64 pfx, u64 plen) {
+    if g_ac_cnt >= 12 || wlen == 0 || wlen >= 60 { return }
+    if wlen <= plen { return }
+    // Prefix match (case-insensitive)
+    u64 k = 0
+    while k < plen {
+        if ic_tolower(load8(word + k)) != ic_tolower(load8(pfx + k)) { return }
+        k = k + 1
+    }
+    // Deduplicate
+    u64 i = 0
+    while i < g_ac_cnt {
+        u64 ex = g_ac_items + i * 64
+        if ic_strlen(ex) == wlen {
+            u64 eq = 1; u64 j = 0
+            while j < wlen {
+                if load8(ex + j) != load8(word + j) { eq = 0; break }
+                j = j + 1
+            }
+            if eq != 0 { return }
+        }
+        i = i + 1
+    }
+    u64 dst = g_ac_items + g_ac_cnt * 64
+    ic_memcpy(dst, word, wlen)
+    store8(dst + wlen, 0)
+    g_ac_cnt = g_ac_cnt + 1
+}
+
+fn ic_ac_open() {
+    u64 buf = tab_buf(g_tab_cur)
+    u64 cur = tab_cur(g_tab_cur)
+    u64 ps = cur
+    while ps > 0 && ic_is_word_ch(load8(buf + ps - 1)) != 0 { ps = ps - 1 }
+    u64 plen = cur - ps
+    if plen > 50 { plen = 50 }
+    u8[64] pfx
+    if plen > 0 { ic_memcpy(pfx, buf + ps, plen) }
+    store8(pfx + plen, 0)
+
+    g_ac_cnt = 0
+    g_ac_sel = 0
+    g_ac_prefix_len = plen
+
+    // 1. Scan active tab + other open tabs for identifiers
+    u64 ti = 0
+    while ti < g_tab_cnt && g_ac_cnt < 12 {
+        u64 idx = (g_tab_cur + ti) % g_tab_cnt
+        u64 tb = tab_buf(idx)
+        u64 tl = tab_len(idx)
+        u64 p = 0
+        while p < tl && g_ac_cnt < 12 {
+            u64 c = load8(tb + p)
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+                u64 ws = p
+                while p < tl && ic_is_word_ch(load8(tb + p)) != 0 { p = p + 1 }
+                u64 wl = p - ws
+                if wl >= 2 && wl < 60 && !(idx == g_tab_cur && ws == ps && p == cur) {
+                    ic_ac_add(tb + ws, wl, pfx, plen)
+                }
+            } else {
+                p = p + 1
+            }
+        }
+        ti = ti + 1
+    }
+
+    // 2. KernRift keywords & builtins
+    u64[18] kws
+    store64(kws + 0,   "return");      store64(kws + 8,   "while")
+    store64(kws + 16,  "struct");      store64(kws + 24,  "static")
+    store64(kws + 32,  "import");      store64(kws + 40,  "extern")
+    store64(kws + 48,  "continue");    store64(kws + 56,  "break")
+    store64(kws + 64,  "println");     store64(kws + 72,  "println_str")
+    store64(kws + 80,  "print_str");   store64(kws + 88,  "alloc")
+    store64(kws + 96,  "dealloc");     store64(kws + 104, "load64")
+    store64(kws + 112, "store64");     store64(kws + 120, "load8")
+    store64(kws + 128, "store8");      store64(kws + 136, "time_ns")
+    u64 ki = 0
+    while ki < 18 && g_ac_cnt < 12 {
+        u64 kw = load64(kws + ki * 8)
+        ic_ac_add(kw, ic_strlen(kw), pfx, plen)
+        ki = ki + 1
+    }
+
+    if g_ac_cnt > 0 { g_ac_open = 1 } else { g_ac_open = 0 }
+}
+
+fn ic_ac_accept() {
+    if g_ac_open == 0 || g_ac_cnt == 0 { g_ac_open = 0; return }
+    u64 item = g_ac_items + g_ac_sel * 64
+    u64 ilen = ic_strlen(item)
+    g_ac_open = 0
+    if ilen > g_ac_prefix_len {
+        ic_undo_push()
+        u64 k = g_ac_prefix_len
+        while k < ilen { ic_insert_char_raw(load8(item + k)); k = k + 1 }
     }
 }
 
@@ -1661,6 +1844,8 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
 
     if ch == 27 {
         g_files_ui = 0
+        g_ac_open = 0
+        g_find_len = 0
         tab_set_sel(g_tab_cur, 0 - 1)
         return
     }
@@ -1676,6 +1861,34 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
         if shift != 0 { ic_jump_diag(0 - 1) } else { ic_jump_diag(1) }
         return
     }
+    if ch == 267 {
+        if shift != 0 { ic_find_step(0 - 1) } else { ic_find_step(1) }
+        return
+    }
+
+    // Inline Autocomplete popup navigation/accept
+    if g_ac_open != 0 {
+        if ch == 256 { if g_ac_sel > 0 { g_ac_sel = g_ac_sel - 1 }; return }
+        if ch == 257 { if g_ac_sel + 1 < g_ac_cnt { g_ac_sel = g_ac_sel + 1 }; return }
+        if ch == 9 || ch == 10 {
+            ic_ac_accept()
+            ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+            return
+        }
+        if ch == 8 && ctrl == 0 {
+            ic_backspace()
+            ic_ac_open()
+            ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+            return
+        }
+        if ctrl == 0 && ic_is_word_ch(ch) != 0 {
+            ic_insert_char_raw(ch)
+            ic_ac_open()
+            ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+            return
+        }
+        g_ac_open = 0
+    }
 
     // Alt+Up / Alt+Down: move line
     if alt != 0 && (ch == 256 || ch == 257) {
@@ -1685,21 +1898,31 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
     }
 
     if ctrl != 0 {
+        if ch == 32 { ic_ac_open(); return }                               // Ctrl+Space Autocomplete
         if ch == 8 { ic_backspace_word(); ic_ensure_visible((ic_ed_h() - 12) / ic_line_h()); return } // Ctrl+Backspace
-        if ch == 258 || ch == 259 {
+        if ch == 258 || ch == 259 || ch == 260 || ch == 261 {
             if shift != 0 {
                 if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
             } else {
                 tab_set_sel(g_tab_cur, 0 - 1)
             }
-            if ch == 258 { ic_word_left() } else { ic_word_right() }
+            if ch == 258 { ic_word_left() }
+            else if ch == 259 { ic_word_right() }
+            else if ch == 260 { tab_set_cur(g_tab_cur, 0) }                // Ctrl+Home
+            else if ch == 261 { tab_set_cur(g_tab_cur, tab_len(g_tab_cur)) } // Ctrl+End
             ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
             return
         }
         if ch == 47 || ch == 63 { ic_toggle_comment(); return }            // Ctrl+/ Comment Toggle
         if ch == 112 || ch == 80 { ic_pal_open(1); return }                // Ctrl+P Quick Open
         if ch == 115 || ch == 83 { g_act_flags = g_act_flags | 2; return } // Ctrl+S Save All
-        if ch == 114 || ch == 82 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }; return } // Ctrl+R Run
+        if ch == 114 || ch == 82 {
+            if g_run_busy == 0 {
+                if shift != 0 || ch == 82 { g_act_flags = g_act_flags | 4096 } // Ctrl+Shift+R Make
+                else { g_act_flags = g_act_flags | 1 }                         // Ctrl+R Run
+            }
+            return
+        }
         if ch == 98  || ch == 66 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return } // Ctrl+B Build APK
         if ch == 110 || ch == 78 {
             u8[64] nf
@@ -1744,7 +1967,7 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
         return
     }
 
-    if ch >= 256 && ch <= 261 {
+    if (ch >= 256 && ch <= 261) || ch == 265 || ch == 266 {
         if shift != 0 {
             if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
         } else {
@@ -1757,6 +1980,15 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
         else if ch == 259 { u64 c = tab_cur(g_tab_cur); if c < tab_len(g_tab_cur) { tab_set_cur(g_tab_cur, c + 1) } }
         else if ch == 260 { tab_set_cur(g_tab_cur, ic_line_start(tab_buf(g_tab_cur), tab_cur(g_tab_cur))) }
         else if ch == 261 { tab_set_cur(g_tab_cur, ic_line_end(tab_buf(g_tab_cur), tab_len(g_tab_cur), tab_cur(g_tab_cur))) }
+        else if ch == 265 || ch == 266 {
+            i64 steps = (ic_ed_h() - 12) / ic_line_h() - 2
+            if steps < 4 { steps = 4 }
+            i64 k = 0
+            while k < steps {
+                if ch == 265 { ic_move_up() } else { ic_move_down() }
+                k = k + 1
+            }
+        }
         if shift != 0 { tab_set_sel(g_tab_cur, saved_sel) }
         ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
         return
@@ -2168,6 +2400,39 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
                     if sx1 > sx0 { ic_rect(sx0, row_top, sx1 - sx0, line_h, 0x264F78, 180) }
                 }
             }
+            // Live Find match highlights on visible line (F3 / Shift+F3)
+            if g_find_len > 0 && llen >= g_find_len {
+                u64 fp = 0
+                while fp + g_find_len <= llen {
+                    u64 ok = 1; u64 fk = 0
+                    while fk < g_find_len {
+                        if load8(abuf + ls + fp + fk) != load8(g_find_buf + fk) { ok = 0; break }
+                        fk = fk + 1
+                    }
+                    if ok != 0 && fp + g_find_len < 250 {
+                        u8[256] fpfx
+                        if fp > 0 { ic_memcpy(fpfx, abuf + ls, fp) }
+                        store8(fpfx + fp, 0)
+                        i64 fx0 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, fpfx, g_zoom_q8)
+                        ic_memcpy(fpfx, abuf + ls, fp + g_find_len)
+                        store8(fpfx + fp + g_find_len, 0)
+                        i64 fx1 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, fpfx, g_zoom_q8)
+                        if fx0 < gx0 + 53 { fx0 = gx0 + 53 }
+                        if fx1 > fx0 { ic_rect(fx0, row_top + 1, fx1 - fx0, line_h - 2, 0x6E4C1E, 170) }
+                        fp = fp + g_find_len
+                    } else {
+                        fp = fp + 1
+                    }
+                }
+            }
+            if cur_col >= 0 {
+                u8[256] cpfx
+                u64 cc = cur_col; if cc > 250 { cc = 250 }
+                if cc > 0 { ic_memcpy(cpfx, abuf + ls, cc) }
+                store8(cpfx + cc, 0)
+                g_cur_scr_x = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, cpfx, g_zoom_q8)
+                g_cur_scr_y = row_top + line_h
+            }
             u64 sc = 0
             if cur_col >= 0 && blink != 0 && g_prompt_mode == 0 && g_pal_mode == 0 { sc = 1 }
             ic_draw_code_line(gx0 + 60 - ascr_x, base_y, abuf + ls, llen, cur_col, sc, f24)
@@ -2176,6 +2441,42 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         p = p + 1
         ln = ln + 1
         tot_lines = tot_lines + 1
+    }
+    g_ed_tot_lines = tot_lines
+
+    // Vertical Scrollbar Track + Thumb + Diagnostic Ticks on Editor Right Edge
+    if eh > 40 {
+        i64 sbx = g_cw - 12
+        ic_rect(sbx, ey, 12, eh, 0x11161D, 255)
+        ic_rect(sbx, ey, 1, eh, 0x21262D, 255)
+        i64 th_sb = eh
+        if tot_lines > vis_lines && tot_lines > 0 {
+            th_sb = (eh * vis_lines) / tot_lines
+            if th_sb < 24 { th_sb = 24 }
+        }
+        i64 max_scr = tot_lines - vis_lines
+        i64 ty_sb = ey
+        if max_scr > 0 {
+            i64 cl_scr = ascr
+            if cl_scr > max_scr { cl_scr = max_scr }
+            ty_sb = ey + ((eh - th_sb) * cl_scr) / max_scr
+        }
+        u64 sb_col = 0x30363D
+        if g_ptr_down != 0 && g_ptr_pane == 5 { sb_col = 0x58A6FF }
+        ic_rect(sbx + 2, ty_sb, 8, th_sb, sb_col, 230)
+        // Diagnostic tick marks along scrollbar
+        u64 di = 0
+        while di < g_diag_cnt && tot_lines > 0 {
+            if ic_streq(g_diag_fnames + di * 128, afname) != 0 {
+                u64 dln = load64(g_diag_lines + di * 8)
+                u64 dsv = load64(g_diag_sev + di * 8)
+                i64 dy = ey + ((dln - 1) * eh) / tot_lines
+                u64 dcol = 0xF85149
+                if dsv == 2 { dcol = 0xD29922 }
+                ic_rect(sbx + 1, dy, 10, 3, dcol, 255)
+            }
+            di = di + 1
+        }
     }
 
     // Draw gutter OVER horizontally-scrolled code so text clips cleanly at the gutter edge
@@ -2421,6 +2722,33 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
                 ic_text_clip(px + 22, ry + 20, px + pw - 22, g_pal_labels + idx_r * 128, fn16, 256, fg)
                 r = r + 1
             }
+        }
+    }
+
+    // 11. Inline Autocomplete Popup (Ctrl+Space)
+    if g_ac_open != 0 && g_ac_cnt > 0 && g_prompt_mode == 0 && g_pal_mode == 0 {
+        i64 aw = 260
+        i64 rows = g_ac_cnt
+        if rows > 8 { rows = 8 }
+        i64 ah = rows * 26 + 8
+        i64 ax = g_cur_scr_x
+        i64 ay = g_cur_scr_y + 2
+        if ax + aw > g_cw - 16 { ax = g_cw - 16 - aw }
+        if ax < sidew + 54 { ax = sidew + 54 }
+        if ay + ah > ey + eh { ay = g_cur_scr_y - line_h - ah - 2 }
+        ic_rect(ax - 1, ay - 1, aw + 2, ah + 2, 0x58A6FF, 255)
+        ic_rect(ax, ay, aw, ah, 0x161B22, 255)
+        i64 start = 0
+        if g_ac_sel >= 8 { start = g_ac_sel - 7 }
+        i64 r = 0
+        while r < rows && (start + r) < g_ac_cnt {
+            i64 ir = start + r
+            i64 ry = ay + 4 + r * 26
+            if ir == g_ac_sel { ic_rect(ax + 3, ry, aw - 6, 24, 0x1F6FEB, 230) }
+            u64 fg = 0xC9D1D9
+            if ir == g_ac_sel { fg = 0xFFFFFF }
+            ic_text_clip(ax + 10, ry + 17, ax + aw - 10, g_ac_items + ir * 64, fn16, 256, fg)
+            r = r + 1
         }
     }
 
@@ -2747,12 +3075,32 @@ fn ide_core_pointer(u64 kind, i64 x, i64 y) {
             g_ptr_pane = 4 // console splitter drag
             return
         }
+        if g_is_mobile == 0 && g_prompt_mode == 0 && g_pal_mode == 0 && x >= g_cw - 14 && y >= ic_ed_y() && y < ic_ed_y() + ic_ed_h() {
+            g_ptr_pane = 5 // editor scrollbar scrub
+            i64 eh = ic_ed_h()
+            if eh > 0 && g_ed_tot_lines > 1 {
+                i64 scr = ((y - ic_ed_y()) * g_ed_tot_lines) / eh
+                if scr < 0 { scr = 0 }
+                tab_set_scr(g_tab_cur, scr)
+            }
+            return
+        }
         if y >= ic_ed_y() && y < ic_ed_y() + ic_ed_h() { g_ptr_pane = 1 }
         else if y >= cy { g_ptr_pane = 2 }
         else { g_ptr_pane = 0 }
         if g_is_mobile == 0 { ide_core_click(x, y) }
     } else if kind == 1 && g_ptr_down != 0 {
         if g_is_mobile == 0 {
+            if g_ptr_pane == 5 {
+                i64 eh = ic_ed_h()
+                if eh > 0 && g_ed_tot_lines > 1 {
+                    i64 scr = ((y - ic_ed_y()) * g_ed_tot_lines) / eh
+                    if scr < 0 { scr = 0 }
+                    if scr >= g_ed_tot_lines { scr = g_ed_tot_lines - 1 }
+                    tab_set_scr(g_tab_cur, scr)
+                }
+                return
+            }
             if g_ptr_pane == 3 {
                 i64 nw = x
                 if nw < 140 { nw = 140 }

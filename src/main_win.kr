@@ -113,22 +113,26 @@ fn win_scan_project() {
     ide_proj_clear()
     u64 fdata = alloc(512)
     ic_memset(fdata, 0, 512)
-    u64 h = w64_c2(p_FindFirstFileA, "workspace\\*.kr", fdata)
+    u64 h = w64_c2(p_FindFirstFileA, "workspace\\*", fdata)
     if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
         while 1 == 1 {
-            ide_proj_add(fdata + 44)
+            u64 nm = fdata + 44
+            if ic_is_proj_file(nm, ic_strlen(nm)) != 0 { ide_proj_add(nm) }
             if w64_c2(p_FindNextFileA, h, fdata) == 0 { break }
         }
         w64_c1(p_FindClose, h)
     }
     ic_memset(fdata, 0, 512)
-    u64 h2 = w64_c2(p_FindFirstFileA, "workspace\\src\\*.kr", fdata)
+    u64 h2 = w64_c2(p_FindFirstFileA, "workspace\\src\\*", fdata)
     if h2 != 0 && h2 != 0xFFFFFFFFFFFFFFFF {
         u8[128] sub
         while 1 == 1 {
-            u64 sp = ic_strcpy(sub, "src\\", 20)
-            ic_strcat(sub, sp, fdata + 44, 124)
-            ide_proj_add(sub)
+            u64 nm = fdata + 44
+            if ic_is_proj_file(nm, ic_strlen(nm)) != 0 {
+                u64 sp = ic_strcpy(sub, "src\\", 20)
+                ic_strcat(sub, sp, nm, 124)
+                ide_proj_add(sub)
+            }
             if w64_c2(p_FindNextFileA, h2, fdata) == 0 { break }
         }
         w64_c1(p_FindClose, h2)
@@ -421,6 +425,24 @@ fn win_compile_and_run() {
     g_run_busy = 0
 }
 
+fn win_run_make() {
+    g_run_busy = 1
+    g_run_state = 1
+    g_con_scroll = 0
+    win_save_all_tabs()
+    u64[1] m_exit
+    u64 t0 = ide_now_ms()
+    u64 mlen = win_run_cmd("make -C workspace", g_con_buf, 32760, m_exit)
+    g_comp_ms = ide_now_ms() - t0
+    g_run_ms = 0
+    g_run_exit = load64(m_exit)
+    if mlen == 0 { g_con_len = ic_strcpy(g_con_buf, "(make produced no output)\n", 32760) }
+    else { g_con_len = mlen }
+    if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 3 }
+    ide_parse_console_error()
+    g_run_busy = 0
+}
+
 fn main() -> u64 {
     if win_init_apis() < 0 { return 1 }
     win_ide_init_k32()
@@ -457,7 +479,7 @@ fn main() -> u64 {
                 else if ch == 14 { ide_core_key(110, 1) } // Ctrl+N
                 else if ch == 15 { ide_core_key_ex(111, 1, g_win_shift) } // Ctrl+O / Ctrl+Shift+O
                 else if ch == 16 { ide_core_key(112, 1) } // Ctrl+P Quick Open
-                else if ch == 18 { ide_core_key(114, 1) } // Ctrl+R
+                else if ch == 18 { ide_core_key_ex(114, 1, g_win_shift) } // Ctrl+R / Ctrl+Shift+R
                 else if ch == 19 { ide_core_key(115, 1) } // Ctrl+S
                 else if ch == 22 { ide_core_key(118, 1) } // Ctrl+V
                 else if ch == 23 { ide_core_key(119, 1) } // Ctrl+W
@@ -477,11 +499,14 @@ fn main() -> u64 {
                 else if ks == 0xFF53 { ide_core_key_mod(259, ct, sh, al) }
                 else if ks == 0xFF50 { ide_core_key_mod(260, ct, sh, al) }
                 else if ks == 0xFF57 { ide_core_key_mod(261, ct, sh, al) }
+                else if ks == 0xFF55 { ide_core_key_mod(265, ct, sh, al) }
+                else if ks == 0xFF56 { ide_core_key_mod(266, ct, sh, al) }
                 else if ks == 0xFFFF { ide_core_key(127, 0) }
                 else if ks == 0xFFBF { ide_core_key(262, 0) }
+                else if ks == 0xFFC0 { ide_core_key_mod(267, 0, sh, 0) }
                 else if ks == 0xFFC5 { ide_core_key_mod(264, 0, sh, 0) }
                 else if ks == 0xFFC9 { ide_core_key(263, 0) }
-                else if ct != 0 && (ks == 61 || ks == 45 || ks == 48 || ks == 47 || ks == 8) { ide_core_key_mod(ks, 1, sh, al) }
+                else if ct != 0 && (ks == 61 || ks == 45 || ks == 48 || ks == 47 || ks == 8 || ks == 32) { ide_core_key_mod(ks, 1, sh, al) }
             } else if et == 2 { ide_core_pointer(0, load64(ev + 16), load64(ev + 24)) }
             else if et == 6 { ide_core_pointer(1, load64(ev + 16), load64(ev + 24)) }
             else if et == 5 { ide_core_pointer(2, 0, 0) }
@@ -519,6 +544,7 @@ fn main() -> u64 {
         if (act & 512)  != 0 { win_os_clip_paste() }
         if (act & 1024) != 0 { win_build_apk() }
         if (act & 2048) != 0 { win_search_disk_project() }
+        if (act & 4096) != 0 { win_run_make() }
         if (act & 1)    != 0 { win_compile_and_run() }
 
         ide_core_render(fb, win_w, win_h)

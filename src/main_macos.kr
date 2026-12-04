@@ -27,6 +27,9 @@ extern fn usleep(u64 usec) -> i64
 extern fn opendir(u64 path) -> u64
 extern fn readdir(u64 dirp) -> u64
 extern fn closedir(u64 dirp) -> i64
+extern fn popen(u64 cmd, u64 mode) -> u64
+extern fn fread(u64 ptr, u64 sz, u64 n, u64 fp) -> u64
+extern fn pclose(u64 fp) -> i64
 
 // ---- macOS Runtime Function Pointers (resolved via dlsym) ----
 static u64 p_objc_getClass  = 0
@@ -38,6 +41,7 @@ static u64 p_cg_bmp_img     = 0
 static u64 p_cg_img_rel     = 0
 static u64 p_cg_ctx_rel     = 0
 static u64 p_cg_cs_rel      = 0
+static u64 p_cg_ev_int      = 0
 
 static u64 g_mac_proj_dir   = 0
 static u64 g_mac_running    = 1
@@ -70,7 +74,7 @@ fn mac_scan_project() {
         // Darwin 64-bit struct dirent: d_ino(8), d_seekoff(8), d_reclen(2), d_namlen(2), d_type(1), d_name(21)
         u64 nm = ent + 21
         u64 nl = ic_strlen(nm)
-        if nl > 3 && load8(nm + nl - 3) == 46 && load8(nm + nl - 2) == 107 && load8(nm + nl - 1) == 114 {
+        if load8(nm) != 46 && ic_is_proj_file(nm, nl) != 0 {
             ide_proj_add(nm)
         }
     }
@@ -145,6 +149,177 @@ fn mac_clip_paste() {
     ide_paste_now()
 }
 
+// ---- Process Execution (krc / make) + Disk Project Search ----
+
+fn mac_run_cmd(u64 cmd, u64 out_buf, u64 out_cap, u64 out_exit) -> u64 {
+    store64(out_exit, 127)
+    store8(out_buf, 0)
+    u64 fp = popen(cmd, "r")
+    if fp == 0 { return 0 }
+    u64 total = 0
+    while total + 1 < out_cap {
+        u64 n = fread(out_buf + total, 1, out_cap - 1 - total, fp)
+        if n == 0 { break }
+        total = total + n
+    }
+    store8(out_buf + total, 0)
+    i64 rc = pclose(fp)
+    if rc >= 0 { store64(out_exit, (rc >> 8) & 0xFF) }
+    return total
+}
+
+fn mac_compile_and_run() {
+    g_run_busy = 1
+    g_run_state = 1
+    g_con_scroll = 0
+    mac_save_all_tabs()
+    u64 entry = ide_pick_entry_tab()
+    u8[512] cmd
+    u64 p = ic_strcpy(cmd, "krc --arch=arm64 --target=macos ", 400)
+    p = ic_strcat(cmd, p, g_mac_proj_dir, 430)
+    p = ic_strcat(cmd, p, "/", 435)
+    p = ic_strcat(cmd, p, tab_fname(entry), 460)
+    p = ic_strcat(cmd, p, " -o ", 470)
+    p = ic_strcat(cmd, p, g_mac_proj_dir, 490)
+    ic_strcat(cmd, p, "/ide_out 2>&1", 508)
+    u64[1] c_exit
+    u64 t0 = ide_now_ms()
+    u64 clen = mac_run_cmd(cmd, g_con_buf, 32760, c_exit)
+    g_comp_ms = ide_now_ms() - t0
+    u64 crc = load64(c_exit)
+    g_con_len = clen
+    ide_parse_console_error()
+    if crc != 0 {
+        if clen == 0 { g_con_len = ic_strcpy(g_con_buf, "error: failed to execute krc\n", 32760) }
+        g_run_exit = crc; g_run_state = 3
+        g_run_busy = 0
+        return
+    }
+    u8[512] rcmd
+    u64 rp = ic_strcpy(rcmd, g_mac_proj_dir, 460)
+    ic_strcat(rcmd, rp, "/ide_out 2>&1", 508)
+    u64[1] r_exit
+    u64 rt0 = ide_now_ms()
+    u64 rlen = mac_run_cmd(rcmd, g_con_buf, 32760, r_exit)
+    g_run_ms = ide_now_ms() - rt0
+    g_run_exit = load64(r_exit)
+    if rlen == 0 { g_con_len = ic_strcpy(g_con_buf, "(program produced no stdout)\n", 32760) }
+    else { g_con_len = rlen }
+    if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 4 }
+    g_run_busy = 0
+}
+
+fn mac_run_make() {
+    g_run_busy = 1
+    g_run_state = 1
+    g_con_scroll = 0
+    mac_save_all_tabs()
+    u8[512] cmd
+    u64 p = ic_strcpy(cmd, "/usr/bin/make -C ", 400)
+    p = ic_strcat(cmd, p, g_mac_proj_dir, 490)
+    ic_strcat(cmd, p, " 2>&1", 508)
+    u64[1] m_exit
+    u64 t0 = ide_now_ms()
+    u64 mlen = mac_run_cmd(cmd, g_con_buf, 32760, m_exit)
+    g_comp_ms = ide_now_ms() - t0
+    g_run_ms = 0
+    g_run_exit = load64(m_exit)
+    if mlen == 0 { g_con_len = ic_strcpy(g_con_buf, "(make produced no output)\n", 32760) }
+    else { g_con_len = mlen }
+    if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 3 }
+    ide_parse_console_error()
+    g_run_busy = 0
+}
+
+fn mac_search_disk_project() {
+    u64 q = g_req_search
+    u64 qlen = ic_strlen(q)
+    if qlen == 0 { return }
+    u64 tmp = alloc(524288)
+    if tmp == 0 { return }
+    u64 hits = 0
+    u64 fi = 0
+    while fi < g_proj_cnt && hits < 80 {
+        u64 fnm = g_proj_pool + fi * 128
+        if ide_tab_find(fnm) < 0 {
+            u8[512] path
+            mac_join_path(path, g_mac_proj_dir, fnm)
+            i64 fd = open(path, 0, 0)
+            if fd >= 0 {
+                i64 n = read(fd, tmp, 524287)
+                close(fd)
+                if n > 0 {
+                    u64 ln = 1; u64 ls = 0; u64 p = 0
+                    while p <= n && hits < 80 {
+                        if p == n || load8(tmp + p) == 10 {
+                            u64 llen = p - ls
+                            u64 k = 0; u64 found = 0
+                            while k + qlen <= llen {
+                                u64 ok = 1; u64 j = 0
+                                while j < qlen {
+                                    if load8(tmp + ls + k + j) != load8(q + j) { ok = 0; break }
+                                    j = j + 1
+                                }
+                                if ok != 0 { found = 1; break }
+                                k = k + 1
+                            }
+                            if found != 0 {
+                                u8[256] row
+                                u64 rp = ic_strcpy(row, fnm, 100)
+                                rp = ic_strcat(row, rp, ":", 110)
+                                rp = ic_append_u64(row, rp, ln, 120)
+                                rp = ic_strcat(row, rp, ": ", 128)
+                                u64 s0 = ls
+                                while s0 < p && load8(tmp + s0) == 32 { s0 = s0 + 1 }
+                                u64 sn = p - s0; if sn > 100 { sn = 100 }
+                                ic_memcpy(row + rp, tmp + s0, sn); rp = rp + sn
+                                store8(row + rp, 10); rp = rp + 1
+                                ic_con_append(row, rp)
+                                hits = hits + 1
+                            }
+                            ln = ln + 1; ls = p + 1
+                        }
+                        p = p + 1
+                    }
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    dealloc(tmp)
+}
+
+// Parse "NSPoint: {x, y}" from [ev valueForKey:@"locationInWindow"].description
+fn mac_event_xy(u64 ev, u64 sel_vfk, u64 sel_desc, u64 sel_utf8, u64 k_loc, i64 win_h, u64 out_xy) {
+    store64(out_xy + 0, 0); store64(out_xy + 8, 0)
+    u64 val = call_ptr(p_objc_msgSend, ev, sel_vfk, k_loc)
+    if val == 0 { return }
+    u64 ds = call_ptr(p_objc_msgSend, val, sel_desc)
+    if ds == 0 { return }
+    u64 utf = call_ptr(p_objc_msgSend, ds, sel_utf8)
+    if utf == 0 { return }
+    u64 p = 0
+    while load8(utf + p) != 0 && load8(utf + p) != 123 { p = p + 1 }
+    if load8(utf + p) != 123 { return }
+    p = p + 1
+    i64 x = 0; i64 sx = 1
+    if load8(utf + p) == 45 { sx = 0 - 1; p = p + 1 }
+    while load8(utf + p) >= 48 && load8(utf + p) <= 57 { x = x * 10 + (load8(utf + p) - 48); p = p + 1 }
+    while load8(utf + p) != 0 && load8(utf + p) != 44 { p = p + 1 }
+    if load8(utf + p) != 44 { return }
+    p = p + 1
+    while load8(utf + p) == 32 { p = p + 1 }
+    i64 y = 0; i64 sy = 1
+    if load8(utf + p) == 45 { sy = 0 - 1; p = p + 1 }
+    while load8(utf + p) >= 48 && load8(utf + p) <= 57 { y = y * 10 + (load8(utf + p) - 48); p = p + 1 }
+    i64 cx = x * sx
+    i64 cy = win_h - (y * sy)
+    if cx < 0 { cx = 0 }
+    if cy < 0 { cy = 0 }
+    store64(out_xy + 0, cx)
+    store64(out_xy + 8, cy)
+}
+
 // ---- Entrypoint ----
 
 fn main() -> i64 {
@@ -166,6 +341,7 @@ fn main() -> i64 {
     p_cg_img_rel    = dlsym(h_cg, "CGImageRelease")
     p_cg_ctx_rel    = dlsym(h_cg, "CGContextRelease")
     p_cg_cs_rel     = dlsym(h_cg, "CGColorSpaceRelease")
+    p_cg_ev_int     = dlsym(h_cg, "CGEventGetIntegerValueField")
 
     g_mac_proj_dir = alloc(256)
     ic_strcpy(g_mac_proj_dir, "./workspace", 250)
@@ -209,6 +385,11 @@ fn main() -> i64 {
     u64 sel_utf8 = mac_sel("UTF8String")
     u64 sel_vis  = mac_sel("isVisible")
     u64 sel_setc = mac_sel("setContents:")
+    u64 sel_vfk  = mac_sel("valueForKey:")
+    u64 sel_desc = mac_sel("description")
+    u64 sel_cgev = mac_sel("CGEvent")
+    u64 k_loc    = mac_nsstr("locationInWindow")
+    u64[2] mxy
 
     // 5. Main Event + Render Loop
     while g_mac_running != 0 {
@@ -218,7 +399,31 @@ fn main() -> i64 {
             u64 ev = call_ptr(p_objc_msgSend, app, sel_next, 0xFFFFFFFFFFFFFFFF, past, mode_def, 1)
             if ev == 0 { break }
             u64 etype = call_ptr(p_objc_msgSend, ev, sel_type)
-            if etype == 10 {
+            if etype == 1 {
+                // NSEventTypeLeftMouseDown
+                mac_event_xy(ev, sel_vfk, sel_desc, sel_utf8, k_loc, win_h, mxy)
+                ide_core_pointer(0, load64(mxy + 0), load64(mxy + 8))
+            } else if etype == 6 {
+                // NSEventTypeLeftMouseDragged
+                mac_event_xy(ev, sel_vfk, sel_desc, sel_utf8, k_loc, win_h, mxy)
+                ide_core_pointer(1, load64(mxy + 0), load64(mxy + 8))
+            } else if etype == 2 {
+                // NSEventTypeLeftMouseUp
+                ide_core_pointer(2, 0, 0)
+            } else if etype == 22 {
+                // NSEventTypeScrollWheel
+                mac_event_xy(ev, sel_vfk, sel_desc, sel_utf8, k_loc, win_h, mxy)
+                u64 mods = call_ptr(p_objc_msgSend, ev, sel_mods)
+                u64 cgev = call_ptr(p_objc_msgSend, ev, sel_cgev)
+                i64 dy = 0
+                if cgev != 0 && p_cg_ev_int != 0 { dy = call_ptr(p_cg_ev_int, cgev, 11) }
+                if dy != 0 {
+                    i64 d = 3
+                    if dy < 0 { d = 0 - 3 }
+                    if (mods & 0x140000) != 0 { ide_core_zoom_step(d) }
+                    else { ide_core_wheel(load64(mxy + 0), load64(mxy + 8), d) }
+                }
+            } else if etype == 10 {
                 // NSEventTypeKeyDown (10)
                 u64 mods = call_ptr(p_objc_msgSend, ev, sel_mods)
                 u64 ctrl = 0
@@ -239,7 +444,10 @@ fn main() -> i64 {
                 else if kc == 124 { ide_core_key_mod(259, ctrl, shift, alt) }
                 else if kc == 115 { ide_core_key_mod(260, ctrl, shift, alt) }
                 else if kc == 119 { ide_core_key_mod(261, ctrl, shift, alt) }
+                else if kc == 116 { ide_core_key_mod(265, ctrl, shift, alt) }
+                else if kc == 121 { ide_core_key_mod(266, ctrl, shift, alt) }
                 else if kc == 120 { ide_core_key(262, 0) }
+                else if kc == 99  { ide_core_key_mod(267, 0, shift, 0) }
                 else if kc == 100 { ide_core_key_mod(264, 0, shift, 0) }
                 else if kc == 111 { ide_core_key(263, 0) }
                 else {
@@ -248,7 +456,7 @@ fn main() -> i64 {
                         u64 utf = call_ptr(p_objc_msgSend, cs_ev, sel_utf8)
                         if utf != 0 {
                             u64 ch = load8(utf)
-                            if ch >= 32 && ch <= 126 { ide_core_key_ex(ch, ctrl, shift) }
+                            if ch >= 32 && ch <= 126 { ide_core_key_mod(ch, ctrl, shift, alt) }
                         }
                     }
                 }
@@ -278,8 +486,11 @@ fn main() -> i64 {
             unlink(p1)
             mac_scan_project()
         }
-        if (act & 256) != 0 { mac_clip_copy() }
-        if (act & 512) != 0 { mac_clip_paste() }
+        if (act & 256)  != 0 { mac_clip_copy() }
+        if (act & 512)  != 0 { mac_clip_paste() }
+        if (act & 2048) != 0 { mac_search_disk_project() }
+        if (act & 4096) != 0 { mac_run_make() }
+        if (act & 1)    != 0 { mac_compile_and_run() }
 
         ide_core_render(fb, win_w, win_h)
 

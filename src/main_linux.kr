@@ -172,7 +172,7 @@ fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) {
                     if ic_streq(nm, "build") == 0 && ic_streq(nm, "dist") == 0 && ic_streq(nm, "target") == 0 {
                         lx_scan_dir_rec(base, sub, depth + 1)
                     }
-                } else if nl >= 4 && load8(nm + nl - 3) == 46 && load8(nm + nl - 2) == 107 && load8(nm + nl - 1) == 114 {
+                } else if ic_is_proj_file(nm, nl) != 0 {
                     ide_proj_add(sub)
                 }
             }
@@ -469,6 +469,29 @@ fn lx_compile_and_run() {
     g_run_busy = 0
 }
 
+fn lx_run_make() {
+    g_run_busy = 1
+    g_run_state = 1
+    g_con_scroll = 0
+    lx_save_all_tabs()
+    u64[5] argv_mk
+    store64(argv_mk + 0,  "/usr/bin/make")
+    store64(argv_mk + 8,  "-C")
+    store64(argv_mk + 16, g_proj_dir)
+    store64(argv_mk + 24, 0)
+    u64[1] m_exit
+    u64 t0 = ide_now_ms()
+    u64 mlen = lx_run_cmd("/usr/bin/make", argv_mk, g_con_buf, 32760, m_exit)
+    g_comp_ms = ide_now_ms() - t0
+    g_run_ms = 0
+    g_run_exit = load64(m_exit)
+    if mlen == 0 { g_con_len = ic_strcpy(g_con_buf, "(make produced no output)\n", 32760) }
+    else { g_con_len = mlen }
+    if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 3 }
+    ide_parse_console_error()
+    g_run_busy = 0
+}
+
 // Map X11 keysym + modifier state (Shift=1, Caps=2, Ctrl=4, Alt=8) to ide_core_key_mod
 fn lx_x11_key(u64 ks, u64 st) {
     u64 shift = (st & 1)
@@ -483,7 +506,10 @@ fn lx_x11_key(u64 ks, u64 st) {
     if ks == 0xFFFF { ide_core_key(127, 0); return } // Delete
     if ks == 0xFF50 { ide_core_key_mod(260, ctrl, shift, alt); return } // Home
     if ks == 0xFF57 { ide_core_key_mod(261, ctrl, shift, alt); return } // End
+    if ks == 0xFF55 { ide_core_key_mod(265, ctrl, shift, alt); return } // PageUp
+    if ks == 0xFF56 { ide_core_key_mod(266, ctrl, shift, alt); return } // PageDown
     if ks == 0xFFBF { ide_core_key(262, 0); return }                    // F2
+    if ks == 0xFFC0 { ide_core_key_mod(267, 0, shift, 0); return }      // F3 Next/Prev Match
     if ks == 0xFFC5 { ide_core_key_mod(264, 0, shift, 0); return }      // F8 Next/Prev Diagnostic
     if ks == 0xFFC9 { ide_core_key(263, 0); return }                    // F12 Go-to-Definition
     if ks == 0xFF52 { ide_core_key_mod(256, ctrl, shift, alt); return } // Up
@@ -687,6 +713,7 @@ fn main() -> u64 {
         if (act & 512)  != 0 { lx_os_clip_paste() }
         if (act & 1024) != 0 { lx_build_apk() }
         if (act & 2048) != 0 { lx_search_disk_project() }
+        if (act & 4096) != 0 { lx_run_make() }
         if (act & 1)    != 0 { lx_compile_and_run() }
 
         ide_core_render(fb, win_w, win_h)
