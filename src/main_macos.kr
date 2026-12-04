@@ -101,9 +101,9 @@ fn mac_open_disk_file(u64 fname) {
     mac_join_path(path, g_mac_proj_dir, fname)
     i64 fd = open(path, 0, 0)
     if fd < 0 { return }
-    u64 tmp = alloc(65536)
+    u64 tmp = alloc(524288)
     if tmp != 0 {
-        i64 n = read(fd, tmp, 65535)
+        i64 n = read(fd, tmp, 524287)
         if n >= 0 {
             store8(tmp + n, 0)
             ide_tab_load_bytes(fname, tmp, n)
@@ -225,19 +225,22 @@ fn main() -> i64 {
                 if (mods & 0x140000) != 0 { ctrl = 1 } // Cmd (0x100000) or Ctrl (0x40000)
                 u64 shift = 0
                 if (mods & 0x20000) != 0 { shift = 1 }
+                u64 alt = 0
+                if (mods & 0x80000) != 0 { alt = 1 }
                 u64 kc = call_ptr(p_objc_msgSend, ev, sel_keyc)
-                if kc == 51      { ide_core_key(8, ctrl) }
-                else if kc == 36 { ide_core_key(10, ctrl) }
-                else if kc == 48 { ide_core_key(9, ctrl) }
+                if kc == 51      { ide_core_key_mod(8, ctrl, shift, alt) }
+                else if kc == 36 { ide_core_key_mod(10, ctrl, shift, alt) }
+                else if kc == 48 { ide_core_key_mod(9, ctrl, shift, alt) }
                 else if kc == 53 { ide_core_key(27, 0) }
                 else if kc == 117 { ide_core_key(127, 0) }
-                else if kc == 126 { ide_core_key_ex(256, 0, shift) }
-                else if kc == 125 { ide_core_key_ex(257, 0, shift) }
-                else if kc == 123 { ide_core_key_ex(258, 0, shift) }
-                else if kc == 124 { ide_core_key_ex(259, 0, shift) }
-                else if kc == 115 { ide_core_key_ex(260, 0, shift) }
-                else if kc == 119 { ide_core_key_ex(261, 0, shift) }
+                else if kc == 126 { ide_core_key_mod(256, ctrl, shift, alt) }
+                else if kc == 125 { ide_core_key_mod(257, ctrl, shift, alt) }
+                else if kc == 123 { ide_core_key_mod(258, ctrl, shift, alt) }
+                else if kc == 124 { ide_core_key_mod(259, ctrl, shift, alt) }
+                else if kc == 115 { ide_core_key_mod(260, ctrl, shift, alt) }
+                else if kc == 119 { ide_core_key_mod(261, ctrl, shift, alt) }
                 else if kc == 120 { ide_core_key(262, 0) }
+                else if kc == 100 { ide_core_key_mod(264, 0, shift, 0) }
                 else if kc == 111 { ide_core_key(263, 0) }
                 else {
                     u64 cs_ev = call_ptr(p_objc_msgSend, ev, sel_chrs)

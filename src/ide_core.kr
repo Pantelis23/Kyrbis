@@ -17,38 +17,56 @@ static u64 g_is_mobile = 0
 static u64 g_kb_open   = 0
 static u64 g_files_ui  = 0
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
+static i64 g_side_w_user = 224 // draggable sidebar width (140..420)
+static i64 g_ed_pct      = 65  // draggable editor height % (25..85)
 
 fn ic_line_h() -> i64 { return (30 * g_zoom_q8) / 256 }
 fn ic_base_off() -> i64 { return (22 * g_zoom_q8) / 256 }
 
-// Multi-file tabs (up to 8 open tabs, 64 bytes each):
-//   +0: buf(64KiB), +8: len, +16: cur, +24: scroll_y, +32: dirty, +40: fname(128B), +48: sel_anchor(i64, -1=none), +56: scroll_x(i64 px)
+// Multi-file tabs (up to 12 open tabs, 512 KiB each, 64 bytes descriptor):
+//   +0: buf(512KiB), +8: len, +16: cur, +24: scroll_y, +32: dirty, +40: fname(128B), +48: sel_anchor(i64, -1=none), +56: scroll_x(i64 px)
 static u64 g_tabs      = 0
 static u64 g_tab_cnt   = 0
 static u64 g_tab_cur   = 0
 static u64 g_new_seq   = 1
 
-// Project files list (up to 48 .kr files, recursive relative paths)
+// Project files list (up to 128 .kr files, recursive relative paths)
 static u64 g_proj_pool   = 0
 static u64 g_proj_cnt    = 0
 static i64 g_proj_scroll = 0
 
-// Internal clipboard (64 KiB)
+// Internal clipboard (512 KiB)
 static u64 g_clip_buf  = 0
 static u64 g_clip_len  = 0
 
-// Undo / Redo ring buffer (16 snapshots for active editing session)
-static u64 g_undo_pool = 0 // 16 * 65536
+// Undo / Redo ring buffer (16 snapshots * 512 KiB)
+static u64 g_undo_pool = 0
 static u64 g_undo_lens = 0 // 16 * 8
 static u64 g_undo_curs = 0 // 16 * 8
 static u64 g_undo_tabs = 0 // 16 * 8
 static i64 g_undo_top  = 0
 static i64 g_undo_pos  = 0
 
-// Inline prompt modal (0=none, 1=rename, 2=new_file, 3=find)
+// Inline prompt modal (0=none, 1=rename, 2=new_file, 3=find, 4=dir, 5=goto, 6=replace, 7=proj_search)
 static u64 g_prompt_mode = 0
 static u64 g_prompt_buf  = 0 // 128B
 static u64 g_prompt_len  = 0
+
+// Quick Open / Symbol Outline palette (0=none, 1=Quick Open Ctrl+P, 2=Symbols Ctrl+Shift+O)
+static u64 g_pal_mode    = 0
+static u64 g_pal_q       = 0 // 128B query
+static u64 g_pal_qlen    = 0
+static i64 g_pal_sel     = 0
+static u64 g_pal_cnt     = 0
+static u64 g_pal_labels  = 0 // 64 * 128B
+static u64 g_pal_lines   = 0 // 64 * 8B (0 for files, 1-based line for symbols)
+
+// Multi-diagnostic table (up to 32 errors/warnings parsed from compiler output)
+static u64 g_diag_cnt    = 0
+static i64 g_diag_cur    = 0
+static u64 g_diag_fnames = 0 // 32 * 128B
+static u64 g_diag_lines  = 0 // 32 * 8B
+static u64 g_diag_sev    = 0 // 32 * 8B (1=error, 2=warning)
 
 // Compile & Run status / Console output
 static u64 g_run_busy   = 0
@@ -100,7 +118,7 @@ static u64 g_ptr_pane = 0 // 1=editor, 2=console
 fn ic_strlen(u64 s) -> u64 {
     if s == 0 { return 0 }
     u64 n = 0
-    while load8(s + n) != 0 && n < 65535 { n = n + 1 }
+    while load8(s + n) != 0 && n < 524287 { n = n + 1 }
     return n
 }
 
@@ -217,10 +235,10 @@ fn ide_tab_alloc_slot(u64 name) -> u64 {
     i64 ex = ide_tab_find(name)
     if ex >= 0 { g_tab_cur = ex; return ex }
     u64 idx = g_tab_cnt
-    if idx >= 8 { idx = g_tab_cur } else { g_tab_cnt = g_tab_cnt + 1 }
+    if idx >= 12 { idx = g_tab_cur } else { g_tab_cnt = g_tab_cnt + 1 }
     u64 tp = tab_ptr(idx)
     if load64(tp + 0) == 0 {
-        store64(tp + 0,  ide_mem_alloc(65536))
+        store64(tp + 0,  ide_mem_alloc(524288))
         store64(tp + 40, ide_mem_alloc(128))
     }
     ic_strcpy(load64(tp + 40), name, 124)
@@ -238,7 +256,7 @@ fn ide_tab_alloc_slot(u64 name) -> u64 {
 fn ide_tab_load_bytes(u64 name, u64 data, u64 len) {
     u64 idx = ide_tab_alloc_slot(name)
     u64 buf = tab_buf(idx)
-    if len >= 65535 { len = 65535 }
+    if len >= 524287 { len = 524287 }
     if len > 0 { ic_memcpy(buf, data, len) }
     store8(buf + len, 0)
     tab_set_len(idx, len)
@@ -253,7 +271,7 @@ fn ide_tab_add_line(u64 idx, u64 line) {
     u64 buf = tab_buf(idx)
     u64 len = tab_len(idx)
     u64 n = ic_strlen(line)
-    if len + n + 2 >= 65535 { return }
+    if len + n + 2 >= 524287 { return }
     ic_memcpy(buf + len, line, n)
     len = len + n
     store8(buf + len, 10)
@@ -313,7 +331,7 @@ fn ic_undo_push() {
     if g_undo_pool == 0 { return }
     u64 idx = g_tab_cur
     i64 slot = g_undo_pos % 16
-    ic_memcpy(g_undo_pool + slot * 65536, tab_buf(idx), tab_len(idx) + 1)
+    ic_memcpy(g_undo_pool + slot * 524288, tab_buf(idx), tab_len(idx) + 1)
     store64(g_undo_lens + slot * 8, tab_len(idx))
     store64(g_undo_curs + slot * 8, tab_cur(idx))
     store64(g_undo_tabs + slot * 8, idx)
@@ -329,7 +347,7 @@ fn ic_undo() {
     if idx >= g_tab_cnt { return }
     g_tab_cur = idx
     u64 len = load64(g_undo_lens + slot * 8)
-    ic_memcpy(tab_buf(idx), g_undo_pool + slot * 65536, len + 1)
+    ic_memcpy(tab_buf(idx), g_undo_pool + slot * 524288, len + 1)
     tab_set_len(idx, len)
     tab_set_cur(idx, load64(g_undo_curs + slot * 8))
     tab_set_sel(idx, 0 - 1)
@@ -345,7 +363,7 @@ fn ic_redo() {
     if idx >= g_tab_cnt { return }
     g_tab_cur = idx
     u64 len = load64(g_undo_lens + slot * 8)
-    ic_memcpy(tab_buf(idx), g_undo_pool + slot * 65536, len + 1)
+    ic_memcpy(tab_buf(idx), g_undo_pool + slot * 524288, len + 1)
     tab_set_len(idx, len)
     tab_set_cur(idx, load64(g_undo_curs + slot * 8))
     tab_set_sel(idx, 0 - 1)
@@ -470,8 +488,8 @@ fn ide_core_init(u64 is_mobile) {
     if is_mobile != 0 { g_safe_top = 96; g_safe_bot = 56 }
     else { g_safe_top = 0; g_safe_bot = 0 }
     if g_tabs == 0 {
-        g_tabs           = ide_mem_alloc(8 * 64)
-        g_proj_pool      = ide_mem_alloc(48 * 128)
+        g_tabs           = ide_mem_alloc(12 * 64)
+        g_proj_pool      = ide_mem_alloc(128 * 128)
         g_con_buf        = ide_mem_alloc(32768)
         g_status_msg     = ide_mem_alloc(160)
         g_req_open_fname = ide_mem_alloc(128)
@@ -481,14 +499,20 @@ fn ide_core_init(u64 is_mobile) {
         g_req_dir_path   = ide_mem_alloc(256)
         g_req_search     = ide_mem_alloc(128)
         g_prompt_buf     = ide_mem_alloc(128)
+        g_pal_q          = ide_mem_alloc(128)
+        g_pal_labels     = ide_mem_alloc(64 * 128)
+        g_pal_lines      = ide_mem_alloc(64 * 8)
+        g_diag_fnames    = ide_mem_alloc(32 * 128)
+        g_diag_lines     = ide_mem_alloc(32 * 8)
+        g_diag_sev       = ide_mem_alloc(32 * 8)
         g_err_fname      = ide_mem_alloc(128)
-        g_clip_buf       = ide_mem_alloc(65536)
-        g_undo_pool      = ide_mem_alloc(16 * 65536)
+        g_clip_buf       = ide_mem_alloc(524288)
+        g_undo_pool      = ide_mem_alloc(16 * 524288)
         g_undo_lens      = ide_mem_alloc(16 * 8)
         g_undo_curs      = ide_mem_alloc(16 * 8)
         g_undo_tabs      = ide_mem_alloc(16 * 8)
-        ic_memset(g_tabs, 0, 8 * 64)
-        ic_memset(g_proj_pool, 0, 48 * 128)
+        ic_memset(g_tabs, 0, 12 * 64)
+        ic_memset(g_proj_pool, 0, 128 * 128)
         ic_memset(g_con_buf, 0, 32768)
         ic_memset(g_status_msg, 0, 160)
         ic_memset(g_err_fname, 0, 128)
@@ -498,50 +522,119 @@ fn ide_core_init(u64 is_mobile) {
 
 fn ide_proj_clear() { g_proj_cnt = 0; g_proj_scroll = 0 }
 fn ide_proj_add(u64 fname) {
-    if g_proj_cnt >= 48 || g_proj_pool == 0 { return }
+    if g_proj_cnt >= 128 || g_proj_pool == 0 { return }
     ic_strcpy(g_proj_pool + g_proj_cnt * 128, fname, 124)
     g_proj_cnt = g_proj_cnt + 1
 }
 
-// ---- Parse Compiler Error Location from Console Output ----
-// Scans first error line matching ".../<file.kr>:<line>:<col>: error:"
+// ---- Parse All Compiler Diagnostics (Errors + Warnings) from Console Output ----
+fn ic_line_has_word(u64 buf, u64 ls, u64 le, u64 word) -> u64 {
+    u64 wl = ic_strlen(word)
+    if wl == 0 { return 0 }
+    u64 p = ls
+    while p + wl <= le {
+        u64 ok = 1; u64 k = 0
+        while k < wl {
+            if load8(buf + p + k) != load8(word + k) { ok = 0; break }
+            k = k + 1
+        }
+        if ok != 0 { return 1 }
+        p = p + 1
+    }
+    return 0
+}
+
 fn ide_parse_console_error() {
     g_err_line = 0
     store8(g_err_fname, 0)
-    if g_run_state != 3 || g_con_len == 0 { return }
+    g_diag_cnt = 0
+    g_diag_cur = 0
+    if g_con_len == 0 || g_diag_fnames == 0 { return }
     u64 p = 0
-    while p < g_con_len {
+    while p < g_con_len && g_diag_cnt < 32 {
         u64 ls = p
         while p < g_con_len && load8(g_con_buf + p) != 10 { p = p + 1 }
         u64 le = p
-        // Look for ".kr:" inside [ls, le)
         u64 k = ls
         while k + 4 < le {
             if load8(g_con_buf + k) == 46 && load8(g_con_buf + k + 1) == 107 &&
                load8(g_con_buf + k + 2) == 114 && load8(g_con_buf + k + 3) == 58 {
-                // Find basename start after last '/' or '\\'
                 u64 bs = k
                 while bs > ls && load8(g_con_buf + bs - 1) != 47 && load8(g_con_buf + bs - 1) != 92 {
                     bs = bs - 1
                 }
                 u64 fn_len = (k + 3) - bs
-                if fn_len > 0 && fn_len < 120 {
-                    ic_memcpy(g_err_fname, g_con_buf + bs, fn_len)
-                    store8(g_err_fname + fn_len, 0)
-                }
-                // Parse line number after ':'
                 u64 np = k + 4
                 u64 ln = 0
                 while np < le && load8(g_con_buf + np) >= 48 && load8(g_con_buf + np) <= 57 {
                     ln = ln * 10 + (load8(g_con_buf + np) - 48)
                     np = np + 1
                 }
-                if ln > 0 { g_err_line = ln; return }
+                if ln > 0 && fn_len > 0 && fn_len < 120 {
+                    u64 sev = 1
+                    if ic_line_has_word(g_con_buf, np, le, "warning:") != 0 { sev = 2 }
+                    u64 dst = g_diag_fnames + g_diag_cnt * 128
+                    ic_memcpy(dst, g_con_buf + bs, fn_len)
+                    store8(dst + fn_len, 0)
+                    store64(g_diag_lines + g_diag_cnt * 8, ln)
+                    store64(g_diag_sev + g_diag_cnt * 8, sev)
+                    if g_err_line == 0 && sev == 1 {
+                        ic_memcpy(g_err_fname, g_con_buf + bs, fn_len)
+                        store8(g_err_fname + fn_len, 0)
+                        g_err_line = ln
+                    }
+                    g_diag_cnt = g_diag_cnt + 1
+                    break
+                }
             }
             k = k + 1
         }
         if p < g_con_len { p = p + 1 }
     }
+}
+
+fn ic_diag_sev_at(u64 fname, u64 ln_1based) -> u64 {
+    u64 best = 0
+    u64 i = 0
+    while i < g_diag_cnt {
+        if load64(g_diag_lines + i * 8) == ln_1based && ic_streq(g_diag_fnames + i * 128, fname) != 0 {
+            u64 s = load64(g_diag_sev + i * 8)
+            if s == 1 { return 1 }
+            best = s
+        }
+        i = i + 1
+    }
+    return best
+}
+
+fn ic_jump_diag(i64 dir) {
+    if g_diag_cnt == 0 {
+        ic_strcpy(g_status_msg, "NO DIAGNOSTICS", 150)
+        return
+    }
+    i64 nxt = g_diag_cur + dir
+    if nxt < 0 { nxt = g_diag_cnt - 1 }
+    if nxt >= g_diag_cnt { nxt = 0 }
+    g_diag_cur = nxt
+    u64 df = g_diag_fnames + nxt * 128
+    u64 dl = load64(g_diag_lines + nxt * 8)
+    i64 ti = ide_tab_find(df)
+    if ti >= 0 {
+        g_tab_cur = ti
+        ic_goto_line(dl)
+    } else {
+        ic_strcpy(g_req_open_fname, df, 124)
+        g_pending_goto_line = dl
+        g_act_flags = g_act_flags | 8
+    }
+    u64 sp = ic_strcpy(g_status_msg, "DIAG ", 150)
+    sp = ic_append_u64(g_status_msg, sp, nxt + 1, 150)
+    sp = ic_strcat(g_status_msg, sp, "/", 150)
+    sp = ic_append_u64(g_status_msg, sp, g_diag_cnt, 150)
+    sp = ic_strcat(g_status_msg, sp, ": ", 150)
+    sp = ic_strcat(g_status_msg, sp, df, 130)
+    sp = ic_strcat(g_status_msg, sp, ":", 136)
+    ic_append_u64(g_status_msg, sp, dl, 150)
 }
 
 fn ic_goto_line(u64 ln_1based) {
@@ -600,7 +693,7 @@ fn ic_copy_selection(u64 do_cut) {
     if a > b { u64 t = a; a = b; b = t }
     if a == b { return }
     u64 n = b - a
-    if n >= 65535 { n = 65534 }
+    if n >= 524287 { n = 524286 }
     ic_memcpy(g_clip_buf, tab_buf(idx) + a, n)
     store8(g_clip_buf + n, 0)
     g_clip_len = n
@@ -625,7 +718,7 @@ fn ic_paste_clipboard() {
     u64 buf = tab_buf(idx)
     u64 len = tab_len(idx)
     u64 cur = tab_cur(idx)
-    if len + g_clip_len + 2 >= 65535 { return }
+    if len + g_clip_len + 2 >= 524287 { return }
     u64 i = len
     while i > cur {
         store8(buf + i + g_clip_len - 1, load8(buf + i - 1))
@@ -640,13 +733,12 @@ fn ic_paste_clipboard() {
     tab_set_dirty(idx, 1)
 }
 
-fn ic_insert_char(u64 ch) {
-    ic_delete_selection()
+fn ic_insert_char_raw(u64 ch) {
     u64 idx = g_tab_cur
     u64 buf = tab_buf(idx)
     u64 len = tab_len(idx)
     u64 cur = tab_cur(idx)
-    if buf == 0 || len + 2 >= 65535 { return }
+    if buf == 0 || len + 2 >= 524287 { return }
     if cur > len { cur = len }
     if ch == 10 || ch == 32 { ic_undo_push() }
     u64 i = len
@@ -662,10 +754,40 @@ fn ic_insert_char(u64 ch) {
     tab_set_dirty(idx, 1)
 }
 
+fn ic_insert_char(u64 ch) {
+    ic_delete_selection()
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    // Skip-over matching closer if cursor is already before it
+    if cur < len && (ch == 41 || ch == 125 || ch == 93 || ch == 34) && load8(buf + cur) == ch {
+        tab_set_cur(idx, cur + 1)
+        return
+    }
+    // Auto-close pairs when next char is EOF, whitespace, or a closer
+    u64 closer = 0
+    if ch == 40  { closer = 41 }  // ( -> )
+    if ch == 123 { closer = 125 } // { -> }
+    if ch == 91  { closer = 93 }  // [ -> ]
+    if ch == 34  { closer = 34 }  // " -> "
+    if closer != 0 {
+        u64 nxt = 0
+        if cur < len { nxt = load8(buf + cur) }
+        if cur == len || nxt == 10 || nxt == 32 || nxt == 9 || nxt == 41 || nxt == 125 || nxt == 93 || nxt == 44 || nxt == 59 {
+            ic_insert_char_raw(ch)
+            ic_insert_char_raw(closer)
+            tab_set_cur(idx, tab_cur(idx) - 1)
+            return
+        }
+    }
+    ic_insert_char_raw(ch)
+}
+
 fn ic_insert_str(u64 s) {
     ic_undo_push()
     u64 i = 0
-    while load8(s + i) != 0 && i < 64 { ic_insert_char(load8(s + i)); i = i + 1 }
+    while load8(s + i) != 0 && i < 64 { ic_insert_char_raw(load8(s + i)); i = i + 1 }
 }
 
 fn ic_insert_newline() {
@@ -673,15 +795,28 @@ fn ic_insert_newline() {
     ic_undo_push()
     u64 idx = g_tab_cur
     u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
     u64 cur = tab_cur(idx)
     u64 ls = cur
     while ls > 0 && load8(buf + ls - 1) != 10 { ls = ls - 1 }
-    u64 ind = 0
-    while ls + ind < cur && load8(buf + ls + ind) == 32 && ind < 32 { ind = ind + 1 }
-    if cur > 0 && load8(buf + cur - 1) == 123 && ind + 4 <= 32 { ind = ind + 4 }
-    ic_insert_char(10)
+    u64 base_ind = 0
+    while ls + base_ind < cur && load8(buf + ls + base_ind) == 32 && base_ind < 32 { base_ind = base_ind + 1 }
+    u64 ind = base_ind
+    u64 between_braces = 0
+    if cur > 0 && load8(buf + cur - 1) == 123 {
+        if ind + 4 <= 32 { ind = ind + 4 }
+        if cur < len && load8(buf + cur) == 125 { between_braces = 1 }
+    }
+    ic_insert_char_raw(10)
     u64 k = 0
-    while k < ind { ic_insert_char(32); k = k + 1 }
+    while k < ind { ic_insert_char_raw(32); k = k + 1 }
+    if between_braces != 0 {
+        u64 mid_cur = tab_cur(idx)
+        ic_insert_char_raw(10)
+        u64 j = 0
+        while j < base_ind { ic_insert_char_raw(32); j = j + 1 }
+        tab_set_cur(idx, mid_cur)
+    }
 }
 
 fn ic_backspace() {
@@ -691,7 +826,23 @@ fn ic_backspace() {
     u64 len = tab_len(idx)
     u64 cur = tab_cur(idx)
     if buf == 0 || cur == 0 || len == 0 { return }
-    if load8(buf + cur - 1) == 10 { ic_undo_push() }
+    // Delete both chars of an empty auto-closed pair
+    u64 prev_c = load8(buf + cur - 1)
+    if cur < len {
+        u64 next_c = load8(buf + cur)
+        if (prev_c == 40 && next_c == 41) || (prev_c == 123 && next_c == 125) ||
+           (prev_c == 91 && next_c == 93) || (prev_c == 34 && next_c == 34) {
+            u64 j = cur - 1
+            while j + 2 < len { store8(buf + j, load8(buf + j + 2)); j = j + 1 }
+            len = len - 2; cur = cur - 1
+            store8(buf + len, 0)
+            tab_set_len(idx, len)
+            tab_set_cur(idx, cur)
+            tab_set_dirty(idx, 1)
+            return
+        }
+    }
+    if prev_c == 10 { ic_undo_push() }
     u64 i = cur - 1
     while i + 1 < len { store8(buf + i, load8(buf + i + 1)); i = i + 1 }
     len = len - 1; cur = cur - 1
@@ -758,6 +909,228 @@ fn ic_move_down() {
     if col > next_len { col = next_len }
     tab_set_cur(idx, next_ls + col)
     tab_set_sel(idx, 0 - 1)
+}
+
+fn ic_is_word_ch(u64 c) -> u64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 { return 1 }
+    return 0
+}
+
+fn ic_word_left() {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 c = tab_cur(idx)
+    while c > 0 && ic_is_word_ch(load8(buf + c - 1)) == 0 { c = c - 1 }
+    while c > 0 && ic_is_word_ch(load8(buf + c - 1)) != 0 { c = c - 1 }
+    tab_set_cur(idx, c)
+}
+
+fn ic_word_right() {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 c = tab_cur(idx)
+    while c < len && ic_is_word_ch(load8(buf + c)) != 0 { c = c + 1 }
+    while c < len && ic_is_word_ch(load8(buf + c)) == 0 { c = c + 1 }
+    tab_set_cur(idx, c)
+}
+
+fn ic_backspace_word() {
+    if ic_delete_selection() != 0 { return }
+    u64 idx = g_tab_cur
+    u64 cur = tab_cur(idx)
+    if cur == 0 { return }
+    ic_word_left()
+    u64 start = tab_cur(idx)
+    if start < cur {
+        tab_set_sel(idx, start)
+        tab_set_cur(idx, cur)
+        ic_delete_selection()
+    }
+}
+
+fn ic_toggle_comment() {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 a = tab_cur(idx)
+    u64 b = a
+    i64 anc = tab_sel(idx)
+    if anc >= 0 {
+        a = anc; b = tab_cur(idx)
+        if a > b { u64 t = a; a = b; b = t }
+    }
+    u64 p = ic_line_start(buf, a)
+    u64 end_p = ic_line_end(buf, len, b)
+    ic_undo_push()
+    // Check if first line is already commented (after leading spaces)
+    u64 fsp = p
+    while fsp < len && load8(buf + fsp) == 32 { fsp = fsp + 1 }
+    u64 uncomment = 0
+    if fsp + 1 < len && load8(buf + fsp) == 47 && load8(buf + fsp + 1) == 47 { uncomment = 1 }
+
+    u64 lp = p
+    while lp <= end_p && lp <= len {
+        u64 sp = lp
+        while sp < len && load8(buf + sp) == 32 { sp = sp + 1 }
+        if uncomment != 0 {
+            if sp + 1 < len && load8(buf + sp) == 47 && load8(buf + sp + 1) == 47 {
+                u64 rem = 2
+                if sp + 2 < len && load8(buf + sp + 2) == 32 { rem = 3 }
+                u64 i = sp
+                while i + rem < len { store8(buf + i, load8(buf + i + rem)); i = i + 1 }
+                len = len - rem
+                if end_p >= rem { end_p = end_p - rem } else { end_p = 0 }
+                if tab_cur(idx) > sp {
+                    if tab_cur(idx) >= rem { tab_set_cur(idx, tab_cur(idx) - rem) }
+                }
+            }
+        } else {
+            if len + 4 < 524287 {
+                u64 i = len
+                while i > sp { store8(buf + i + 3 - 1, load8(buf + i - 1)); i = i - 1 }
+                store8(buf + sp, 47); store8(buf + sp + 1, 47); store8(buf + sp + 2, 32)
+                len = len + 3
+                end_p = end_p + 3
+                if tab_cur(idx) >= sp { tab_set_cur(idx, tab_cur(idx) + 3) }
+            }
+        }
+        u64 le = ic_line_end(buf, len, lp)
+        if le >= len { break }
+        lp = le + 1
+    }
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_sel(idx, 0 - 1)
+    tab_set_dirty(idx, 1)
+}
+
+fn ic_duplicate_line() {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    u64 ls = ic_line_start(buf, cur)
+    u64 le = ic_line_end(buf, len, cur)
+    u64 llen = le - ls
+    if len + llen + 2 >= 524287 { return }
+    ic_undo_push()
+    u64 ins = llen + 1
+    u64 i = len
+    while i > le { store8(buf + i + ins - 1, load8(buf + i - 1)); i = i - 1 }
+    store8(buf + le, 10)
+    if llen > 0 { ic_memcpy(buf + le + 1, buf + ls, llen) }
+    len = len + ins
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, cur + ins)
+    tab_set_sel(idx, 0 - 1)
+    tab_set_dirty(idx, 1)
+}
+
+fn ic_delete_line() {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    u64 ls = ic_line_start(buf, cur)
+    u64 le = ic_line_end(buf, len, cur)
+    u64 del_a = ls
+    u64 del_b = le
+    if del_b < len { del_b = del_b + 1 }
+    else if del_a > 0 { del_a = del_a - 1 }
+    if del_a == del_b { return }
+    ic_undo_push()
+    u64 d = del_b - del_a
+    u64 i = del_a
+    while i + d < len { store8(buf + i, load8(buf + i + d)); i = i + 1 }
+    len = len - d
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    if del_a > len { del_a = len }
+    tab_set_cur(idx, del_a)
+    tab_set_sel(idx, 0 - 1)
+    tab_set_dirty(idx, 1)
+}
+
+fn ic_move_line(i64 dir) {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    u64 ls = ic_line_start(buf, cur)
+    u64 le = ic_line_end(buf, len, cur)
+    u64 col = cur - ls
+    if dir < 0 {
+        if ls == 0 { return }
+        u64 prev_end = ls - 1
+        u64 prev_ls = ic_line_start(buf, prev_end)
+        u64 len1 = prev_end - prev_ls
+        u64 len2 = le - ls
+        u64 tmp = ide_mem_alloc(len1 + len2 + 4)
+        if tmp == 0 { return }
+        ic_undo_push()
+        ic_memcpy(tmp, buf + ls, len2)
+        store8(tmp + len2, 10)
+        ic_memcpy(tmp + len2 + 1, buf + prev_ls, len1)
+        ic_memcpy(buf + prev_ls, tmp, len1 + len2 + 1)
+        tab_set_cur(idx, prev_ls + col)
+        tab_set_sel(idx, 0 - 1)
+        tab_set_dirty(idx, 1)
+    } else {
+        if le >= len { return }
+        u64 next_ls = le + 1
+        u64 next_end = ic_line_end(buf, len, next_ls)
+        u64 len1 = le - ls
+        u64 len2 = next_end - next_ls
+        u64 tmp = ide_mem_alloc(len1 + len2 + 4)
+        if tmp == 0 { return }
+        ic_undo_push()
+        ic_memcpy(tmp, buf + next_ls, len2)
+        store8(tmp + len2, 10)
+        ic_memcpy(tmp + len2 + 1, buf + ls, len1)
+        ic_memcpy(buf + ls, tmp, len1 + len2 + 1)
+        tab_set_cur(idx, ls + len2 + 1 + col)
+        tab_set_sel(idx, 0 - 1)
+        tab_set_dirty(idx, 1)
+    }
+}
+
+fn ic_find_matching_bracket(u64 buf, u64 len, u64 cur) -> i64 {
+    i64 pos = 0 - 1
+    if cur < len {
+        u64 c = load8(buf + cur)
+        if c == 40 || c == 41 || c == 123 || c == 125 || c == 91 || c == 93 { pos = cur }
+    }
+    if pos < 0 && cur > 0 {
+        u64 c = load8(buf + cur - 1)
+        if c == 40 || c == 41 || c == 123 || c == 125 || c == 91 || c == 93 { pos = cur - 1 }
+    }
+    if pos < 0 { return 0 - 1 }
+    u64 ch = load8(buf + pos)
+    u64 match_c = 0
+    i64 step = 1
+    if ch == 40  { match_c = 41;  step = 1 }
+    else if ch == 123 { match_c = 125; step = 1 }
+    else if ch == 91  { match_c = 93;  step = 1 }
+    else if ch == 41  { match_c = 40;  step = 0 - 1 }
+    else if ch == 125 { match_c = 123; step = 0 - 1 }
+    else if ch == 93  { match_c = 91;  step = 0 - 1 }
+    else { return 0 - 1 }
+    i64 depth = 0
+    i64 p = pos
+    u64 limit = 0
+    while p >= 0 && p < len && limit < 16384 {
+        u64 x = load8(buf + p)
+        if x == ch { depth = depth + 1 }
+        else if x == match_c {
+            depth = depth - 1
+            if depth == 0 { return p }
+        }
+        p = p + step
+        limit = limit + 1
+    }
+    return 0 - 1
 }
 
 fn ic_ensure_visible(i64 vis_lines) {
@@ -895,7 +1268,7 @@ fn ic_prompt_submit() {
         u64 new_len = g_prompt_len - (sep + 2)
         u64 buf = tab_buf(g_tab_cur)
         u64 len = tab_len(g_tab_cur)
-        u64 tmp = ide_mem_alloc(65536)
+        u64 tmp = ide_mem_alloc(524288)
         if tmp == 0 { return }
         u64 out = 0
         u64 p = 0
@@ -910,13 +1283,13 @@ fn ic_prompt_submit() {
                     k = k + 1
                 }
             }
-            if matched != 0 && out + new_len + 2 < 65536 {
+            if matched != 0 && out + new_len + 2 < 524288 {
                 ic_memcpy(tmp + out, new_ptr, new_len)
                 out = out + new_len
                 p = p + old_len
                 count = count + 1
             } else {
-                if out + 2 < 65536 { store8(tmp + out, load8(buf + p)); out = out + 1 }
+                if out + 2 < 524288 { store8(tmp + out, load8(buf + p)); out = out + 1 }
                 p = p + 1
             }
         }
@@ -936,6 +1309,127 @@ fn ic_prompt_submit() {
     } else if mode == 7 {
         // Project-Wide Search (Ctrl+Shift+F)
         ic_search_project(g_prompt_buf, g_prompt_len)
+    }
+}
+
+// ---- Quick Open (Ctrl+P) & Symbol Outline (Ctrl+Shift+O) Palette ----
+
+fn ic_tolower(u64 c) -> u64 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn ic_fuzzy_match(u64 hay, u64 q, u64 qlen) -> u64 {
+    if qlen == 0 { return 1 }
+    u64 hi = 0
+    u64 qi = 0
+    while load8(hay + hi) != 0 && qi < qlen {
+        if ic_tolower(load8(hay + hi)) == ic_tolower(load8(q + qi)) { qi = qi + 1 }
+        hi = hi + 1
+    }
+    if qi == qlen { return 1 }
+    return 0
+}
+
+fn ic_pal_add(u64 lbl, u64 line_num) {
+    if g_pal_cnt >= 64 { return }
+    if ic_fuzzy_match(lbl, g_pal_q, g_pal_qlen) == 0 { return }
+    ic_strcpy(g_pal_labels + g_pal_cnt * 128, lbl, 124)
+    store64(g_pal_lines + g_pal_cnt * 8, line_num)
+    g_pal_cnt = g_pal_cnt + 1
+}
+
+fn ic_pal_rebuild() {
+    g_pal_cnt = 0
+    if g_pal_mode == 1 {
+        // Quick Open: open tabs + project files (deduped)
+        u64 ti = 0
+        while ti < g_tab_cnt {
+            ic_pal_add(tab_fname(ti), 0)
+            ti = ti + 1
+        }
+        u64 fi = 0
+        while fi < g_proj_cnt {
+            u64 fnm = g_proj_pool + fi * 128
+            if ide_tab_find(fnm) < 0 { ic_pal_add(fnm, 0) }
+            fi = fi + 1
+        }
+    } else if g_pal_mode == 2 {
+        // Symbol Outline: scan active buffer for fn / struct / enum declarations
+        u64 buf = tab_buf(g_tab_cur)
+        u64 len = tab_len(g_tab_cur)
+        u64 ln = 1
+        u64 p = 0
+        while p < len && g_pal_cnt < 64 {
+            u64 ls = p
+            while p < len && load8(buf + p) != 10 { p = p + 1 }
+            u64 le = p
+            u64 s = ls
+            while s < le && load8(buf + s) == 32 { s = s + 1 }
+            u64 match_kind = 0
+            u64 ns = 0
+            if s + 3 < le && load8(buf + s) == 102 && load8(buf + s + 1) == 110 && load8(buf + s + 2) == 32 {
+                match_kind = 1; ns = s + 3 // "fn "
+            } else if s + 7 < le && load8(buf + s) == 115 && load8(buf + s + 1) == 116 && load8(buf + s + 2) == 114 &&
+                      load8(buf + s + 3) == 117 && load8(buf + s + 4) == 99 && load8(buf + s + 5) == 116 && load8(buf + s + 6) == 32 {
+                match_kind = 2; ns = s + 7 // "struct "
+            } else if s + 5 < le && load8(buf + s) == 101 && load8(buf + s + 1) == 110 && load8(buf + s + 2) == 117 &&
+                      load8(buf + s + 3) == 109 && load8(buf + s + 4) == 32 {
+                match_kind = 3; ns = s + 5 // "enum "
+            }
+            if match_kind != 0 {
+                while ns < le && load8(buf + ns) == 32 { ns = ns + 1 }
+                u64 ne = ns
+                while ne < le && ic_is_word_ch(load8(buf + ne)) != 0 { ne = ne + 1 }
+                if ne > ns {
+                    u8[128] sym
+                    u64 sp = 0
+                    if match_kind == 1 { sp = ic_strcpy(sym, "fn ", 120) }
+                    else if match_kind == 2 { sp = ic_strcpy(sym, "struct ", 120) }
+                    else { sp = ic_strcpy(sym, "enum ", 120) }
+                    u64 nlen = ne - ns
+                    if nlen > 80 { nlen = 80 }
+                    ic_memcpy(sym + sp, buf + ns, nlen)
+                    sp = sp + nlen
+                    sp = ic_strcat(sym, sp, "  :", 120)
+                    ic_append_u64(sym, sp, ln, 124)
+                    ic_pal_add(sym, ln)
+                }
+            }
+            if p < len { p = p + 1 }
+            ln = ln + 1
+        }
+    }
+    if g_pal_sel >= g_pal_cnt { g_pal_sel = g_pal_cnt - 1 }
+    if g_pal_sel < 0 { g_pal_sel = 0 }
+}
+
+fn ic_pal_open(u64 mode) {
+    g_prompt_mode = 0
+    g_files_ui = 0
+    g_pal_mode = mode
+    g_pal_qlen = 0
+    store8(g_pal_q, 0)
+    g_pal_sel = 0
+    ic_pal_rebuild()
+    if g_is_mobile != 0 && g_kb_open == 0 { g_act_flags = g_act_flags | 4 }
+}
+
+fn ic_pal_submit() {
+    u64 mode = g_pal_mode
+    g_pal_mode = 0
+    if g_pal_cnt == 0 || g_pal_sel < 0 || g_pal_sel >= g_pal_cnt { return }
+    if mode == 1 {
+        u64 fnm = g_pal_labels + g_pal_sel * 128
+        i64 ti = ide_tab_find(fnm)
+        if ti >= 0 { g_tab_cur = ti }
+        else {
+            ic_strcpy(g_req_open_fname, fnm, 124)
+            g_act_flags = g_act_flags | 8
+        }
+    } else if mode == 2 {
+        u64 ln = load64(g_pal_lines + g_pal_sel * 8)
+        if ln > 0 { ic_goto_line(ln) }
     }
 }
 
@@ -1086,7 +1580,7 @@ fn ic_has_sidebar() -> u64 {
     if g_is_mobile == 0 && g_cw >= 920 { return 1 }
     return 0
 }
-fn ic_side_w() -> i64 { if ic_has_sidebar() != 0 { return 224 } return 0 }
+fn ic_side_w() -> i64 { if ic_has_sidebar() != 0 { return g_side_w_user } return 0 }
 fn ic_bar_y() -> i64  { return g_safe_top }
 fn ic_bar_h() -> i64  { if g_is_mobile != 0 { return 58 } return 48 }
 fn ic_tabs_y() -> i64 { return ic_bar_y() + ic_bar_h() }
@@ -1097,7 +1591,7 @@ fn ic_stat_h() -> i64 { return 26 }
 fn ic_ed_h() -> i64 {
     i64 usable = g_ch - ic_ed_y() - g_safe_bot - ic_sym_h() - ic_stat_h()
     if g_is_mobile != 0 { return (usable * 56) / 100 }
-    return (usable * 65) / 100
+    return (usable * g_ed_pct) / 100
 }
 fn ic_sym_y() -> i64  { return ic_ed_y() + ic_ed_h() }
 fn ic_con_y() -> i64  { return ic_sym_y() + ic_sym_h() }
@@ -1119,9 +1613,32 @@ fn ide_core_zoom_step(i64 dir) {
 }
 
 // ---- Keyboard Input Entrypoint (All Platforms) ----
-// Special codes: 8=BS, 9=TAB, 10=ENTER, 27=ESC, 127=DEL, 256=UP, 257=DOWN, 258=LEFT, 259=RIGHT, 260=HOME, 261=END, 262=F2
-fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
+// Special codes: 8=BS, 9=TAB, 10=ENTER, 27=ESC, 127=DEL, 256=UP, 257=DOWN, 258=LEFT, 259=RIGHT, 260=HOME, 261=END, 262=F2, 263=F12, 264=F8
+fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
     if ch == 0 { return }
+
+    // Quick Open / Symbol Outline palette intercepts all keyboard input while open
+    if g_pal_mode != 0 {
+        if ch == 27 { g_pal_mode = 0; return }
+        if ch == 10 { ic_pal_submit(); return }
+        if ch == 256 { if g_pal_sel > 0 { g_pal_sel = g_pal_sel - 1 }; return }
+        if ch == 257 { if g_pal_sel + 1 < g_pal_cnt { g_pal_sel = g_pal_sel + 1 }; return }
+        if ch == 8 {
+            if g_pal_qlen > 0 {
+                g_pal_qlen = g_pal_qlen - 1
+                store8(g_pal_q + g_pal_qlen, 0)
+                ic_pal_rebuild()
+            }
+            return
+        }
+        if ch >= 32 && ch <= 126 && g_pal_qlen < 110 {
+            store8(g_pal_q + g_pal_qlen, ch)
+            g_pal_qlen = g_pal_qlen + 1
+            store8(g_pal_q + g_pal_qlen, 0)
+            ic_pal_rebuild()
+        }
+        return
+    }
 
     // Inline prompt intercepts all keyboard input while open
     if g_prompt_mode != 0 {
@@ -1155,8 +1672,32 @@ fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
         ic_goto_definition()
         return
     }
+    if ch == 264 {
+        if shift != 0 { ic_jump_diag(0 - 1) } else { ic_jump_diag(1) }
+        return
+    }
+
+    // Alt+Up / Alt+Down: move line
+    if alt != 0 && (ch == 256 || ch == 257) {
+        if ch == 256 { ic_move_line(0 - 1) } else { ic_move_line(1) }
+        ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+        return
+    }
 
     if ctrl != 0 {
+        if ch == 8 { ic_backspace_word(); ic_ensure_visible((ic_ed_h() - 12) / ic_line_h()); return } // Ctrl+Backspace
+        if ch == 258 || ch == 259 {
+            if shift != 0 {
+                if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
+            } else {
+                tab_set_sel(g_tab_cur, 0 - 1)
+            }
+            if ch == 258 { ic_word_left() } else { ic_word_right() }
+            ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+            return
+        }
+        if ch == 47 || ch == 63 { ic_toggle_comment(); return }            // Ctrl+/ Comment Toggle
+        if ch == 112 || ch == 80 { ic_pal_open(1); return }                // Ctrl+P Quick Open
         if ch == 115 || ch == 83 { g_act_flags = g_act_flags | 2; return } // Ctrl+S Save All
         if ch == 114 || ch == 82 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }; return } // Ctrl+R Run
         if ch == 98  || ch == 66 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return } // Ctrl+B Build APK
@@ -1177,8 +1718,20 @@ fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
         }
         if ch == 104 || ch == 72 { ic_prompt_open(6, ""); return }         // Ctrl+H Replace (old->new)
         if ch == 103 || ch == 71 { ic_prompt_open(5, ""); return }         // Ctrl+G Go-to-Line
-        if ch == 100 || ch == 68 { ic_goto_definition(); return }          // Ctrl+D Go-to-Definition
-        if ch == 111 || ch == 79 { ic_prompt_open(4, "./workspace"); return } // Ctrl+O Open Dir
+        if ch == 100 || ch == 68 {
+            if shift != 0 || ch == 68 { ic_duplicate_line(); ic_ensure_visible((ic_ed_h() - 12) / ic_line_h()) } // Ctrl+Shift+D
+            else { ic_goto_definition() }                                  // Ctrl+D Go-to-Definition
+            return
+        }
+        if ch == 107 || ch == 75 {
+            if shift != 0 || ch == 75 { ic_delete_line(); ic_ensure_visible((ic_ed_h() - 12) / ic_line_h()) } // Ctrl+Shift+K
+            return
+        }
+        if ch == 111 || ch == 79 {
+            if shift != 0 || ch == 79 { ic_pal_open(2) }                   // Ctrl+Shift+O Symbol Outline
+            else { ic_prompt_open(4, "./workspace") }                      // Ctrl+O Open Dir
+            return
+        }
         if ch == 97  || ch == 65 { tab_set_sel(g_tab_cur, 0); tab_set_cur(g_tab_cur, tab_len(g_tab_cur)); return } // Ctrl+A
         if ch == 99  || ch == 67 { ic_copy_selection(0); return }          // Ctrl+C
         if ch == 120 || ch == 88 { ic_copy_selection(1); return }          // Ctrl+X
@@ -1217,8 +1770,12 @@ fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
     ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
 }
 
+fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
+    ide_core_key_mod(ch, ctrl, shift, 0)
+}
+
 fn ide_core_key(u64 ch, u64 ctrl) {
-    ide_core_key_ex(ch, ctrl, 0)
+    ide_core_key_mod(ch, ctrl, 0, 0)
 }
 
 // ---- Syntax Highlighting Classifier ----
@@ -1522,12 +2079,12 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         tx = tx + tw
         ti = ti + 1
     }
-    if g_tab_cnt < 8 && tx + 36 <= g_cw {
+    if g_tab_cnt < 12 && tx + 36 <= g_cw {
         ic_rect(tx + 4, ty + 4, 28, 28, 0x21262D, 255)
         ic_text(tx + 13, ty + 24, "+", fn16, 256, 0xE6EDF3)
     }
 
-    // 4. Code Editor Pane (exact char-range selection + horizontal scroll_x)
+    // 4. Code Editor Pane (exact char-range selection + horizontal scroll_x + diagnostics + bracket match)
     i64 gx0 = sidew
     i64 line_h = ic_line_h()
     i64 base_o = ic_base_off()
@@ -1540,8 +2097,8 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
     i64 ascr   = tab_scr(g_tab_cur)
     i64 ascr_x = tab_scr_x(g_tab_cur)
     i64 asel   = tab_sel(g_tab_cur)
-    u64 err_on_this_tab = 0
-    if g_err_line > 0 && ic_streq(g_err_fname, tab_fname(g_tab_cur)) != 0 { err_on_this_tab = 1 }
+    u64 afname = tab_fname(g_tab_cur)
+    i64 mb_pos = ic_find_matching_bracket(abuf, alen, acur)
 
     u64 cur_ln_1 = 1
     u64 cur_col_1 = 1
@@ -1565,8 +2122,30 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
                 cur_col = acur - ls
                 ic_rect(gx0 + 53, row_top, g_cw - (gx0 + 53), line_h, 0x161B22, 255)
             }
-            if err_on_this_tab != 0 && (ln + 1) == g_err_line {
+            u64 dsev = ic_diag_sev_at(afname, ln + 1)
+            if dsev == 1 {
                 ic_rect(gx0 + 53, row_top, g_cw - (gx0 + 53), line_h, 0x5A1E1E, 140)
+                ic_rect(gx0 + 53, row_top + line_h - 2, g_cw - (gx0 + 53), 2, 0xF85149, 210)
+            } else if dsev == 2 {
+                ic_rect(gx0 + 53, row_top, g_cw - (gx0 + 53), line_h, 0x4A3A14, 120)
+                ic_rect(gx0 + 53, row_top + line_h - 2, g_cw - (gx0 + 53), 2, 0xD29922, 190)
+            }
+            // Matching bracket highlight box
+            if mb_pos >= 0 && mb_pos >= ls && mb_pos < ls + llen {
+                u64 mc = mb_pos - ls
+                if mc < 250 {
+                    u8[256] mpfx
+                    if mc > 0 { ic_memcpy(mpfx, abuf + ls, mc) }
+                    store8(mpfx + mc, 0)
+                    i64 mx0 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, mpfx, g_zoom_q8)
+                    u8[2] mch
+                    store8(mch, load8(abuf + mb_pos)); store8(mch + 1, 0)
+                    i64 mw = kr_fb_measure_text(f24, mch, g_zoom_q8)
+                    if mw < 8 { mw = 8 }
+                    if mx0 >= gx0 + 53 {
+                        ic_rect(mx0 - 1, row_top + 2, mw + 2, line_h - 4, 0x2F4F6F, 200)
+                    }
+                }
             }
             // Exact character-range selection highlight [sel_x0 .. sel_x1]
             if asel >= 0 {
@@ -1590,7 +2169,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
                 }
             }
             u64 sc = 0
-            if cur_col >= 0 && blink != 0 && g_prompt_mode == 0 { sc = 1 }
+            if cur_col >= 0 && blink != 0 && g_prompt_mode == 0 && g_pal_mode == 0 { sc = 1 }
             ic_draw_code_line(gx0 + 60 - ascr_x, base_y, abuf + ls, llen, cur_col, sc, f24)
         }
         if p >= alen { break }
@@ -1610,7 +2189,14 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_append_u64(lnum, 0, ascr + gln + 1, 10)
         u64 lcol = 0x484F58
         if (ascr + gln + 1) == cur_ln_1 { lcol = 0xE6EDF3 }
-        if err_on_this_tab != 0 && (ascr + gln + 1) == g_err_line { lcol = 0xF85149 }
+        u64 gdsev = ic_diag_sev_at(afname, ascr + gln + 1)
+        if gdsev == 1 {
+            lcol = 0xF85149
+            ic_rect(gx0 + 4, row_top + line_h / 2 - 3, 6, 6, 0xF85149, 255)
+        } else if gdsev == 2 {
+            lcol = 0xD29922
+            ic_rect(gx0 + 4, row_top + line_h / 2 - 3, 6, 6, 0xD29922, 255)
+        }
         u64 gscale = (g_zoom_q8 * 3 + 256) / 4
         if gscale > 320 { gscale = 320 }
         u64 lnw = kr_fb_measure_text(fn16, lnum, gscale)
@@ -1790,6 +2376,61 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_rect(px + pw - 108, py + 96, 90, 34, 0x238636, 255)
         ic_text(px + pw - 74, py + 119, "OK", fn16, 256, 0xFFFFFF)
     }
+
+    // 10. Quick Open (Ctrl+P) / Symbol Outline (Ctrl+Shift+O) Palette Modal
+    if g_pal_mode != 0 {
+        ic_rect(0, 0, g_cw, g_ch, 0x000000, 160)
+        i64 pw = 580
+        if pw > g_cw - 40 { pw = g_cw - 40 }
+        i64 px = (g_cw - pw) / 2
+        i64 py = by + 64
+        i64 rows = g_pal_cnt
+        if rows > 10 { rows = 10 }
+        if rows < 1 { rows = 1 }
+        i64 ph = 92 + rows * 32
+        ic_rect(px - 1, py - 1, pw + 2, ph + 2, 0x58A6FF, 255)
+        ic_rect(px, py, pw, ph, 0x161B22, 255)
+
+        u64 title = "QUICK OPEN (Ctrl+P):"
+        if g_pal_mode == 2 { title = "SYMBOL OUTLINE (Ctrl+Shift+O):" }
+        ic_text(px + 16, py + 26, title, fn16, 256, 0x8B949E)
+
+        // Filter box
+        ic_rect(px + 14, py + 36, pw - 28, 36, 0x30363D, 255)
+        ic_rect(px + 15, py + 37, pw - 30, 34, 0x0D1117, 255)
+        ic_text_clip(px + 24, py + 61, px + pw - 24, g_pal_q, f24, 256, 0xE6EDF3)
+        if blink != 0 {
+            u64 cw = kr_fb_measure_text(f24, g_pal_q, 256)
+            ic_rect(px + 24 + cw, py + 44, 3, 20, 0xF0B429, 255)
+        }
+
+        if g_pal_cnt == 0 {
+            ic_text(px + 20, py + 104, "(no matches)", fn16, 256, 0x6E7681)
+        } else {
+            i64 start = 0
+            if g_pal_sel >= 10 { start = g_pal_sel - 9 }
+            i64 r = 0
+            while r < 10 && (start + r) < g_pal_cnt {
+                i64 idx_r = start + r
+                i64 ry = py + 82 + r * 32
+                if idx_r == g_pal_sel {
+                    ic_rect(px + 14, ry, pw - 28, 28, 0x1F6FEB, 220)
+                }
+                u64 fg = 0xC9D1D9
+                if idx_r == g_pal_sel { fg = 0xFFFFFF }
+                ic_text_clip(px + 22, ry + 20, px + pw - 22, g_pal_labels + idx_r * 128, fn16, 256, fg)
+                r = r + 1
+            }
+        }
+    }
+
+    // Active splitter drag highlight
+    if g_ptr_down != 0 && g_ptr_pane == 3 && sidew > 0 {
+        ic_rect(sidew - 1, ty, 3, g_ch - ty - ic_stat_h(), 0x58A6FF, 220)
+    }
+    if g_ptr_down != 0 && g_ptr_pane == 4 {
+        ic_rect(sidew, cy - 1, g_cw - sidew, 3, 0x58A6FF, 220)
+    }
 }
 
 // ---- Unified Pointer / Click / Wheel Input ----
@@ -1842,6 +2483,26 @@ fn ide_core_click(i64 x, i64 y) {
     i64 ey    = ic_ed_y()
     i64 eh    = ic_ed_h()
     i64 cy    = ic_con_y()
+
+    // Palette modal clicks
+    if g_pal_mode != 0 {
+        i64 pw = 580; if pw > g_cw - 40 { pw = g_cw - 40 }
+        i64 px = (g_cw - pw) / 2
+        i64 py = by + 64
+        i64 rows = g_pal_cnt; if rows > 10 { rows = 10 }; if rows < 1 { rows = 1 }
+        i64 ph = 92 + rows * 32
+        if x < px || x > px + pw || y < py || y > py + ph { g_pal_mode = 0; return }
+        if y >= py + 82 && g_pal_cnt > 0 {
+            i64 start = 0
+            if g_pal_sel >= 10 { start = g_pal_sel - 9 }
+            i64 r = (y - (py + 82)) / 32
+            if r >= 0 && r < 10 && (start + r) < g_pal_cnt {
+                g_pal_sel = start + r
+                ic_pal_submit()
+            }
+        }
+        return
+    }
 
     // Inline prompt modal clicks
     if g_prompt_mode != 0 {
@@ -2076,14 +2737,41 @@ fn ide_core_wheel(i64 x, i64 y, i64 delta_lines) {
 fn ide_core_pointer(u64 kind, i64 x, i64 y) {
     if kind == 0 {
         g_ptr_down = 1; g_ptr_x0 = x; g_ptr_y0 = y; g_ptr_ly = y; g_ptr_drag = 0
+        i64 sw = ic_side_w()
+        i64 cy = ic_con_y()
+        if g_is_mobile == 0 && g_prompt_mode == 0 && g_pal_mode == 0 && sw > 0 && x >= sw - 5 && x <= sw + 5 && y >= ic_tabs_y() {
+            g_ptr_pane = 3 // sidebar splitter drag
+            return
+        }
+        if g_is_mobile == 0 && g_prompt_mode == 0 && g_pal_mode == 0 && x >= sw && y >= cy - 5 && y <= cy + 5 {
+            g_ptr_pane = 4 // console splitter drag
+            return
+        }
         if y >= ic_ed_y() && y < ic_ed_y() + ic_ed_h() { g_ptr_pane = 1 }
-        else if y >= ic_con_y() { g_ptr_pane = 2 }
+        else if y >= cy { g_ptr_pane = 2 }
         else { g_ptr_pane = 0 }
         if g_is_mobile == 0 { ide_core_click(x, y) }
     } else if kind == 1 && g_ptr_down != 0 {
         if g_is_mobile == 0 {
+            if g_ptr_pane == 3 {
+                i64 nw = x
+                if nw < 140 { nw = 140 }
+                if nw > 420 { nw = 420 }
+                g_side_w_user = nw
+                return
+            }
+            if g_ptr_pane == 4 {
+                i64 usable = g_ch - ic_ed_y() - g_safe_bot - ic_sym_h() - ic_stat_h()
+                if usable > 100 {
+                    i64 pct = ((y - ic_ed_y()) * 100) / usable
+                    if pct < 25 { pct = 25 }
+                    if pct > 85 { pct = 85 }
+                    g_ed_pct = pct
+                }
+                return
+            }
             // Desktop mouse drag-selection inside editor
-            if g_ptr_pane == 1 && g_prompt_mode == 0 && x >= ic_side_w() {
+            if g_ptr_pane == 1 && g_prompt_mode == 0 && g_pal_mode == 0 && x >= ic_side_w() {
                 if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
                 tab_set_cur(g_tab_cur, ic_editor_pos_at(x, y))
             }

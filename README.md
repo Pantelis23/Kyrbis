@@ -20,10 +20,10 @@ No Electron, no Qt, no GTK, no `libX11`, no MSVC/MinGW, no Gradle, no Java, no A
 
 ## Features
 
-- Multi-file tabs (up to 8 open tabs, 64 KiB each) + recursive project explorer sidebar / mobile drawer
-- File management: create named file (`Ctrl+N`), rename (`F2`), delete, open project directory (`Ctrl+O`), save all (`Ctrl+S`)
-- Editing: syntax highlighting, editor zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel`), undo/redo (`Ctrl+Z`/`Ctrl+Y`), selection + OS clipboard (`Ctrl+A`/`C`/`X`/`V` on X11, Win32, macOS `NSPasteboard`, Android `ClipboardManager`)
-- Navigation & Search: Find (`Ctrl+F`), Find & Replace All (`Ctrl+H`, `old->new`), Project-wide Search (`Ctrl+Shift+F`), Go-to-Line (`Ctrl+G`), Go-to-Definition (`F12` / `Ctrl+D`), clickable `<file>:<line>:` console rows
+- Multi-file tabs (up to 12 open tabs, 512 KiB each) + recursive project explorer sidebar (up to 128 files) / mobile drawer + mouse-draggable sidebar & console splitters
+- File management: create named file (`Ctrl+N`), rename (`F2`), delete, open project directory (`Ctrl+O`), save all (`Ctrl+S`), fuzzy Quick Open (`Ctrl+P`)
+- Editing: syntax highlighting, auto-close pairs (`()`, `{}`, `[]`, `""`) + smart indent & matching bracket highlight, editor zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel`), comment toggle (`Ctrl+/`), duplicate line (`Ctrl+Shift+D`), delete line (`Ctrl+Shift+K`), move line (`Alt+Up`/`Alt+Down`), word jump/delete (`Ctrl+Left`/`Right`/`Backspace`), undo/redo (`Ctrl+Z`/`Ctrl+Y`), selection + OS clipboard (`Ctrl+A`/`C`/`X`/`V`)
+- Navigation & Diagnostics: Symbol Outline (`Ctrl+Shift+O`), Find (`Ctrl+F`), Find & Replace All (`Ctrl+H`, `old->new`), Project-wide Search (`Ctrl+Shift+F`), Go-to-Line (`Ctrl+G`), Go-to-Definition (`F12` / `Ctrl+D`), multi-diagnostic error/warning gutter markers + underlines (`F8` / `Shift+F8`), clickable `<file>:<line>:` console rows
 - One-click compile & run (`Ctrl+R`) and standalone APK export (`Ctrl+B` / `[APK]`)
 
 ## Build

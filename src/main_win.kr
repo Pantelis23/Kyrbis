@@ -90,7 +90,7 @@ fn win_os_clip_paste() {
             u64 ptr = w64_c1(p_GlobalLock, hmem)
             if ptr != 0 {
                 u64 n = ic_strlen(ptr)
-                if n >= 65535 { n = 65534 }
+                if n >= 524287 { n = 524286 }
                 // Strip \r so editor stays clean LF
                 u64 out = 0
                 u64 i = 0
@@ -179,7 +179,7 @@ fn win_open_disk_file(u64 fname) {
     u64 h = w64_call(p_CreateFileA, args, 7)
     if h == 0 || h == 0xFFFFFFFFFFFFFFFF { return }
     u64 sz = w64_c2(p_GetFileSize, h, 0)
-    if sz < 65535 {
+    if sz < 524287 {
         u64 tmp = alloc(sz + 1)
         u32[2] got
         store32(got, 0)
@@ -212,7 +212,7 @@ fn win_search_disk_project() {
     u64 q = g_req_search
     u64 qlen = ic_strlen(q)
     if qlen == 0 { return }
-    u64 tmp = alloc(65536)
+    u64 tmp = alloc(524288)
     if tmp == 0 { return }
     u64[8] args
     u32[2] got
@@ -234,7 +234,7 @@ fn win_search_disk_project() {
             u64 h = w64_call(p_CreateFileA, args, 7)
             if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
                 store32(got, 0)
-                w64_c5(p_ReadFile, h, tmp, 65535, got, 0)
+                w64_c5(p_ReadFile, h, tmp, 524287, got, 0)
                 w64_c1(p_CloseHandle, h)
                 u64 n = load32(got)
                 if n > 0 {
@@ -450,11 +450,13 @@ fn main() -> u64 {
                 else if ch == 1  { ide_core_key(97,  1) } // Ctrl+A
                 else if ch == 2  { ide_core_key(98,  1) } // Ctrl+B
                 else if ch == 3  { ide_core_key(99,  1) } // Ctrl+C
-                else if ch == 4  { ide_core_key(100, 1) } // Ctrl+D
+                else if ch == 4  { ide_core_key_ex(100, 1, g_win_shift) } // Ctrl+D / Ctrl+Shift+D
                 else if ch == 6  { ide_core_key_ex(102, 1, g_win_shift) } // Ctrl+F / Ctrl+Shift+F
                 else if ch == 7  { ide_core_key(103, 1) } // Ctrl+G
+                else if ch == 11 { ide_core_key_ex(107, 1, g_win_shift) } // Ctrl+Shift+K
                 else if ch == 14 { ide_core_key(110, 1) } // Ctrl+N
-                else if ch == 15 { ide_core_key(111, 1) } // Ctrl+O
+                else if ch == 15 { ide_core_key_ex(111, 1, g_win_shift) } // Ctrl+O / Ctrl+Shift+O
+                else if ch == 16 { ide_core_key(112, 1) } // Ctrl+P Quick Open
                 else if ch == 18 { ide_core_key(114, 1) } // Ctrl+R
                 else if ch == 19 { ide_core_key(115, 1) } // Ctrl+S
                 else if ch == 22 { ide_core_key(118, 1) } // Ctrl+V
@@ -468,16 +470,18 @@ fn main() -> u64 {
                 u64 md = load64(ev + 16)
                 u64 sh = md & 1
                 u64 ct = (md >> 2) & 1
-                if ks == 0xFF52 { ide_core_key_ex(256, 0, sh) }
-                else if ks == 0xFF54 { ide_core_key_ex(257, 0, sh) }
-                else if ks == 0xFF51 { ide_core_key_ex(258, 0, sh) }
-                else if ks == 0xFF53 { ide_core_key_ex(259, 0, sh) }
-                else if ks == 0xFF50 { ide_core_key_ex(260, 0, sh) }
-                else if ks == 0xFF57 { ide_core_key_ex(261, 0, sh) }
+                u64 al = (md >> 3) & 1
+                if ks == 0xFF52 { ide_core_key_mod(256, ct, sh, al) }
+                else if ks == 0xFF54 { ide_core_key_mod(257, ct, sh, al) }
+                else if ks == 0xFF51 { ide_core_key_mod(258, ct, sh, al) }
+                else if ks == 0xFF53 { ide_core_key_mod(259, ct, sh, al) }
+                else if ks == 0xFF50 { ide_core_key_mod(260, ct, sh, al) }
+                else if ks == 0xFF57 { ide_core_key_mod(261, ct, sh, al) }
                 else if ks == 0xFFFF { ide_core_key(127, 0) }
                 else if ks == 0xFFBF { ide_core_key(262, 0) }
+                else if ks == 0xFFC5 { ide_core_key_mod(264, 0, sh, 0) }
                 else if ks == 0xFFC9 { ide_core_key(263, 0) }
-                else if ct != 0 && (ks == 61 || ks == 45 || ks == 48) { ide_core_key_ex(ks, 1, sh) }
+                else if ct != 0 && (ks == 61 || ks == 45 || ks == 48 || ks == 47 || ks == 8) { ide_core_key_mod(ks, 1, sh, al) }
             } else if et == 2 { ide_core_pointer(0, load64(ev + 16), load64(ev + 24)) }
             else if et == 6 { ide_core_pointer(1, load64(ev + 16), load64(ev + 24)) }
             else if et == 5 { ide_core_pointer(2, 0, 0) }

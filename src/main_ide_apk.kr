@@ -202,7 +202,7 @@ fn apk_open_disk_file(u64 fname) {
     if fd < 0 { return }
     i64 sz = lseek(fd, 0, 2)
     lseek(fd, 0, 0)
-    if sz >= 0 && sz < 65535 {
+    if sz >= 0 && sz < 524287 {
         u64 tmp = malloc(sz + 1)
         u64 got = 0
         while got < sz {
@@ -569,7 +569,7 @@ fn apk_search_disk_project() {
     u64 q = g_req_search
     u64 qlen = ic_strlen(q)
     if qlen == 0 { return }
-    u64 tmp = malloc(65536)
+    u64 tmp = malloc(524288)
     if tmp == 0 { return }
     u64 hits = 0
     u64 fi = 0
@@ -582,7 +582,7 @@ fn apk_search_disk_project() {
             ic_strcat(path, pp, fnm, 508)
             i64 fd = open(path, 0, 0)
             if fd >= 0 {
-                i64 n = read(fd, tmp, 65535)
+                i64 n = read(fd, tmp, 524287)
                 close(fd)
                 if n > 0 {
                     u64 ln = 1; u64 ls = 0; u64 p = 0

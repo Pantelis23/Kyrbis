@@ -218,7 +218,7 @@ fn lx_open_disk_file(u64 fname) {
     if fd < 0 { return }
     i64 sz = lx_lseek(fd, 0, 2)
     lx_lseek(fd, 0, 0)
-    if sz >= 0 && sz < 65535 {
+    if sz >= 0 && sz < 524287 {
         u64 tmp = alloc(sz + 1)
         u64 got = 0
         while got < sz {
@@ -352,9 +352,9 @@ fn lx_os_clip_paste() {
             while 1 == 1 {
                 i64 n = lx_read(pr, tmp, 512)
                 if n <= 0 { break }
-                if got + 1 < 65535 {
+                if got + 1 < 524287 {
                     u64 take = n
-                    if got + take >= 65535 { take = 65534 - got }
+                    if got + take >= 524287 { take = 524286 - got }
                     ic_memcpy(g_clip_buf + got, tmp, take)
                     got = got + take
                 }
@@ -452,6 +452,8 @@ fn lx_compile_and_run() {
         g_run_busy = 0
         return
     }
+    g_con_len = clen
+    ide_parse_console_error()
 
     u64[2] argv_run
     store64(argv_run + 0, bin_path)
@@ -467,28 +469,30 @@ fn lx_compile_and_run() {
     g_run_busy = 0
 }
 
-// Map X11 keysym + modifier state (Shift=1, Caps=2, Ctrl=4) to ide_core_key
+// Map X11 keysym + modifier state (Shift=1, Caps=2, Ctrl=4, Alt=8) to ide_core_key_mod
 fn lx_x11_key(u64 ks, u64 st) {
     u64 shift = (st & 1)
     u64 caps  = (st >> 1) & 1
     u64 ctrl  = (st >> 2) & 1
+    u64 alt   = (st >> 3) & 1
 
-    if ks == 0xFF08 { ide_core_key(8, ctrl); return }
-    if ks == 0xFF09 { ide_core_key(9, ctrl); return }
-    if ks == 0xFF0D || ks == 0xFF8D { ide_core_key(10, ctrl); return }
+    if ks == 0xFF08 { ide_core_key_mod(8, ctrl, shift, alt); return }
+    if ks == 0xFF09 { ide_core_key_mod(9, ctrl, shift, alt); return }
+    if ks == 0xFF0D || ks == 0xFF8D { ide_core_key_mod(10, ctrl, shift, alt); return }
     if ks == 0xFF1B { ide_core_key(27, 0); return }  // Escape
     if ks == 0xFFFF { ide_core_key(127, 0); return } // Delete
-    if ks == 0xFF50 { ide_core_key_ex(260, 0, shift); return } // Home
-    if ks == 0xFF57 { ide_core_key_ex(261, 0, shift); return } // End
-    if ks == 0xFFBF { ide_core_key(262, 0); return }           // F2
-    if ks == 0xFFC9 { ide_core_key(263, 0); return }           // F12 Go-to-Definition
-    if ks == 0xFF52 { ide_core_key_ex(256, 0, shift); return } // Up
-    if ks == 0xFF54 { ide_core_key_ex(257, 0, shift); return } // Down
-    if ks == 0xFF51 { ide_core_key_ex(258, 0, shift); return } // Left
-    if ks == 0xFF53 { ide_core_key_ex(259, 0, shift); return } // Right
-    if ks == 0xFFAB { ide_core_key_ex(43, ctrl, shift); return } // KP_Add
-    if ks == 0xFFAD { ide_core_key_ex(45, ctrl, shift); return } // KP_Subtract
-    if ks == 0xFFB0 { ide_core_key_ex(48, ctrl, shift); return } // KP_0
+    if ks == 0xFF50 { ide_core_key_mod(260, ctrl, shift, alt); return } // Home
+    if ks == 0xFF57 { ide_core_key_mod(261, ctrl, shift, alt); return } // End
+    if ks == 0xFFBF { ide_core_key(262, 0); return }                    // F2
+    if ks == 0xFFC5 { ide_core_key_mod(264, 0, shift, 0); return }      // F8 Next/Prev Diagnostic
+    if ks == 0xFFC9 { ide_core_key(263, 0); return }                    // F12 Go-to-Definition
+    if ks == 0xFF52 { ide_core_key_mod(256, ctrl, shift, alt); return } // Up
+    if ks == 0xFF54 { ide_core_key_mod(257, ctrl, shift, alt); return } // Down
+    if ks == 0xFF51 { ide_core_key_mod(258, ctrl, shift, alt); return } // Left
+    if ks == 0xFF53 { ide_core_key_mod(259, ctrl, shift, alt); return } // Right
+    if ks == 0xFFAB { ide_core_key_mod(43, ctrl, shift, alt); return }  // KP_Add
+    if ks == 0xFFAD { ide_core_key_mod(45, ctrl, shift, alt); return }  // KP_Subtract
+    if ks == 0xFFB0 { ide_core_key_mod(48, ctrl, shift, alt); return }  // KP_0
     if ks < 32 || ks > 126 { return }
 
     u64 ch = ks
@@ -524,7 +528,7 @@ fn lx_search_disk_project() {
     u64 q = g_req_search
     u64 qlen = ic_strlen(q)
     if qlen == 0 { return }
-    u64 tmp = alloc(65536)
+    u64 tmp = alloc(524288)
     if tmp == 0 { return }
     u64 hits = 0
     u64 fi = 0
@@ -537,7 +541,7 @@ fn lx_search_disk_project() {
             ic_strcat(path, pp, fnm, 380)
             i64 fd = lx_open(path, 0, 0)
             if fd >= 0 {
-                i64 n = lx_read(fd, tmp, 65535)
+                i64 n = lx_read(fd, tmp, 524287)
                 lx_close(fd)
                 if n > 0 {
                     u64 ln = 1
