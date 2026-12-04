@@ -501,6 +501,7 @@ fn lx_x11_key(u64 ks, u64 st) {
 
     if ks == 0xFF08 { ide_core_key_mod(8, ctrl, shift, alt); return }
     if ks == 0xFF09 { ide_core_key_mod(9, ctrl, shift, alt); return }
+    if ks == 0xFE20 { ide_core_key_mod(9, ctrl, 1, alt); return } // ISO_Left_Tab (Shift+Tab)
     if ks == 0xFF0D || ks == 0xFF8D { ide_core_key_mod(10, ctrl, shift, alt); return }
     if ks == 0xFF1B { ide_core_key(27, 0); return }  // Escape
     if ks == 0xFFFF { ide_core_key(127, 0); return } // Delete

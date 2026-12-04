@@ -579,6 +579,8 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
             win_push_ev(xw, 1, 0xFFC0, mod, 0) // F3
         } else if vk == 0x77 {
             win_push_ev(xw, 1, 0xFFC5, mod, 0) // F8
+        } else if vk == 0x09 && (g_win_ctrl != 0 || g_win_shift != 0) {
+            win_push_ev(xw, 1, 0xFF09, mod, 0) // Ctrl+Tab / Shift+Tab
         } else if vk == 0x7B {
             win_push_ev(xw, 1, 0xFFC9, mod, 0) // F12
         } else if g_win_ctrl != 0 {

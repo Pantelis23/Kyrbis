@@ -1,0 +1,113 @@
+name: Kyrbis CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build All 5 Targets & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Kyrbis
+        uses: actions/checkout@v4
+        with:
+          path: Kyrbis
+
+      - name: Checkout KernRift (main)
+        uses: actions/checkout@v4
+        with:
+          repository: Heniokhos-Systems/KernRift
+          ref: main
+          path: KernRift
+
+      - name: Bootstrap krc from KernRift v2.11.0 seed
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64" \
+            -o "$HOME/.local/bin/krc-seed"
+          chmod +x "$HOME/.local/bin/krc-seed"
+          cd KernRift
+          "$HOME/.local/bin/krc-seed" --arch=x86_64 --target=linux src/main.kr -o krc_stage1
+          ./krc_stage1 --arch=x86_64 --target=linux src/main.kr -o "$HOME/.local/bin/krc"
+          chmod +x "$HOME/.local/bin/krc"
+          "$HOME/.local/bin/krc" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build all 5 Kyrbis targets
+        run: |
+          cd Kyrbis
+          make all KERNRIFT_DIR=../KernRift
+          ls -lh kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk
+
+      - name: Xvfb Linux x86_64 smoke test
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+          cd Kyrbis
+          set +e
+          xvfb-run -a timeout 2 ./kyrbis .
+          RC=$?
+          set -e
+          echo "Smoke RC=$RC"
+          test "$RC" -eq 124
+
+      - name: Upload built binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: kyrbis-binaries
+          path: |
+            Kyrbis/kyrbis
+            Kyrbis/kyrbis_arm64
+            Kyrbis/kyrbis.exe
+            Kyrbis/kyrbis_macos_arm64
+            Kyrbis/Kyrbis.apk
+          retention-days: 14
+
+  verify-macos:
+    name: Verify Apple Silicon Mach-O Signature
+    runs-on: macos-15
+    needs: build
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: kyrbis-binaries
+          path: dist
+
+      - name: Verify Mach-O & LC_CODE_SIGNATURE on real Apple Silicon
+        run: |
+          chmod +x dist/kyrbis_macos_arm64
+          file dist/kyrbis_macos_arm64
+          codesign --verify --strict --verbose=2 dist/kyrbis_macos_arm64
+          otool -L dist/kyrbis_macos_arm64
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build, verify-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: kyrbis-binaries
+          path: dist
+
+      - name: Generate SHA256SUMS and create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          sha256sum kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" \
+            kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk SHA256SUMS.txt \
+            --title "Kyrbis ${GITHUB_REF_NAME}" \
+            --generate-notes

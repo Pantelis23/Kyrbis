@@ -125,7 +125,11 @@ static i64 g_ptr_x0   = 0
 static i64 g_ptr_y0   = 0
 static i64 g_ptr_ly   = 0
 static u64 g_ptr_drag = 0
-static u64 g_ptr_pane = 0 // 1=editor, 2=console
+static u64 g_ptr_pane = 0 // 1=editor, 2=console, 3=side_split, 4=con_split, 5=scrollbar
+static u64 g_last_click_ms = 0
+static i64 g_last_click_x  = 0
+static i64 g_last_click_y  = 0
+static u64 g_click_streak  = 0
 
 // ---- String & Memory Helpers ----
 
@@ -1043,6 +1047,60 @@ fn ic_toggle_comment() {
     tab_set_dirty(idx, 1)
 }
 
+fn ic_indent_lines(u64 outdent) {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    i64 anc = tab_sel(idx)
+    u64 cur = tab_cur(idx)
+    u64 a = cur; u64 b = cur
+    if anc >= 0 {
+        a = anc; b = cur
+        if a > b { u64 t = a; a = b; b = t }
+        if b > a && b > 0 && load8(buf + b - 1) == 10 { b = b - 1 }
+    }
+    u64 lp = ic_line_start(buf, a)
+    u64 end_p = ic_line_end(buf, len, b)
+    ic_undo_push()
+    u64 orig_lp = lp
+    while lp <= end_p && lp <= len {
+        if outdent != 0 {
+            u64 rem = 0
+            while rem < 4 && lp + rem < len && load8(buf + lp + rem) == 32 { rem = rem + 1 }
+            if rem > 0 {
+                u64 i = lp
+                while i + rem < len { store8(buf + i, load8(buf + i + rem)); i = i + 1 }
+                len = len - rem
+                if end_p >= rem { end_p = end_p - rem } else { end_p = 0 }
+                if cur > lp {
+                    if cur >= lp + rem { cur = cur - rem } else { cur = lp }
+                }
+            }
+        } else {
+            if len + 5 < 524287 {
+                u64 i = len
+                while i > lp { store8(buf + i + 3, load8(buf + i - 1)); i = i - 1 }
+                store8(buf + lp, 32); store8(buf + lp + 1, 32); store8(buf + lp + 2, 32); store8(buf + lp + 3, 32)
+                len = len + 4
+                end_p = end_p + 4
+                if cur >= lp { cur = cur + 4 }
+            }
+        }
+        u64 le = ic_line_end(buf, len, lp)
+        if le >= len { break }
+        lp = le + 1
+    }
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    if anc >= 0 {
+        tab_set_sel(idx, orig_lp)
+        tab_set_cur(idx, end_p)
+    } else {
+        tab_set_cur(idx, cur)
+    }
+    tab_set_dirty(idx, 1)
+}
+
 fn ic_duplicate_line() {
     u64 idx = g_tab_cur
     u64 buf = tab_buf(idx)
@@ -1898,6 +1956,13 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
     }
 
     if ctrl != 0 {
+        if ch == 9 {
+            if g_tab_cnt > 1 {
+                if shift != 0 { g_tab_cur = (g_tab_cur + g_tab_cnt - 1) % g_tab_cnt }
+                else { g_tab_cur = (g_tab_cur + 1) % g_tab_cnt }
+            }
+            return
+        }
         if ch == 32 { ic_ac_open(); return }                               // Ctrl+Space Autocomplete
         if ch == 8 { ic_backspace_word(); ic_ensure_visible((ic_ed_h() - 12) / ic_line_h()); return } // Ctrl+Backspace
         if ch == 258 || ch == 259 || ch == 260 || ch == 261 {
@@ -1997,7 +2062,11 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
     if ch == 8 { ic_backspace() }
     else if ch == 127 { ic_delete_fwd() }
     else if ch == 10  { ic_insert_newline() }
-    else if ch == 9   { ic_insert_str("    ") }
+    else if ch == 9 {
+        if shift != 0 { ic_indent_lines(1) }
+        else if tab_sel(g_tab_cur) >= 0 { ic_indent_lines(0) }
+        else { ic_insert_str("    ") }
+    }
     else if ch >= 32 && ch <= 126 { ic_insert_char(ch) }
     ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
 }
@@ -2798,6 +2867,36 @@ fn ic_editor_pos_at(i64 x, i64 y) -> u64 {
 
 fn ic_editor_click(i64 x, i64 y) {
     u64 pos = ic_editor_pos_at(x, y)
+    u64 now = ide_now_ms()
+    i64 dx = x - g_last_click_x; if dx < 0 { dx = 0 - dx }
+    i64 dy = y - g_last_click_y; if dy < 0 { dy = 0 - dy }
+    if now >= g_last_click_ms && (now - g_last_click_ms) < 420 && dx < 12 && dy < 12 {
+        g_click_streak = g_click_streak + 1
+        if g_click_streak > 3 { g_click_streak = 1 }
+    } else {
+        g_click_streak = 1
+    }
+    g_last_click_ms = now; g_last_click_x = x; g_last_click_y = y
+
+    u64 buf = tab_buf(g_tab_cur)
+    u64 len = tab_len(g_tab_cur)
+    if g_click_streak == 2 {
+        u64 ws = pos; u64 we = pos
+        while ws > 0 && ic_is_word_ch(load8(buf + ws - 1)) != 0 { ws = ws - 1 }
+        while we < len && ic_is_word_ch(load8(buf + we)) != 0 { we = we + 1 }
+        if we > ws {
+            tab_set_sel(g_tab_cur, ws)
+            tab_set_cur(g_tab_cur, we)
+            return
+        }
+    } else if g_click_streak == 3 {
+        u64 ls = ic_line_start(buf, pos)
+        u64 le = ic_line_end(buf, len, pos)
+        if le < len { le = le + 1 }
+        tab_set_sel(g_tab_cur, ls)
+        tab_set_cur(g_tab_cur, le)
+        return
+    }
     tab_set_sel(g_tab_cur, 0 - 1)
     tab_set_cur(g_tab_cur, pos)
 }

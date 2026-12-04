@@ -468,6 +468,7 @@ fn main() -> u64 {
                 u64 ch = load64(ev + 8)
                 if ch == 13 { ide_core_key(10, 0) }
                 else if ch == 8 && g_win_ctrl != 0 { ide_core_key(104, 1) } // Ctrl+H
+                else if ch == 9 && (g_win_ctrl != 0 || g_win_shift != 0) { } // handled in WM_KEYDOWN
                 else if ch == 8 || ch == 9 || ch == 27 { ide_core_key(ch, 0) }
                 else if ch == 1  { ide_core_key(97,  1) } // Ctrl+A
                 else if ch == 2  { ide_core_key(98,  1) } // Ctrl+B
@@ -501,6 +502,7 @@ fn main() -> u64 {
                 else if ks == 0xFF57 { ide_core_key_mod(261, ct, sh, al) }
                 else if ks == 0xFF55 { ide_core_key_mod(265, ct, sh, al) }
                 else if ks == 0xFF56 { ide_core_key_mod(266, ct, sh, al) }
+                else if ks == 0xFF09 { ide_core_key_mod(9, ct, sh, al) }
                 else if ks == 0xFFFF { ide_core_key(127, 0) }
                 else if ks == 0xFFBF { ide_core_key(262, 0) }
                 else if ks == 0xFFC0 { ide_core_key_mod(267, 0, sh, 0) }
