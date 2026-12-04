@@ -1,6 +1,6 @@
 KRC ?= krc
 KERNRIFT_DIR ?= ../KernRift
-KRC_SRC ?= $(KERNRIFT_DIR)/build/krc.kr
+KRC_SRC ?= $(KERNRIFT_DIR)/src/main.kr
 KRC_STD ?= $(KERNRIFT_DIR)/std
 
 SHARED = src/ide_core.kr src/fb_renderer.kr src/font_data_16.kr src/font_data_24.kr
