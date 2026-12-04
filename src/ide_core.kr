@@ -507,7 +507,7 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t, "@export")
         ide_tab_add_line(t, "fn ANativeActivity_onCreate(u64 act, u64 st, u64 sz) {")
         ide_tab_add_line(t, "    u64 cbs = load64(act + 0)")
-        ide_tab_add_line(t, "    if cbs != 0 { store64(cbs + 64, fn_addr(\"on_win\")) }")
+        ide_tab_add_line(t, "    if cbs != 0 { store64(cbs + 56, fn_addr(\"on_win\")); store64(cbs + 72, fn_addr(\"on_win\")) }")
         ide_tab_add_line(t, "}")
         tab_set_dirty(t, 1)
         return
