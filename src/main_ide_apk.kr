@@ -13,7 +13,7 @@ import "jni_keyboard.kr"
 import "ide_core.kr"
 
 // ---- Android NDK / Bionic dynamic imports ----
-extern fn __android_log_write(i64 prio, u64 tag, u64 text) -> i64
+// Zero liblog.so dependency: no-op log stub in release APK
 extern fn ANativeWindow_getWidth(u64 win) -> i64
 extern fn ANativeWindow_getHeight(u64 win) -> i64
 extern fn ANativeWindow_setBuffersGeometry(u64 win, i64 w, i64 h, i64 fmt) -> i64
@@ -95,7 +95,7 @@ static u64 g_krc_len   = 0
 static u64 g_run_req   = 0
 static u64 g_apk_req   = 0
 
-fn apk_log(u64 msg) { __android_log_write(4, "Kyrbis", msg) }
+fn apk_log(u64 msg) { }
 
 fn apk_extract_one_std(u64 amgr, u64 rel) {
     u8[256] apath

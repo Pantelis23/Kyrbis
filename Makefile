@@ -20,7 +20,7 @@ kyrbis_arm64: src/main_linux.kr src/x11_wire.kr $(SHARED)
 linux-arm64: kyrbis_arm64
 
 kyrbis.exe: src/main_win.kr src/win32_platform.kr $(SHARED)
-	$(KRC) --arch=x86_64 --target=windows src/main_win.kr -o kyrbis.exe
+	$(KRC) --arch=x86_64 --target=windows --minimal-imports src/main_win.kr -o kyrbis.exe
 
 win: kyrbis.exe
 
