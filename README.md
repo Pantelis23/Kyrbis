@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="Kyrbis" width="760">
+</p>
+
 # Kyrbis
 
 **Kyrbis** (*κύρβις* — ancient Athenian inscribed law tablet) is a zero-dependency, native cross-platform IDE written in 100% pure [KernRift](https://github.com/Heniokhos-Systems/KernRift).
