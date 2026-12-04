@@ -1,0 +1,2111 @@
+// src/ide_core.kr -- Kyrbis Cross-Platform Multi-File IDE Core v0.6.0 (OS-agnostic)
+//
+// Features:
+//   - Multi-file tabs (up to 8 open tabs, 64 KiB each, independent cursor/scroll/dirty)
+//   - File management: Create named file, Rename (F2 / [REN]), Delete, Save All, Explorer sidebar & Mobile Files drawer
+//   - Real editor ergonomics: Undo/Redo (Ctrl+Z/Y), Selection + Copy/Cut/Paste (Ctrl+A/C/X/V),
+//     Find in file (Ctrl+F), Home/End/Delete/Arrows, auto-indent, 1:1 native ApexSans syntax highlighting
+//   - Clickable compiler errors in console (jumps to file:line:col + red error-line highlight)
+//   - Bottom status bar (Ln/Col, total lines, active entry file, shortcuts)
+
+static u64 g_cw        = 1280
+static u64 g_ch        = 800
+static u64 g_fb        = 0
+static i64 g_safe_top  = 0
+static i64 g_safe_bot  = 0
+static u64 g_is_mobile = 0
+static u64 g_kb_open   = 0
+static u64 g_files_ui  = 0
+
+// Multi-file tabs (up to 8 open tabs, 64 bytes each):
+//   +0: buf(64KiB), +8: len, +16: cur, +24: scroll_y, +32: dirty, +40: fname(128B), +48: sel_anchor(i64, -1=none), +56: scroll_x(i64 px)
+static u64 g_tabs      = 0
+static u64 g_tab_cnt   = 0
+static u64 g_tab_cur   = 0
+static u64 g_new_seq   = 1
+
+// Project files list (up to 48 .kr files, recursive relative paths)
+static u64 g_proj_pool   = 0
+static u64 g_proj_cnt    = 0
+static i64 g_proj_scroll = 0
+
+// Internal clipboard (64 KiB)
+static u64 g_clip_buf  = 0
+static u64 g_clip_len  = 0
+
+// Undo / Redo ring buffer (16 snapshots for active editing session)
+static u64 g_undo_pool = 0 // 16 * 65536
+static u64 g_undo_lens = 0 // 16 * 8
+static u64 g_undo_curs = 0 // 16 * 8
+static u64 g_undo_tabs = 0 // 16 * 8
+static i64 g_undo_top  = 0
+static i64 g_undo_pos  = 0
+
+// Inline prompt modal (0=none, 1=rename, 2=new_file, 3=find)
+static u64 g_prompt_mode = 0
+static u64 g_prompt_buf  = 0 // 128B
+static u64 g_prompt_len  = 0
+
+// Compile & Run status / Console output
+static u64 g_run_busy   = 0
+static u64 g_run_state  = 0 // 0=ready, 1=compiling, 2=ok, 3=compile_err, 4=runtime_err
+static u64 g_comp_ms    = 0
+static u64 g_run_ms     = 0
+static u64 g_run_exit   = 0
+static u64 g_con_buf    = 0 // 32 KiB
+static u64 g_con_len    = 0
+static i64 g_con_scroll = 0
+static u64 g_status_msg = 0 // 160B
+
+// Highlighted error location (parsed from compiler diagnostics)
+static u64 g_err_fname  = 0 // 128B
+static i64 g_err_line   = 0 // 1-based, 0 = none
+
+// Pending action bitmask for platform shell:
+//   1   = RUN
+//   2   = SAVE_ALL
+//   4   = TOGGLE_KB (Android)
+//   8   = OPEN_DISK_FILE (g_req_open_fname)
+//   16  = RESCAN_FILES
+//   32  = RENAME_FILE (g_req_old_fname -> g_req_new_fname)
+//   64  = DELETE_FILE (g_req_del_fname)
+//   128 = CHANGE_DIR (g_req_dir_path)
+//   256 = OS_CLIP_COPY (g_clip_buf, g_clip_len)
+//   512 = OS_CLIP_PASTE (shell populates g_clip_buf and calls ide_paste_now())
+//   1024 = BUILD_APK (compile + sign standalone Android APK from project)
+//   2048 = PROJECT_SEARCH (g_req_search -> shell greps disk .kr files into console)
+static u64 g_act_flags         = 0
+static u64 g_req_open_fname    = 0 // 128B
+static u64 g_req_old_fname     = 0 // 128B
+static u64 g_req_new_fname     = 0 // 128B
+static u64 g_req_del_fname     = 0 // 128B
+static u64 g_req_dir_path      = 0 // 256B
+static u64 g_req_search        = 0 // 128B
+static u64 g_pending_goto_line = 0 // 1-based line to jump after OPEN_DISK_FILE
+
+// Pointer drag state
+static u64 g_ptr_down = 0
+static i64 g_ptr_x0   = 0
+static i64 g_ptr_y0   = 0
+static i64 g_ptr_ly   = 0
+static u64 g_ptr_drag = 0
+static u64 g_ptr_pane = 0 // 1=editor, 2=console
+
+// ---- String & Memory Helpers ----
+
+fn ic_strlen(u64 s) -> u64 {
+    if s == 0 { return 0 }
+    u64 n = 0
+    while load8(s + n) != 0 && n < 65535 { n = n + 1 }
+    return n
+}
+
+fn ic_memcpy(u64 dst, u64 src, u64 n) {
+    u64 i = 0
+    while i < n { store8(dst + i, load8(src + i)); i = i + 1 }
+}
+
+fn ic_memset(u64 dst, u64 v, u64 n) {
+    u64 i = 0
+    while i < n { store8(dst + i, v); i = i + 1 }
+}
+
+fn ic_strcpy(u64 dst, u64 src, u64 cap) -> u64 {
+    u64 i = 0
+    while i + 1 < cap {
+        u64 c = load8(src + i)
+        store8(dst + i, c)
+        if c == 0 { return i }
+        i = i + 1
+    }
+    store8(dst + i, 0)
+    return i
+}
+
+fn ic_strcat(u64 dst, u64 off, u64 src, u64 cap) -> u64 {
+    u64 i = 0
+    while off + i + 1 < cap {
+        u64 c = load8(src + i)
+        store8(dst + off + i, c)
+        if c == 0 { return off + i }
+        i = i + 1
+    }
+    store8(dst + off + i, 0)
+    return off + i
+}
+
+fn ic_streq(u64 a, u64 b) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    u64 i = 0
+    while i < 256 {
+        u64 ca = load8(a + i)
+        u64 cb = load8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn ic_streq_n(u64 s, u64 n, u64 lit) -> u64 {
+    u64 i = 0
+    while i < n {
+        u64 b = load8(lit + i)
+        if b == 0 || load8(s + i) != b { return 0 }
+        i = i + 1
+    }
+    if load8(lit + n) != 0 { return 0 }
+    return 1
+}
+
+fn ic_append_u64(u64 dst, u64 off, u64 v, u64 cap) -> u64 {
+    u8[24] rev
+    u64 rn = 0
+    if v == 0 {
+        store8(rev, 48); rn = 1
+    } else {
+        while v > 0 && rn < 22 {
+            store8(rev + rn, 48 + (v % 10))
+            v = v / 10; rn = rn + 1
+        }
+    }
+    while rn > 0 && off + 1 < cap {
+        rn = rn - 1
+        store8(dst + off, load8(rev + rn))
+        off = off + 1
+    }
+    store8(dst + off, 0)
+    return off
+}
+
+// ---- Tab Accessors ----
+
+fn tab_ptr(u64 idx) -> u64 { return g_tabs + idx * 64 }
+fn tab_buf(u64 idx) -> u64 { return load64(tab_ptr(idx) + 0) }
+fn tab_len(u64 idx) -> u64 { return load64(tab_ptr(idx) + 8) }
+fn tab_cur(u64 idx) -> u64 { return load64(tab_ptr(idx) + 16) }
+fn tab_scr(u64 idx) -> i64 { return load64(tab_ptr(idx) + 24) }
+fn tab_dirty(u64 idx) -> u64 { return load64(tab_ptr(idx) + 32) }
+fn tab_fname(u64 idx) -> u64 { return load64(tab_ptr(idx) + 40) }
+fn tab_sel(u64 idx) -> i64 { return load64(tab_ptr(idx) + 48) }
+fn tab_scr_x(u64 idx) -> i64 { return load64(tab_ptr(idx) + 56) }
+
+fn tab_set_len(u64 idx, u64 v)   { store64(tab_ptr(idx) + 8,  v) }
+fn tab_set_cur(u64 idx, u64 v)   { store64(tab_ptr(idx) + 16, v) }
+fn tab_set_scr(u64 idx, i64 v)   { store64(tab_ptr(idx) + 24, v) }
+fn tab_set_dirty(u64 idx, u64 v) { store64(tab_ptr(idx) + 32, v) }
+fn tab_set_sel(u64 idx, i64 v)   { store64(tab_ptr(idx) + 48, v) }
+fn tab_set_scr_x(u64 idx, i64 v) { store64(tab_ptr(idx) + 56, v) }
+
+fn ide_tab_count() -> u64 { return g_tab_cnt }
+fn ide_tab_active() -> u64 { return g_tab_cur }
+
+fn ide_tab_find(u64 name) -> i64 {
+    u64 i = 0
+    while i < g_tab_cnt {
+        if ic_streq(tab_fname(i), name) != 0 { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn ide_tab_alloc_slot(u64 name) -> u64 {
+    i64 ex = ide_tab_find(name)
+    if ex >= 0 { g_tab_cur = ex; return ex }
+    u64 idx = g_tab_cnt
+    if idx >= 8 { idx = g_tab_cur } else { g_tab_cnt = g_tab_cnt + 1 }
+    u64 tp = tab_ptr(idx)
+    if load64(tp + 0) == 0 {
+        store64(tp + 0,  ide_mem_alloc(65536))
+        store64(tp + 40, ide_mem_alloc(128))
+    }
+    ic_strcpy(load64(tp + 40), name, 124)
+    store8(load64(tp + 0), 0)
+    tab_set_len(idx, 0)
+    tab_set_cur(idx, 0)
+    tab_set_scr(idx, 0)
+    tab_set_scr_x(idx, 0)
+    tab_set_dirty(idx, 0)
+    tab_set_sel(idx, 0 - 1)
+    g_tab_cur = idx
+    return idx
+}
+
+fn ide_tab_load_bytes(u64 name, u64 data, u64 len) {
+    u64 idx = ide_tab_alloc_slot(name)
+    u64 buf = tab_buf(idx)
+    if len >= 65535 { len = 65535 }
+    if len > 0 { ic_memcpy(buf, data, len) }
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, len)
+    tab_set_scr(idx, 0)
+    tab_set_scr_x(idx, 0)
+    tab_set_dirty(idx, 0)
+    tab_set_sel(idx, 0 - 1)
+}
+
+fn ide_tab_add_line(u64 idx, u64 line) {
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 n = ic_strlen(line)
+    if len + n + 2 >= 65535 { return }
+    ic_memcpy(buf + len, line, n)
+    len = len + n
+    store8(buf + len, 10)
+    len = len + 1
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, len)
+}
+
+fn ide_tab_close(u64 idx) {
+    if g_tab_cnt <= 1 || idx >= g_tab_cnt { return }
+    u64 old_buf = tab_buf(idx)
+    u64 old_fn  = tab_fname(idx)
+    u64 i = idx
+    while i + 1 < g_tab_cnt {
+        ic_memcpy(tab_ptr(i), tab_ptr(i + 1), 64)
+        i = i + 1
+    }
+    u64 last = g_tab_cnt - 1
+    store64(tab_ptr(last) + 0,  old_buf)
+    store64(tab_ptr(last) + 40, old_fn)
+    tab_set_len(last, 0)
+    g_tab_cnt = g_tab_cnt - 1
+    if g_tab_cur >= g_tab_cnt { g_tab_cur = g_tab_cnt - 1 }
+}
+
+fn ide_tab_has_main(u64 idx) -> u64 {
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 i = 0
+    while i + 8 <= len {
+        if load8(buf + i) == 102 && load8(buf + i + 1) == 110 && load8(buf + i + 2) == 32 &&
+           load8(buf + i + 3) == 109 && load8(buf + i + 4) == 97 && load8(buf + i + 5) == 105 &&
+           load8(buf + i + 6) == 110 && load8(buf + i + 7) == 40 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn ide_pick_entry_tab() -> u64 {
+    if ide_tab_has_main(g_tab_cur) != 0 { return g_tab_cur }
+    i64 mi = ide_tab_find("main.kr")
+    if mi >= 0 { return mi }
+    u64 i = 0
+    while i < g_tab_cnt {
+        if ide_tab_has_main(i) != 0 { return i }
+        i = i + 1
+    }
+    return g_tab_cur
+}
+
+// ---- Undo / Redo ----
+
+fn ic_undo_push() {
+    if g_undo_pool == 0 { return }
+    u64 idx = g_tab_cur
+    i64 slot = g_undo_pos % 16
+    ic_memcpy(g_undo_pool + slot * 65536, tab_buf(idx), tab_len(idx) + 1)
+    store64(g_undo_lens + slot * 8, tab_len(idx))
+    store64(g_undo_curs + slot * 8, tab_cur(idx))
+    store64(g_undo_tabs + slot * 8, idx)
+    g_undo_pos = g_undo_pos + 1
+    g_undo_top = g_undo_pos
+}
+
+fn ic_undo() {
+    if g_undo_pos <= 0 { return }
+    g_undo_pos = g_undo_pos - 1
+    i64 slot = g_undo_pos % 16
+    u64 idx = load64(g_undo_tabs + slot * 8)
+    if idx >= g_tab_cnt { return }
+    g_tab_cur = idx
+    u64 len = load64(g_undo_lens + slot * 8)
+    ic_memcpy(tab_buf(idx), g_undo_pool + slot * 65536, len + 1)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, load64(g_undo_curs + slot * 8))
+    tab_set_sel(idx, 0 - 1)
+    tab_set_dirty(idx, 1)
+    ic_strcpy(g_status_msg, "UNDO", 150)
+}
+
+fn ic_redo() {
+    if g_undo_pos >= g_undo_top { return }
+    i64 slot = g_undo_pos % 16
+    g_undo_pos = g_undo_pos + 1
+    u64 idx = load64(g_undo_tabs + slot * 8)
+    if idx >= g_tab_cnt { return }
+    g_tab_cur = idx
+    u64 len = load64(g_undo_lens + slot * 8)
+    ic_memcpy(tab_buf(idx), g_undo_pool + slot * 65536, len + 1)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, load64(g_undo_curs + slot * 8))
+    tab_set_sel(idx, 0 - 1)
+    tab_set_dirty(idx, 1)
+    ic_strcpy(g_status_msg, "REDO", 150)
+}
+
+// ---- Templates & Initialization ----
+
+fn ide_load_template(u64 which) {
+    if which == 0 {
+        u64 t1 = ide_tab_alloc_slot("math_utils.kr")
+        ide_tab_add_line(t1, "// Helper module imported by main.kr")
+        ide_tab_add_line(t1, "fn sum_squares(u64 n) -> u64 {")
+        ide_tab_add_line(t1, "    u64 sum = 0")
+        ide_tab_add_line(t1, "    u64 i = 1")
+        ide_tab_add_line(t1, "    while i <= n {")
+        ide_tab_add_line(t1, "        sum = sum + i * i")
+        ide_tab_add_line(t1, "        i = i + 1")
+        ide_tab_add_line(t1, "    }")
+        ide_tab_add_line(t1, "    return sum")
+        ide_tab_add_line(t1, "}")
+        ide_tab_add_line(t1, "")
+        ide_tab_add_line(t1, "fn fib(u64 n) -> u64 {")
+        ide_tab_add_line(t1, "    if n <= 1 { return n }")
+        ide_tab_add_line(t1, "    return fib(n - 1) + fib(n - 2)")
+        ide_tab_add_line(t1, "}")
+        tab_set_dirty(t1, 1)
+
+        u64 t0 = ide_tab_alloc_slot("main.kr")
+        ide_tab_add_line(t0, "// Multi-File KernRift Project")
+        ide_tab_add_line(t0, "import \"math_utils.kr\"")
+        ide_tab_add_line(t0, "")
+        ide_tab_add_line(t0, "fn main() -> u64 {")
+        ide_tab_add_line(t0, "    println_str(\"Hello from Multi-File KernRift!\")")
+        ide_tab_add_line(t0, "    print_str(\"sum_squares(10) = \")")
+        ide_tab_add_line(t0, "    println(sum_squares(10))")
+        ide_tab_add_line(t0, "    u64 t0 = time_ns()")
+        ide_tab_add_line(t0, "    u64 f = fib(28)")
+        ide_tab_add_line(t0, "    u64 us = (time_ns() - t0) / 1000")
+        ide_tab_add_line(t0, "    print_str(\"fib(28) = \")")
+        ide_tab_add_line(t0, "    print(f)")
+        ide_tab_add_line(t0, "    print_str(\" in \")")
+        ide_tab_add_line(t0, "    print(us)")
+        ide_tab_add_line(t0, "    println_str(\" us\")")
+        ide_tab_add_line(t0, "    return 0")
+        ide_tab_add_line(t0, "}")
+        tab_set_dirty(t0, 1)
+        g_tab_cur = t0
+        g_act_flags = g_act_flags | 2
+        return
+    }
+    if which == 1 {
+        u64 t = ide_tab_alloc_slot("primes.kr")
+        ide_tab_add_line(t, "// Prime Counter up to 10,000")
+        ide_tab_add_line(t, "fn is_prime(u64 n) -> u64 {")
+        ide_tab_add_line(t, "    if n < 2 { return 0 }")
+        ide_tab_add_line(t, "    u64 d = 2")
+        ide_tab_add_line(t, "    while d * d <= n {")
+        ide_tab_add_line(t, "        if (n % d) == 0 { return 0 }")
+        ide_tab_add_line(t, "        d = d + 1")
+        ide_tab_add_line(t, "    }")
+        ide_tab_add_line(t, "    return 1")
+        ide_tab_add_line(t, "}")
+        ide_tab_add_line(t, "")
+        ide_tab_add_line(t, "fn main() -> u64 {")
+        ide_tab_add_line(t, "    u64 t0 = time_ns()")
+        ide_tab_add_line(t, "    u64 cnt = 0")
+        ide_tab_add_line(t, "    u64 n = 2")
+        ide_tab_add_line(t, "    while n <= 10000 {")
+        ide_tab_add_line(t, "        if is_prime(n) != 0 { cnt = cnt + 1 }")
+        ide_tab_add_line(t, "        n = n + 1")
+        ide_tab_add_line(t, "    }")
+        ide_tab_add_line(t, "    u64 us = (time_ns() - t0) / 1000")
+        ide_tab_add_line(t, "    print_str(\"Primes <= 10000: \")")
+        ide_tab_add_line(t, "    print(cnt)")
+        ide_tab_add_line(t, "    print_str(\" (\")")
+        ide_tab_add_line(t, "    print(us)")
+        ide_tab_add_line(t, "    println_str(\" us)\")")
+        ide_tab_add_line(t, "    return 0")
+        ide_tab_add_line(t, "}")
+        tab_set_dirty(t, 1)
+        return
+    }
+    if which == 3 {
+        u64 t = ide_tab_alloc_slot("android_app.kr")
+        ide_tab_add_line(t, "// Standalone Pure-KernRift Android APK (tap [APK] to build!)")
+        ide_tab_add_line(t, "extern fn __android_log_write(i64 prio, u64 tag, u64 msg) -> i64")
+        ide_tab_add_line(t, "")
+        ide_tab_add_line(t, "@export")
+        ide_tab_add_line(t, "fn ANativeActivity_onCreate(u64 act, u64 st, u64 sz) {")
+        ide_tab_add_line(t, "    __android_log_write(4, \"MyApp\", \"Hello from APK built ON PHONE!\")")
+        ide_tab_add_line(t, "}")
+        tab_set_dirty(t, 1)
+        return
+    }
+    u64 t = ide_tab_alloc_slot("memory.kr")
+    ide_tab_add_line(t, "// Heap Allocation & Raw Memory")
+    ide_tab_add_line(t, "fn main() -> u64 {")
+    ide_tab_add_line(t, "    u64 buf = alloc(64)")
+    ide_tab_add_line(t, "    u64 i = 0")
+    ide_tab_add_line(t, "    while i < 8 {")
+    ide_tab_add_line(t, "        store64(buf + i * 8, (i + 1) * 111)")
+    ide_tab_add_line(t, "        i = i + 1")
+    ide_tab_add_line(t, "    }")
+    ide_tab_add_line(t, "    u64 total = 0")
+    ide_tab_add_line(t, "    i = 0")
+    ide_tab_add_line(t, "    while i < 8 {")
+    ide_tab_add_line(t, "        total = total + load64(buf + i * 8)")
+    ide_tab_add_line(t, "        i = i + 1")
+    ide_tab_add_line(t, "    }")
+    ide_tab_add_line(t, "    dealloc(buf)")
+    ide_tab_add_line(t, "    print_str(\"Heap sum = \")")
+    ide_tab_add_line(t, "    println(total)")
+    ide_tab_add_line(t, "    return 0")
+    ide_tab_add_line(t, "}")
+    tab_set_dirty(t, 1)
+}
+
+fn ide_core_init(u64 is_mobile) {
+    g_is_mobile = is_mobile
+    if is_mobile != 0 { g_safe_top = 96; g_safe_bot = 56 }
+    else { g_safe_top = 0; g_safe_bot = 0 }
+    if g_tabs == 0 {
+        g_tabs           = ide_mem_alloc(8 * 64)
+        g_proj_pool      = ide_mem_alloc(48 * 128)
+        g_con_buf        = ide_mem_alloc(32768)
+        g_status_msg     = ide_mem_alloc(160)
+        g_req_open_fname = ide_mem_alloc(128)
+        g_req_old_fname  = ide_mem_alloc(128)
+        g_req_new_fname  = ide_mem_alloc(128)
+        g_req_del_fname  = ide_mem_alloc(128)
+        g_req_dir_path   = ide_mem_alloc(256)
+        g_req_search     = ide_mem_alloc(128)
+        g_prompt_buf     = ide_mem_alloc(128)
+        g_err_fname      = ide_mem_alloc(128)
+        g_clip_buf       = ide_mem_alloc(65536)
+        g_undo_pool      = ide_mem_alloc(16 * 65536)
+        g_undo_lens      = ide_mem_alloc(16 * 8)
+        g_undo_curs      = ide_mem_alloc(16 * 8)
+        g_undo_tabs      = ide_mem_alloc(16 * 8)
+        ic_memset(g_tabs, 0, 8 * 64)
+        ic_memset(g_proj_pool, 0, 48 * 128)
+        ic_memset(g_con_buf, 0, 32768)
+        ic_memset(g_status_msg, 0, 160)
+        ic_memset(g_err_fname, 0, 128)
+        ide_load_template(0)
+    }
+}
+
+fn ide_proj_clear() { g_proj_cnt = 0; g_proj_scroll = 0 }
+fn ide_proj_add(u64 fname) {
+    if g_proj_cnt >= 48 || g_proj_pool == 0 { return }
+    ic_strcpy(g_proj_pool + g_proj_cnt * 128, fname, 124)
+    g_proj_cnt = g_proj_cnt + 1
+}
+
+// ---- Parse Compiler Error Location from Console Output ----
+// Scans first error line matching ".../<file.kr>:<line>:<col>: error:"
+fn ide_parse_console_error() {
+    g_err_line = 0
+    store8(g_err_fname, 0)
+    if g_run_state != 3 || g_con_len == 0 { return }
+    u64 p = 0
+    while p < g_con_len {
+        u64 ls = p
+        while p < g_con_len && load8(g_con_buf + p) != 10 { p = p + 1 }
+        u64 le = p
+        // Look for ".kr:" inside [ls, le)
+        u64 k = ls
+        while k + 4 < le {
+            if load8(g_con_buf + k) == 46 && load8(g_con_buf + k + 1) == 107 &&
+               load8(g_con_buf + k + 2) == 114 && load8(g_con_buf + k + 3) == 58 {
+                // Find basename start after last '/' or '\\'
+                u64 bs = k
+                while bs > ls && load8(g_con_buf + bs - 1) != 47 && load8(g_con_buf + bs - 1) != 92 {
+                    bs = bs - 1
+                }
+                u64 fn_len = (k + 3) - bs
+                if fn_len > 0 && fn_len < 120 {
+                    ic_memcpy(g_err_fname, g_con_buf + bs, fn_len)
+                    store8(g_err_fname + fn_len, 0)
+                }
+                // Parse line number after ':'
+                u64 np = k + 4
+                u64 ln = 0
+                while np < le && load8(g_con_buf + np) >= 48 && load8(g_con_buf + np) <= 57 {
+                    ln = ln * 10 + (load8(g_con_buf + np) - 48)
+                    np = np + 1
+                }
+                if ln > 0 { g_err_line = ln; return }
+            }
+            k = k + 1
+        }
+        if p < g_con_len { p = p + 1 }
+    }
+}
+
+fn ic_goto_line(u64 ln_1based) {
+    if ln_1based == 0 { return }
+    u64 buf = tab_buf(g_tab_cur)
+    u64 len = tab_len(g_tab_cur)
+    u64 target = ln_1based - 1
+    u64 cur_ln = 0
+    u64 p = 0
+    while p < len && cur_ln < target {
+        if load8(buf + p) == 10 { cur_ln = cur_ln + 1 }
+        p = p + 1
+    }
+    tab_set_cur(g_tab_cur, p)
+    tab_set_sel(g_tab_cur, 0 - 1)
+    i64 scr = target - 3
+    if scr < 0 { scr = 0 }
+    tab_set_scr(g_tab_cur, scr)
+}
+
+// ---- Active Tab Editing + Selection + Clipboard ----
+
+fn ic_delete_selection() -> u64 {
+    u64 idx = g_tab_cur
+    i64 anc = tab_sel(idx)
+    if anc < 0 { return 0 }
+    u64 cur = tab_cur(idx)
+    u64 a = anc
+    u64 b = cur
+    if a > b { u64 t = a; a = b; b = t }
+    tab_set_sel(idx, 0 - 1)
+    if a == b { return 0 }
+    ic_undo_push()
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 d = b - a
+    u64 i = a
+    while i + d < len {
+        store8(buf + i, load8(buf + i + d))
+        i = i + 1
+    }
+    len = len - d
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, a)
+    tab_set_dirty(idx, 1)
+    return 1
+}
+
+fn ic_copy_selection(u64 do_cut) {
+    u64 idx = g_tab_cur
+    i64 anc = tab_sel(idx)
+    if anc < 0 { return }
+    u64 a = anc
+    u64 b = tab_cur(idx)
+    if a > b { u64 t = a; a = b; b = t }
+    if a == b { return }
+    u64 n = b - a
+    if n >= 65535 { n = 65534 }
+    ic_memcpy(g_clip_buf, tab_buf(idx) + a, n)
+    store8(g_clip_buf + n, 0)
+    g_clip_len = n
+    g_act_flags = g_act_flags | 256 // sync to OS clipboard
+    if do_cut != 0 {
+        ic_delete_selection()
+        ic_strcpy(g_status_msg, "CUT TO CLIPBOARD", 150)
+    } else {
+        ic_strcpy(g_status_msg, "COPIED TO CLIPBOARD", 150)
+    }
+}
+
+fn ide_paste_now() {
+    ic_paste_clipboard()
+}
+
+fn ic_paste_clipboard() {
+    if g_clip_len == 0 { return }
+    ic_delete_selection()
+    ic_undo_push()
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    if len + g_clip_len + 2 >= 65535 { return }
+    u64 i = len
+    while i > cur {
+        store8(buf + i + g_clip_len - 1, load8(buf + i - 1))
+        i = i - 1
+    }
+    ic_memcpy(buf + cur, g_clip_buf, g_clip_len)
+    len = len + g_clip_len
+    cur = cur + g_clip_len
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, cur)
+    tab_set_dirty(idx, 1)
+}
+
+fn ic_insert_char(u64 ch) {
+    ic_delete_selection()
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    if buf == 0 || len + 2 >= 65535 { return }
+    if cur > len { cur = len }
+    if ch == 10 || ch == 32 { ic_undo_push() }
+    u64 i = len
+    while i > cur {
+        store8(buf + i, load8(buf + i - 1))
+        i = i - 1
+    }
+    store8(buf + cur, ch)
+    len = len + 1; cur = cur + 1
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, cur)
+    tab_set_dirty(idx, 1)
+}
+
+fn ic_insert_str(u64 s) {
+    ic_undo_push()
+    u64 i = 0
+    while load8(s + i) != 0 && i < 64 { ic_insert_char(load8(s + i)); i = i + 1 }
+}
+
+fn ic_insert_newline() {
+    ic_delete_selection()
+    ic_undo_push()
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 cur = tab_cur(idx)
+    u64 ls = cur
+    while ls > 0 && load8(buf + ls - 1) != 10 { ls = ls - 1 }
+    u64 ind = 0
+    while ls + ind < cur && load8(buf + ls + ind) == 32 && ind < 32 { ind = ind + 1 }
+    if cur > 0 && load8(buf + cur - 1) == 123 && ind + 4 <= 32 { ind = ind + 4 }
+    ic_insert_char(10)
+    u64 k = 0
+    while k < ind { ic_insert_char(32); k = k + 1 }
+}
+
+fn ic_backspace() {
+    if ic_delete_selection() != 0 { return }
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    if buf == 0 || cur == 0 || len == 0 { return }
+    if load8(buf + cur - 1) == 10 { ic_undo_push() }
+    u64 i = cur - 1
+    while i + 1 < len { store8(buf + i, load8(buf + i + 1)); i = i + 1 }
+    len = len - 1; cur = cur - 1
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_cur(idx, cur)
+    tab_set_dirty(idx, 1)
+}
+
+fn ic_delete_fwd() {
+    if ic_delete_selection() != 0 { return }
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    if buf == 0 || cur >= len { return }
+    u64 i = cur
+    while i + 1 < len { store8(buf + i, load8(buf + i + 1)); i = i + 1 }
+    len = len - 1
+    store8(buf + len, 0)
+    tab_set_len(idx, len)
+    tab_set_dirty(idx, 1)
+}
+
+fn ic_line_start(u64 buf, u64 pos) -> u64 {
+    u64 p = pos
+    while p > 0 && load8(buf + p - 1) != 10 { p = p - 1 }
+    return p
+}
+
+fn ic_line_end(u64 buf, u64 len, u64 pos) -> u64 {
+    u64 p = pos
+    while p < len && load8(buf + p) != 10 { p = p + 1 }
+    return p
+}
+
+fn ic_move_up() {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 cur = tab_cur(idx)
+    u64 ls = ic_line_start(buf, cur)
+    if ls == 0 { return }
+    u64 col = cur - ls
+    u64 prev_end = ls - 1
+    u64 prev_ls = ic_line_start(buf, prev_end)
+    u64 prev_len = prev_end - prev_ls
+    if col > prev_len { col = prev_len }
+    tab_set_cur(idx, prev_ls + col)
+    tab_set_sel(idx, 0 - 1)
+}
+
+fn ic_move_down() {
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 len = tab_len(idx)
+    u64 cur = tab_cur(idx)
+    u64 ls = ic_line_start(buf, cur)
+    u64 col = cur - ls
+    u64 p = ic_line_end(buf, len, cur)
+    if p >= len { return }
+    u64 next_ls = p + 1
+    u64 next_end = ic_line_end(buf, len, next_ls)
+    u64 next_len = next_end - next_ls
+    if col > next_len { col = next_len }
+    tab_set_cur(idx, next_ls + col)
+    tab_set_sel(idx, 0 - 1)
+}
+
+fn ic_ensure_visible(i64 vis_lines) {
+    if vis_lines < 2 { return }
+    u64 idx = g_tab_cur
+    u64 buf = tab_buf(idx)
+    u64 cur = tab_cur(idx)
+    u64 len = tab_len(idx)
+    i64 cl = 0
+    u64 i = 0
+    while i < cur && i < len {
+        if load8(buf + i) == 10 { cl = cl + 1 }
+        i = i + 1
+    }
+    i64 scr = tab_scr(idx)
+    if cl < scr { scr = cl }
+    if cl >= scr + vis_lines { scr = cl - vis_lines + 1 }
+    if scr < 0 { scr = 0 }
+    tab_set_scr(idx, scr)
+
+    // Auto-pan horizontal scroll_x to keep cursor in view
+    u64 ls = ic_line_start(buf, cur)
+    u64 col = cur - ls
+    if col > 250 { col = 250 }
+    u8[256] pfx
+    if col > 0 { ic_memcpy(pfx, buf + ls, col) }
+    store8(pfx + col, 0)
+    i64 cur_px = kr_fb_measure_text(fd24_blob(), pfx, 256)
+    i64 ed_w = g_cw - ic_side_w() - 76
+    if ed_w < 120 { ed_w = 120 }
+    i64 sx = tab_scr_x(idx)
+    if cur_px < sx { sx = cur_px - 40 }
+    if cur_px > sx + ed_w { sx = cur_px - ed_w + 40 }
+    if sx < 0 { sx = 0 }
+    tab_set_scr_x(idx, sx)
+}
+
+// ---- Inline Prompt Modal (Rename / New File / Find) ----
+
+fn ic_prompt_open(u64 mode, u64 initial) {
+    g_prompt_mode = mode
+    g_prompt_len = ic_strcpy(g_prompt_buf, initial, 120)
+    if g_is_mobile != 0 && g_kb_open == 0 { g_act_flags = g_act_flags | 4 }
+}
+
+fn ic_prompt_submit() {
+    u64 mode = g_prompt_mode
+    g_prompt_mode = 0
+    if g_prompt_len == 0 { return }
+
+    if mode == 1 {
+        // Rename active tab + file on disk
+        u64 old_name = tab_fname(g_tab_cur)
+        if ic_streq(old_name, g_prompt_buf) != 0 { return }
+        ic_strcpy(g_req_old_fname, old_name, 124)
+        ic_strcpy(g_req_new_fname, g_prompt_buf, 124)
+        ic_strcpy(old_name, g_prompt_buf, 124)
+        tab_set_dirty(g_tab_cur, 1)
+        g_act_flags = g_act_flags | 32
+        ic_strcpy(g_status_msg, "RENAMED TO ", 150)
+        ic_strcat(g_status_msg, 11, g_prompt_buf, 150)
+    } else if mode == 2 {
+        // Create named file
+        u64 nt = ide_tab_alloc_slot(g_prompt_buf)
+        ide_tab_add_line(nt, "// KernRift module")
+        ide_tab_add_line(nt, "")
+        tab_set_dirty(nt, 1)
+        g_act_flags = g_act_flags | 2
+        ic_strcpy(g_status_msg, "CREATED ", 150)
+        ic_strcat(g_status_msg, 8, g_prompt_buf, 150)
+    } else if mode == 3 {
+        // Find next occurrence of g_prompt_buf in active tab
+        u64 buf = tab_buf(g_tab_cur)
+        u64 len = tab_len(g_tab_cur)
+        u64 start = tab_cur(g_tab_cur) + 1
+        if start >= len { start = 0 }
+        u64 pass = 0
+        while pass < 2 {
+            u64 p = start
+            u64 end = len
+            if pass == 1 { p = 0; end = start }
+            while p + g_prompt_len <= end {
+                u64 ok = 1
+                u64 k = 0
+                while k < g_prompt_len {
+                    if load8(buf + p + k) != load8(g_prompt_buf + k) { ok = 0; break }
+                    k = k + 1
+                }
+                if ok != 0 {
+                    tab_set_sel(g_tab_cur, p)
+                    tab_set_cur(g_tab_cur, p + g_prompt_len)
+                    ic_ensure_visible((ic_ed_h() - 12) / 30)
+                    ic_strcpy(g_status_msg, "MATCH FOUND", 150)
+                    return
+                }
+                p = p + 1
+            }
+            pass = pass + 1
+        }
+        ic_strcpy(g_status_msg, "NO MATCH FOUND", 150)
+    } else if mode == 4 {
+        // Open project directory
+        ic_strcpy(g_req_dir_path, g_prompt_buf, 250)
+        g_act_flags = g_act_flags | 128
+        ic_strcpy(g_status_msg, "OPENED DIR ", 150)
+        ic_strcat(g_status_msg, 11, g_prompt_buf, 150)
+    } else if mode == 5 {
+        // Go-to-Line (Ctrl+G)
+        u64 ln = 0
+        u64 i = 0
+        while i < g_prompt_len {
+            u64 c = load8(g_prompt_buf + i)
+            if c >= 48 && c <= 57 { ln = ln * 10 + (c - 48) }
+            i = i + 1
+        }
+        if ln > 0 {
+            ic_goto_line(ln)
+            u64 sp = ic_strcpy(g_status_msg, "LINE ", 150)
+            ic_append_u64(g_status_msg, sp, ln, 150)
+        }
+    } else if mode == 6 {
+        // Find & Replace All in active tab: "old->new" (Ctrl+H)
+        i64 sep = 0 - 1
+        u64 i = 0
+        while i + 1 < g_prompt_len {
+            if load8(g_prompt_buf + i) == 45 && load8(g_prompt_buf + i + 1) == 62 { sep = i; break }
+            i = i + 1
+        }
+        if sep <= 0 {
+            ic_strcpy(g_status_msg, "USE FORMAT: old->new", 150)
+            return
+        }
+        u64 old_len = sep
+        u64 new_ptr = g_prompt_buf + sep + 2
+        u64 new_len = g_prompt_len - (sep + 2)
+        u64 buf = tab_buf(g_tab_cur)
+        u64 len = tab_len(g_tab_cur)
+        u64 tmp = ide_mem_alloc(65536)
+        if tmp == 0 { return }
+        u64 out = 0
+        u64 p = 0
+        u64 count = 0
+        while p < len {
+            u64 matched = 0
+            if p + old_len <= len {
+                matched = 1
+                u64 k = 0
+                while k < old_len {
+                    if load8(buf + p + k) != load8(g_prompt_buf + k) { matched = 0; break }
+                    k = k + 1
+                }
+            }
+            if matched != 0 && out + new_len + 2 < 65536 {
+                ic_memcpy(tmp + out, new_ptr, new_len)
+                out = out + new_len
+                p = p + old_len
+                count = count + 1
+            } else {
+                if out + 2 < 65536 { store8(tmp + out, load8(buf + p)); out = out + 1 }
+                p = p + 1
+            }
+        }
+        if count > 0 {
+            ic_undo_push()
+            ic_memcpy(buf, tmp, out)
+            store8(buf + out, 0)
+            tab_set_len(g_tab_cur, out)
+            if tab_cur(g_tab_cur) > out { tab_set_cur(g_tab_cur, out) }
+            tab_set_dirty(g_tab_cur, 1)
+            u64 sp = ic_strcpy(g_status_msg, "REPLACED ", 150)
+            sp = ic_append_u64(g_status_msg, sp, count, 150)
+            ic_strcat(g_status_msg, sp, " MATCH(ES)", 150)
+        } else {
+            ic_strcpy(g_status_msg, "NO MATCHES TO REPLACE", 150)
+        }
+    } else if mode == 7 {
+        // Project-Wide Search (Ctrl+Shift+F)
+        ic_search_project(g_prompt_buf, g_prompt_len)
+    }
+}
+
+fn ic_con_append(u64 s, u64 n) {
+    if g_con_len + n + 2 >= 32768 { return }
+    ic_memcpy(g_con_buf + g_con_len, s, n)
+    g_con_len = g_con_len + n
+    store8(g_con_buf + g_con_len, 0)
+}
+
+fn ic_con_append_cstr(u64 s) { ic_con_append(s, ic_strlen(s)) }
+
+fn ic_search_project(u64 q, u64 qlen) {
+    if qlen == 0 { return }
+    g_con_len = 0
+    store8(g_con_buf, 0)
+    g_con_scroll = 0
+    g_run_state = 2
+    g_err_line = 0
+
+    ic_con_append_cstr("=== SEARCH: ")
+    ic_con_append(q, qlen)
+    ic_con_append_cstr(" ===\n")
+
+    u64 hits = 0
+    u64 ti = 0
+    while ti < g_tab_cnt && hits < 80 {
+        u64 buf = tab_buf(ti)
+        u64 len = tab_len(ti)
+        u64 fnm = tab_fname(ti)
+        u64 ln = 1
+        u64 ls = 0
+        u64 p = 0
+        while p <= len && hits < 80 {
+            if p == len || load8(buf + p) == 10 {
+                u64 llen = p - ls
+                // Check if query appears in [ls..p)
+                u64 k = 0
+                u64 found = 0
+                while k + qlen <= llen {
+                    u64 ok = 1
+                    u64 j = 0
+                    while j < qlen {
+                        if load8(buf + ls + k + j) != load8(q + j) { ok = 0; break }
+                        j = j + 1
+                    }
+                    if ok != 0 { found = 1; break }
+                    k = k + 1
+                }
+                if found != 0 {
+                    u8[256] row
+                    u64 rp = ic_strcpy(row, fnm, 100)
+                    rp = ic_strcat(row, rp, ":", 110)
+                    rp = ic_append_u64(row, rp, ln, 120)
+                    rp = ic_strcat(row, rp, ": ", 128)
+                    // Trim leading spaces on snippet
+                    u64 s0 = ls
+                    while s0 < p && load8(buf + s0) == 32 { s0 = s0 + 1 }
+                    u64 sn = p - s0
+                    if sn > 100 { sn = 100 }
+                    ic_memcpy(row + rp, buf + s0, sn)
+                    rp = rp + sn
+                    store8(row + rp, 10)
+                    rp = rp + 1
+                    ic_con_append(row, rp)
+                    hits = hits + 1
+                }
+                ln = ln + 1
+                ls = p + 1
+            }
+            p = p + 1
+        }
+        ti = ti + 1
+    }
+
+    // Also request shell to search unopened .kr files on disk
+    ic_strcpy(g_req_search, q, 124)
+    g_act_flags = g_act_flags | 2048
+
+    u64 sp = ic_strcpy(g_status_msg, "SEARCH: ", 150)
+    sp = ic_append_u64(g_status_msg, sp, hits, 150)
+    ic_strcat(g_status_msg, sp, " HIT(S) IN OPEN TABS", 150)
+}
+
+// Go-to-Definition (F12 / Ctrl+D): extract identifier under cursor, jump to `fn <id>(` or `struct <id>`
+fn ic_goto_definition() {
+    u64 buf = tab_buf(g_tab_cur)
+    u64 len = tab_len(g_tab_cur)
+    u64 cur = tab_cur(g_tab_cur)
+    if cur > len { cur = len }
+    if cur == len && cur > 0 { cur = cur - 1 }
+    if len == 0 || ic_is_id(load8(buf + cur)) == 0 {
+        if cur > 0 && ic_is_id(load8(buf + cur - 1)) != 0 { cur = cur - 1 }
+        else { ic_strcpy(g_status_msg, "PLACE CURSOR ON IDENTIFIER", 150); return }
+    }
+    u64 w0 = cur
+    while w0 > 0 && ic_is_id(load8(buf + w0 - 1)) != 0 { w0 = w0 - 1 }
+    u64 w1 = cur
+    while w1 < len && ic_is_id(load8(buf + w1)) != 0 { w1 = w1 + 1 }
+    u64 wlen = w1 - w0
+    if wlen == 0 || wlen > 80 { return }
+
+    // Build needle "fn <word>("
+    u8[96] needle
+    u64 np = ic_strcpy(needle, "fn ", 16)
+    ic_memcpy(needle + np, buf + w0, wlen)
+    np = np + wlen
+    store8(needle + np, 40) // '('
+    np = np + 1
+    store8(needle + np, 0)
+
+    // Search all open tabs first
+    u64 ti = 0
+    while ti < g_tab_cnt {
+        u64 tb = tab_buf(ti)
+        u64 tl = tab_len(ti)
+        u64 ln = 1
+        u64 p = 0
+        while p + np <= tl {
+            if load8(tb + p) == 10 { ln = ln + 1; p = p + 1; continue }
+            u64 ok = 1
+            u64 k = 0
+            while k < np {
+                if load8(tb + p + k) != load8(needle + k) { ok = 0; break }
+                k = k + 1
+            }
+            if ok != 0 {
+                g_tab_cur = ti
+                ic_goto_line(ln)
+                u64 sp = ic_strcpy(g_status_msg, "DEF: ", 150)
+                sp = ic_strcat(g_status_msg, sp, tab_fname(ti), 130)
+                sp = ic_strcat(g_status_msg, sp, ":", 136)
+                ic_append_u64(g_status_msg, sp, ln, 150)
+                return
+            }
+            p = p + 1
+        }
+        ti = ti + 1
+    }
+
+    // Fallback: project-wide search on disk for "fn <word>("
+    ic_search_project(needle, np)
+}
+
+// ---- Responsive Layout Geometry ----
+
+fn ic_has_sidebar() -> u64 {
+    if g_is_mobile == 0 && g_cw >= 920 { return 1 }
+    return 0
+}
+fn ic_side_w() -> i64 { if ic_has_sidebar() != 0 { return 224 } return 0 }
+fn ic_bar_y() -> i64  { return g_safe_top }
+fn ic_bar_h() -> i64  { if g_is_mobile != 0 { return 58 } return 48 }
+fn ic_tabs_y() -> i64 { return ic_bar_y() + ic_bar_h() }
+fn ic_tabs_h() -> i64 { return 36 }
+fn ic_ed_y() -> i64   { return ic_tabs_y() + ic_tabs_h() }
+fn ic_sym_h() -> i64  { if g_is_mobile != 0 { return 48 } return 0 }
+fn ic_stat_h() -> i64 { return 26 }
+fn ic_ed_h() -> i64 {
+    i64 usable = g_ch - ic_ed_y() - g_safe_bot - ic_sym_h() - ic_stat_h()
+    if g_is_mobile != 0 { return (usable * 56) / 100 }
+    return (usable * 65) / 100
+}
+fn ic_sym_y() -> i64  { return ic_ed_y() + ic_ed_h() }
+fn ic_con_y() -> i64  { return ic_sym_y() + ic_sym_h() }
+fn ic_con_h() -> i64  { return g_ch - g_safe_bot - ic_stat_h() - ic_con_y() }
+fn ic_stat_y() -> i64 { return g_ch - g_safe_bot - ic_stat_h() }
+
+// ---- Keyboard Input Entrypoint (All Platforms) ----
+// Special codes: 8=BS, 9=TAB, 10=ENTER, 27=ESC, 127=DEL, 256=UP, 257=DOWN, 258=LEFT, 259=RIGHT, 260=HOME, 261=END, 262=F2
+fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
+    if ch == 0 { return }
+
+    // Inline prompt intercepts all keyboard input while open
+    if g_prompt_mode != 0 {
+        if ch == 27 { g_prompt_mode = 0; return }
+        if ch == 10 { ic_prompt_submit(); return }
+        if ch == 8 {
+            if g_prompt_len > 0 {
+                g_prompt_len = g_prompt_len - 1
+                store8(g_prompt_buf + g_prompt_len, 0)
+            }
+            return
+        }
+        if ch >= 32 && ch <= 126 && g_prompt_len < 110 {
+            store8(g_prompt_buf + g_prompt_len, ch)
+            g_prompt_len = g_prompt_len + 1
+            store8(g_prompt_buf + g_prompt_len, 0)
+        }
+        return
+    }
+
+    if ch == 27 {
+        g_files_ui = 0
+        tab_set_sel(g_tab_cur, 0 - 1)
+        return
+    }
+    if ch == 262 {
+        ic_prompt_open(1, tab_fname(g_tab_cur))
+        return
+    }
+    if ch == 263 {
+        ic_goto_definition()
+        return
+    }
+
+    if ctrl != 0 {
+        if ch == 115 || ch == 83 { g_act_flags = g_act_flags | 2; return } // Ctrl+S Save All
+        if ch == 114 || ch == 82 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }; return } // Ctrl+R Run
+        if ch == 98  || ch == 66 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return } // Ctrl+B Build APK
+        if ch == 110 || ch == 78 {
+            u8[64] nf
+            u64 np = ic_strcpy(nf, "mod_", 32)
+            np = ic_append_u64(nf, np, g_new_seq, 50)
+            ic_strcat(nf, np, ".kr", 60)
+            g_new_seq = g_new_seq + 1
+            ic_prompt_open(2, nf)
+            return
+        }
+        if ch == 119 || ch == 87 { ide_tab_close(g_tab_cur); return }      // Ctrl+W Close Tab
+        if ch == 102 || ch == 70 {
+            if shift != 0 || ch == 70 { ic_prompt_open(7, "") }            // Ctrl+Shift+F Project Search
+            else { ic_prompt_open(3, "") }                                 // Ctrl+F Find
+            return
+        }
+        if ch == 104 || ch == 72 { ic_prompt_open(6, ""); return }         // Ctrl+H Replace (old->new)
+        if ch == 103 || ch == 71 { ic_prompt_open(5, ""); return }         // Ctrl+G Go-to-Line
+        if ch == 100 || ch == 68 { ic_goto_definition(); return }          // Ctrl+D Go-to-Definition
+        if ch == 111 || ch == 79 { ic_prompt_open(4, "./workspace"); return } // Ctrl+O Open Dir
+        if ch == 97  || ch == 65 { tab_set_sel(g_tab_cur, 0); tab_set_cur(g_tab_cur, tab_len(g_tab_cur)); return } // Ctrl+A
+        if ch == 99  || ch == 67 { ic_copy_selection(0); return }          // Ctrl+C
+        if ch == 120 || ch == 88 { ic_copy_selection(1); return }          // Ctrl+X
+        if ch == 118 || ch == 86 { g_act_flags = g_act_flags | 512; return } // Ctrl+V (OS clipboard on all platforms!)
+        if ch == 122 || ch == 90 { ic_undo(); return }                     // Ctrl+Z
+        if ch == 121 || ch == 89 { ic_redo(); return }                     // Ctrl+Y
+        return
+    }
+
+    if ch >= 256 && ch <= 261 {
+        if shift != 0 {
+            if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
+        } else {
+            tab_set_sel(g_tab_cur, 0 - 1)
+        }
+        i64 saved_sel = tab_sel(g_tab_cur)
+        if ch == 256 { ic_move_up() }
+        else if ch == 257 { ic_move_down() }
+        else if ch == 258 { u64 c = tab_cur(g_tab_cur); if c > 0 { tab_set_cur(g_tab_cur, c - 1) } }
+        else if ch == 259 { u64 c = tab_cur(g_tab_cur); if c < tab_len(g_tab_cur) { tab_set_cur(g_tab_cur, c + 1) } }
+        else if ch == 260 { tab_set_cur(g_tab_cur, ic_line_start(tab_buf(g_tab_cur), tab_cur(g_tab_cur))) }
+        else if ch == 261 { tab_set_cur(g_tab_cur, ic_line_end(tab_buf(g_tab_cur), tab_len(g_tab_cur), tab_cur(g_tab_cur))) }
+        if shift != 0 { tab_set_sel(g_tab_cur, saved_sel) }
+        ic_ensure_visible((ic_ed_h() - 12) / 30)
+        return
+    }
+
+    if ch == 8 { ic_backspace() }
+    else if ch == 127 { ic_delete_fwd() }
+    else if ch == 10  { ic_insert_newline() }
+    else if ch == 9   { ic_insert_str("    ") }
+    else if ch >= 32 && ch <= 126 { ic_insert_char(ch) }
+    ic_ensure_visible((ic_ed_h() - 12) / 30)
+}
+
+fn ide_core_key(u64 ch, u64 ctrl) {
+    ide_core_key_ex(ch, ctrl, 0)
+}
+
+// ---- Syntax Highlighting Classifier ----
+
+fn ic_is_id0(u64 c) -> u64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { return 1 }
+    return 0
+}
+fn ic_is_id(u64 c) -> u64 {
+    if ic_is_id0(c) != 0 || (c >= 48 && c <= 57) { return 1 }
+    return 0
+}
+fn ic_is_kw(u64 s, u64 n) -> u64 {
+    if ic_streq_n(s, n, "fn") != 0 || ic_streq_n(s, n, "return") != 0 { return 1 }
+    if ic_streq_n(s, n, "if") != 0 || ic_streq_n(s, n, "else") != 0   { return 1 }
+    if ic_streq_n(s, n, "while") != 0 || ic_streq_n(s, n, "for") != 0 { return 1 }
+    if ic_streq_n(s, n, "break") != 0 || ic_streq_n(s, n, "continue") != 0 { return 1 }
+    if ic_streq_n(s, n, "struct") != 0 || ic_streq_n(s, n, "enum") != 0 { return 1 }
+    if ic_streq_n(s, n, "static") != 0 || ic_streq_n(s, n, "const") != 0 { return 1 }
+    if ic_streq_n(s, n, "import") != 0 || ic_streq_n(s, n, "extern") != 0 { return 1 }
+    if ic_streq_n(s, n, "unsafe") != 0 || ic_streq_n(s, n, "volatile") != 0 { return 1 }
+    if ic_streq_n(s, n, "asm") != 0 || ic_streq_n(s, n, "loop") != 0 { return 1 }
+    return 0
+}
+fn ic_is_ty(u64 s, u64 n) -> u64 {
+    if ic_streq_n(s, n, "u8") != 0 || ic_streq_n(s, n, "u16") != 0 || ic_streq_n(s, n, "u32") != 0 || ic_streq_n(s, n, "u64") != 0 { return 1 }
+    if ic_streq_n(s, n, "i8") != 0 || ic_streq_n(s, n, "i16") != 0 || ic_streq_n(s, n, "i32") != 0 || ic_streq_n(s, n, "i64") != 0 { return 1 }
+    if ic_streq_n(s, n, "f32") != 0 || ic_streq_n(s, n, "f64") != 0 || ic_streq_n(s, n, "bool") != 0 { return 1 }
+    if ic_streq_n(s, n, "uint64") != 0 || ic_streq_n(s, n, "uint32") != 0 || ic_streq_n(s, n, "int64") != 0 || ic_streq_n(s, n, "int32") != 0 { return 1 }
+    return 0
+}
+fn ic_is_bi(u64 s, u64 n) -> u64 {
+    if ic_streq_n(s, n, "print") != 0 || ic_streq_n(s, n, "println") != 0 { return 1 }
+    if ic_streq_n(s, n, "print_str") != 0 || ic_streq_n(s, n, "println_str") != 0 { return 1 }
+    if ic_streq_n(s, n, "alloc") != 0 || ic_streq_n(s, n, "dealloc") != 0 || ic_streq_n(s, n, "time_ns") != 0 { return 1 }
+    if ic_streq_n(s, n, "load8") != 0 || ic_streq_n(s, n, "load64") != 0 || ic_streq_n(s, n, "store8") != 0 || ic_streq_n(s, n, "store64") != 0 { return 1 }
+    if ic_streq_n(s, n, "exit") != 0 { return 1 }
+    return 0
+}
+
+// ---- Low-Level Drawing Helpers ----
+
+fn ic_rect(i64 x, i64 y, i64 w, i64 h, u64 rgb, u64 alpha) {
+    u64[8] rc
+    store64(rc + 0,  g_cw); store64(rc + 8,  g_ch)
+    store64(rc + 16, x);    store64(rc + 24, y)
+    store64(rc + 32, w);    store64(rc + 40, h)
+    store64(rc + 48, rgb);  store64(rc + 56, alpha)
+    kr_fb_rect(g_fb, rc)
+}
+
+fn ic_text_clip(i64 x, i64 y, i64 max_x, u64 txt, u64 blob, u64 scale_q8, u64 rgb) {
+    u64[9] tx
+    store64(tx + 0,  g_cw);  store64(tx + 8,  g_ch)
+    store64(tx + 16, max_x); store64(tx + 24, g_ch - 4)
+    store64(tx + 32, x);     store64(tx + 40, y)
+    store64(tx + 48, scale_q8)
+    store64(tx + 56, rgb);   store64(tx + 64, 255)
+    kr_fb_draw_text(g_fb, tx, blob, txt)
+}
+
+fn ic_text(i64 x, i64 y, u64 txt, u64 blob, u64 scale_q8, u64 rgb) {
+    ic_text_clip(x, y, g_cw - 8, txt, blob, scale_q8, rgb)
+}
+
+fn ic_clear_fb(u64 rgb) {
+    u64 n = g_cw * g_ch
+    u64 i = 0
+    while i < n { store32(g_fb + i * 4, rgb); i = i + 1 }
+}
+
+fn ic_draw_code_line(i64 x0, i64 base_y, u64 s, u64 len, i64 cur_col, u64 show_cur, u64 blob) {
+    u8[256] tok
+    i64 px = x0
+    u64 i = 0
+    i64 cur_px = 0 - 1
+    if cur_col == 0 { cur_px = px }
+
+    while i < len {
+        u64 c = load8(s + i)
+        u64 t0 = i
+        u64 col = 0xE6EDF3
+
+        if c == 47 && i + 1 < len && load8(s + i + 1) == 47 {
+            i = len; col = 0x6A9955
+        } else if c == 34 {
+            i = i + 1
+            while i < len {
+                u64 sc = load8(s + i)
+                if sc == 92 && i + 1 < len { i = i + 2; continue }
+                i = i + 1
+                if sc == 34 { break }
+            }
+            col = 0xCE9178
+        } else if c == 64 {
+            i = i + 1
+            while i < len && ic_is_id(load8(s + i)) != 0 { i = i + 1 }
+            col = 0xDCDCAA
+        } else if ic_is_id0(c) != 0 {
+            while i < len && ic_is_id(load8(s + i)) != 0 { i = i + 1 }
+            u64 tn = i - t0
+            if ic_is_kw(s + t0, tn) != 0 { col = 0xC586C0 }
+            else if ic_is_ty(s + t0, tn) != 0 { col = 0x4EC9B0 }
+            else if ic_is_bi(s + t0, tn) != 0 { col = 0xDCDCAA }
+            else { col = 0x9CDCFE }
+        } else if c >= 48 && c <= 57 {
+            while i < len {
+                u64 nc = load8(s + i)
+                if (nc >= 48 && nc <= 57) || (nc >= 65 && nc <= 70) || (nc >= 97 && nc <= 102) || nc == 120 || nc == 88 || nc == 95 {
+                    i = i + 1
+                } else { break }
+            }
+            col = 0xB5CEA8
+        } else if c == 32 {
+            while i < len && load8(s + i) == 32 { i = i + 1 }
+        } else {
+            i = i + 1; col = 0xD4D4D4
+        }
+
+        u64 tn = i - t0
+        if tn > 250 { tn = 250 }
+        ic_memcpy(tok, s + t0, tn)
+        store8(tok + tn, 0)
+
+        if cur_col > t0 && cur_col <= i {
+            u64 sub = cur_col - t0
+            if sub > 250 { sub = 250 }
+            u8[256] pfx
+            ic_memcpy(pfx, s + t0, sub)
+            store8(pfx + sub, 0)
+            cur_px = px + kr_fb_measure_text(blob, pfx, 256)
+        }
+        if px < g_cw - 10 {
+            ic_text_clip(px, base_y, g_cw - 10, tok, blob, 256, col)
+        }
+        px = px + kr_fb_measure_text(blob, tok, 256)
+    }
+
+    if cur_col >= len && cur_px < 0 { cur_px = px }
+    if show_cur != 0 && cur_px >= x0 && cur_px < g_cw - 8 {
+        ic_rect(cur_px, base_y - 19, 3, 24, 0xF0B429, 255)
+    }
+}
+
+// ---- Full Cross-Platform Render ----
+
+fn ide_core_render(u64 fb, u64 w, u64 h) {
+    g_fb = fb; g_cw = w; g_ch = h
+    if fb == 0 || w < 200 || h < 200 { return }
+
+    u64 fn16 = fd16_blob()
+    u64 f24  = fd24_blob()
+    ic_clear_fb(0x0D1117)
+
+    i64 by    = ic_bar_y()
+    i64 bh    = ic_bar_h()
+    i64 sidew = ic_side_w()
+    i64 ty    = ic_tabs_y()
+    i64 th    = ic_tabs_h()
+    i64 ey    = ic_ed_y()
+    i64 eh    = ic_ed_h()
+    i64 cy    = ic_con_y()
+    i64 ch    = ic_con_h()
+    i64 sty   = ic_stat_y()
+
+    // 1. Top Toolbar
+    ic_rect(0, 0, g_cw, by + bh, 0x161B22, 255)
+    ic_rect(0, by + bh - 1, g_cw, 1, 0x30363D, 255)
+    i64 b_y = by + (bh - 38) / 2
+
+    if g_is_mobile != 0 {
+        ic_text_clip(12, b_y + 28, 174, "KernRift", f24, 256, 0xE6EDF3)
+
+        // [FILES] [REN] [SAVE] [KB] [APK] [RUN >]
+        u64 fbg = 0x21262D
+        if g_files_ui != 0 { fbg = 0x1F6FEB }
+        ic_rect(178, b_y, 74, 38, 0x30363D, 255)
+        ic_rect(179, b_y + 1, 72, 36, fbg, 255)
+        u64 fw = kr_fb_measure_text(fn16, "FILES", 256)
+        ic_text(178 + (74 - fw) / 2, b_y + 25, "FILES", fn16, 256, 0xE6EDF3)
+
+        ic_rect(258, b_y, 62, 38, 0x30363D, 255)
+        ic_rect(259, b_y + 1, 60, 36, 0x21262D, 255)
+        u64 rnw = kr_fb_measure_text(fn16, "REN", 256)
+        ic_text(258 + (62 - rnw) / 2, b_y + 25, "REN", fn16, 256, 0xE6EDF3)
+
+        ic_rect(326, b_y, 68, 38, 0x30363D, 255)
+        ic_rect(327, b_y + 1, 66, 36, 0x21262D, 255)
+        u64 sw = kr_fb_measure_text(fn16, "SAVE", 256)
+        ic_text(326 + (68 - sw) / 2, b_y + 25, "SAVE", fn16, 256, 0xE6EDF3)
+
+        u64 kbg = 0x21262D
+        if g_kb_open != 0 { kbg = 0x1F6FEB }
+        ic_rect(400, b_y, 52, 38, 0x30363D, 255)
+        ic_rect(401, b_y + 1, 50, 36, kbg, 255)
+        u64 kw = kr_fb_measure_text(fn16, "KB", 256)
+        ic_text(400 + (52 - kw) / 2, b_y + 25, "KB", fn16, 256, 0xE6EDF3)
+
+        ic_rect(458, b_y, 68, 38, 0x8957E5, 255)
+        ic_rect(459, b_y + 1, 66, 36, 0x6E40C9, 255)
+        u64 aw = kr_fb_measure_text(fn16, "APK", 256)
+        ic_text(458 + (68 - aw) / 2, b_y + 25, "APK", fn16, 256, 0xFFFFFF)
+
+        u64 rbg = 0x238636
+        u64 rlbl = "RUN >"
+        if g_run_busy != 0 { rbg = 0xD29922; rlbl = "..." }
+        ic_rect(532, b_y, 174, 38, 0x2EA043, 255)
+        ic_rect(533, b_y + 1, 172, 36, rbg, 255)
+        u64 rw = kr_fb_measure_text(f24, rlbl, 256)
+        ic_text(532 + (174 - rw) / 2, b_y + 28, rlbl, f24, 256, 0xFFFFFF)
+    } else {
+        ic_text(16, b_y + 28, "Kyrbis", f24, 256, 0xE6EDF3)
+        ic_text(182, b_y + 25, "v0.5 Sovereign Workbench", fn16, 256, 0x8B949E)
+
+        i64 rx = g_cw - 140
+        u64 rbg = 0x238636
+        u64 rlbl = "RUN >"
+        if g_run_busy != 0 { rbg = 0xD29922; rlbl = "..." }
+        ic_rect(rx, b_y, 126, 38, 0x2EA043, 255)
+        ic_rect(rx + 1, b_y + 1, 124, 36, rbg, 255)
+        u64 rw = kr_fb_measure_text(f24, rlbl, 256)
+        ic_text(rx + (126 - rw) / 2, b_y + 28, rlbl, f24, 256, 0xFFFFFF)
+
+        i64 ax = rx - 108
+        ic_rect(ax, b_y, 100, 38, 0x8957E5, 255)
+        ic_rect(ax + 1, b_y + 1, 98, 36, 0x6E40C9, 255)
+        u64 aw = kr_fb_measure_text(fn16, "BUILD APK", 256)
+        ic_text(ax + (100 - aw) / 2, b_y + 25, "BUILD APK", fn16, 256, 0xFFFFFF)
+
+        i64 sx = ax - 106
+        ic_rect(sx, b_y, 98, 38, 0x30363D, 255)
+        ic_rect(sx + 1, b_y + 1, 96, 36, 0x21262D, 255)
+        u64 sw = kr_fb_measure_text(fn16, "SAVE ALL", 256)
+        ic_text(sx + (98 - sw) / 2, b_y + 25, "SAVE ALL", fn16, 256, 0xE6EDF3)
+
+        i64 rnx = sx - 94
+        ic_rect(rnx, b_y, 86, 38, 0x30363D, 255)
+        ic_rect(rnx + 1, b_y + 1, 84, 36, 0x21262D, 255)
+        u64 rnw = kr_fb_measure_text(fn16, "RENAME", 256)
+        ic_text(rnx + (86 - rnw) / 2, b_y + 25, "RENAME", fn16, 256, 0xE6EDF3)
+
+        i64 nx = rnx - 92
+        ic_rect(nx, b_y, 84, 38, 0x30363D, 255)
+        ic_rect(nx + 1, b_y + 1, 82, 36, 0x21262D, 255)
+        u64 nw = kr_fb_measure_text(fn16, "+ NEW", 256)
+        ic_text(nx + (84 - nw) / 2, b_y + 25, "+ NEW", fn16, 256, 0xE6EDF3)
+    }
+
+    // 2. Desktop Left Sidebar (Project Files + Delete [x] + Templates)
+    if sidew > 0 {
+        ic_rect(0, ty, sidew, sty - ty, 0x0B0F14, 255)
+        ic_rect(sidew - 1, ty, 1, sty - ty, 0x30363D, 255)
+        ic_text(14, ty + 24, "EXPLORER", fn16, 256, 0x8B949E)
+        ic_rect(0, ty + 35, sidew - 1, 1, 0x21262D, 255)
+
+        u64 row = 0
+        while row < 14 && (g_proj_scroll + row) < g_proj_cnt {
+            u64 fi = g_proj_scroll + row
+            i64 ry = ty + 42 + row * 30
+            u64 fnm = g_proj_pool + fi * 128
+            u64 is_act = ic_streq(fnm, tab_fname(g_tab_cur))
+            if is_act != 0 { ic_rect(4, ry, sidew - 10, 26, 0x1F2937, 255) }
+            u64 fc = 0xC9D1D9
+            if is_act != 0 { fc = 0x58A6FF }
+            ic_text_clip(14, ry + 19, sidew - 30, fnm, fn16, 256, fc)
+            ic_text(sidew - 22, ry + 19, "x", fn16, 256, 0x6E7681)
+            row = row + 1
+        }
+
+        i64 t_hdr_y = ty + 472
+        if t_hdr_y + 148 < sty {
+            ic_rect(0, t_hdr_y, sidew - 1, 1, 0x21262D, 255)
+            ic_text(14, t_hdr_y + 24, "TEMPLATES", fn16, 256, 0x8B949E)
+            ic_text(14, t_hdr_y + 50, "Multi-File Demo", fn16, 256, 0x3FB950)
+            ic_text(14, t_hdr_y + 76, "primes.kr", fn16, 256, 0x3FB950)
+            ic_text(14, t_hdr_y + 102, "memory.kr", fn16, 256, 0x3FB950)
+            ic_text(14, t_hdr_y + 128, "Android APK App", fn16, 256, 0xA371F7)
+        }
+    }
+
+    // 3. Open File Tabs Strip
+    ic_rect(sidew, ty, g_cw - sidew, th, 0x11161D, 255)
+    ic_rect(sidew, ty + th - 1, g_cw - sidew, 1, 0x30363D, 255)
+    i64 tx = sidew
+    u64 ti = 0
+    while ti < g_tab_cnt {
+        u8[140] tlbl
+        u64 tp = ic_strcpy(tlbl, tab_fname(ti), 110)
+        if tab_dirty(ti) != 0 { tp = ic_strcat(tlbl, tp, "*", 120) }
+        u64 tw = kr_fb_measure_text(fn16, tlbl, 256) + 36
+        if tw < 96 { tw = 96 }
+        if tw > 190 { tw = 190 }
+        if tx + tw > g_cw - 44 { break }
+        u64 bg = 0x11161D; u64 fg = 0x8B949E
+        if ti == g_tab_cur { bg = 0x0D1117; fg = 0xE6EDF3 }
+        ic_rect(tx, ty, tw, th - 1, bg, 255)
+        if ti == g_tab_cur { ic_rect(tx, ty, tw, 2, 0x1F6FEB, 255) }
+        ic_rect(tx + tw - 1, ty, 1, th, 0x21262D, 255)
+        ic_text_clip(tx + 10, ty + 24, tx + tw - 22, tlbl, fn16, 256, fg)
+        if g_tab_cnt > 1 { ic_text(tx + tw - 18, ty + 23, "x", fn16, 256, 0x6E7681) }
+        tx = tx + tw
+        ti = ti + 1
+    }
+    if g_tab_cnt < 8 && tx + 36 <= g_cw {
+        ic_rect(tx + 4, ty + 4, 28, 28, 0x21262D, 255)
+        ic_text(tx + 13, ty + 24, "+", fn16, 256, 0xE6EDF3)
+    }
+
+    // 4. Code Editor Pane (exact char-range selection + horizontal scroll_x)
+    i64 gx0 = sidew
+    i64 line_h = 30
+    i64 vis_lines = (eh - 12) / line_h
+    u64 blink = ((ide_now_ms() / 500) & 1) == 0
+
+    u64 abuf   = tab_buf(g_tab_cur)
+    u64 alen   = tab_len(g_tab_cur)
+    u64 acur   = tab_cur(g_tab_cur)
+    i64 ascr   = tab_scr(g_tab_cur)
+    i64 ascr_x = tab_scr_x(g_tab_cur)
+    i64 asel   = tab_sel(g_tab_cur)
+    u64 err_on_this_tab = 0
+    if g_err_line > 0 && ic_streq(g_err_fname, tab_fname(g_tab_cur)) != 0 { err_on_this_tab = 1 }
+
+    u64 cur_ln_1 = 1
+    u64 cur_col_1 = 1
+    u64 tot_lines = 1
+
+    i64 ln = 0
+    u64 p = 0
+    while p <= alen {
+        u64 ls = p
+        while p < alen && load8(abuf + p) != 10 { p = p + 1 }
+        u64 llen = p - ls
+        if acur >= ls && acur <= ls + llen {
+            cur_ln_1  = ln + 1
+            cur_col_1 = (acur - ls) + 1
+        }
+        if ln >= ascr && ln < ascr + vis_lines {
+            i64 row_top = ey + 8 + (ln - ascr) * line_h
+            i64 base_y  = row_top + 22
+            i64 cur_col = 0 - 1
+            if acur >= ls && acur <= ls + llen {
+                cur_col = acur - ls
+                ic_rect(gx0 + 53, row_top, g_cw - (gx0 + 53), line_h, 0x161B22, 255)
+            }
+            if err_on_this_tab != 0 && (ln + 1) == g_err_line {
+                ic_rect(gx0 + 53, row_top, g_cw - (gx0 + 53), line_h, 0x5A1E1E, 140)
+            }
+            // Exact character-range selection highlight [sel_x0 .. sel_x1]
+            if asel >= 0 {
+                u64 sa = asel; u64 sb = acur
+                if sa > sb { u64 st = sa; sa = sb; sb = st }
+                if sb > ls && sa < ls + llen + 1 {
+                    u64 c0 = 0
+                    if sa > ls { c0 = sa - ls }
+                    u64 c1 = llen
+                    if sb < ls + llen { c1 = sb - ls }
+                    u8[256] spfx
+                    if c0 > 250 { c0 = 250 }
+                    if c1 > 250 { c1 = 250 }
+                    ic_memcpy(spfx, abuf + ls, c0); store8(spfx + c0, 0)
+                    i64 sx0 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, spfx, 256)
+                    ic_memcpy(spfx, abuf + ls, c1); store8(spfx + c1, 0)
+                    i64 sx1 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, spfx, 256)
+                    if sb > ls + llen { sx1 = sx1 + 12 }
+                    if sx0 < gx0 + 53 { sx0 = gx0 + 53 }
+                    if sx1 > sx0 { ic_rect(sx0, row_top, sx1 - sx0, line_h, 0x264F78, 180) }
+                }
+            }
+            u64 sc = 0
+            if cur_col >= 0 && blink != 0 && g_prompt_mode == 0 { sc = 1 }
+            ic_draw_code_line(gx0 + 60 - ascr_x, base_y, abuf + ls, llen, cur_col, sc, f24)
+        }
+        if p >= alen { break }
+        p = p + 1
+        ln = ln + 1
+        tot_lines = tot_lines + 1
+    }
+
+    // Draw gutter OVER horizontally-scrolled code so text clips cleanly at the gutter edge
+    ic_rect(gx0, ey, 52, eh, 0x11161D, 255)
+    ic_rect(gx0 + 52, ey, 1, eh, 0x21262D, 255)
+    i64 gln = 0
+    while gln < vis_lines && (ascr + gln) < tot_lines {
+        i64 row_top = ey + 8 + gln * line_h
+        i64 base_y  = row_top + 22
+        u8[12] lnum
+        ic_append_u64(lnum, 0, ascr + gln + 1, 10)
+        u64 lcol = 0x484F58
+        if (ascr + gln + 1) == cur_ln_1 { lcol = 0xE6EDF3 }
+        if err_on_this_tab != 0 && (ascr + gln + 1) == g_err_line { lcol = 0xF85149 }
+        u64 lnw = kr_fb_measure_text(fn16, lnum, 256)
+        ic_text(gx0 + 44 - lnw, base_y - 2, lnum, fn16, 256, lcol)
+        gln = gln + 1
+    }
+
+    // 5. Mobile Quick-Symbol Bar
+    if g_is_mobile != 0 {
+        i64 sy = ic_sym_y()
+        ic_rect(0, sy, g_cw, 48, 0x161B22, 255)
+        ic_rect(0, sy, g_cw, 1, 0x30363D, 255)
+        u64[12] syms
+        store64(syms + 0,  "TAB"); store64(syms + 8,  "{");   store64(syms + 16, "}")
+        store64(syms + 24, "(");   store64(syms + 32, ")");   store64(syms + 40, "[")
+        store64(syms + 48, "]");   store64(syms + 56, ";");   store64(syms + 64, "=")
+        store64(syms + 72, "->");  store64(syms + 80, "\"");  store64(syms + 88, "//")
+        i64 cell_w = g_cw / 12
+        u64 si = 0
+        while si < 12 {
+            i64 sx = si * cell_w + 3
+            i64 bw = cell_w - 6
+            ic_rect(sx, sy + 6, bw, 36, 0x30363D, 255)
+            ic_rect(sx + 1, sy + 7, bw - 2, 34, 0x21262D, 255)
+            u64 lbl = load64(syms + si * 8)
+            u64 ltw = kr_fb_measure_text(fn16, lbl, 256)
+            ic_text(sx + (bw - ltw) / 2, sy + 30, lbl, fn16, 256, 0xE6EDF3)
+            si = si + 1
+        }
+    }
+
+    // 6. Console Pane
+    ic_rect(sidew, cy, g_cw - sidew, 36, 0x161B22, 255)
+    ic_rect(sidew, cy, g_cw - sidew, 1, 0x30363D, 255)
+    ic_rect(sidew, cy + 35, g_cw - sidew, 1, 0x21262D, 255)
+    ic_rect(sidew, cy + 36, g_cw - sidew, ch - 36, 0x090D12, 255)
+
+    u8[160] hdr
+    u64 hcol = 0x8B949E
+    if g_run_state == 0 {
+        if load8(g_status_msg) != 0 { ic_strcpy(hdr, g_status_msg, 150); hcol = 0x58A6FF }
+        else { ic_strcpy(hdr, "CONSOLE  |  [RUN >] OR CTRL+R TO COMPILE & EXEC", 150) }
+    } else if g_run_state == 1 {
+        ic_strcpy(hdr, "COMPILING & RUNNING...", 150); hcol = 0xD29922
+    } else if g_run_state == 2 {
+        u64 hp = ic_strcpy(hdr, "OK  |  COMPILE ", 150)
+        hp = ic_append_u64(hdr, hp, g_comp_ms, 150)
+        hp = ic_strcat(hdr, hp, "ms  |  RUN ", 150)
+        hp = ic_append_u64(hdr, hp, g_run_ms, 150)
+        ic_strcat(hdr, hp, "ms  |  EXIT 0", 150)
+        hcol = 0x3FB950
+    } else if g_run_state == 3 {
+        u64 hp = ic_strcpy(hdr, "COMPILE ERROR (TAP TO JUMP)  |  ", 150)
+        hp = ic_append_u64(hdr, hp, g_comp_ms, 150)
+        hp = ic_strcat(hdr, hp, "ms  |  EXIT ", 150)
+        ic_append_u64(hdr, hp, g_run_exit, 150)
+        hcol = 0xF85149
+    } else {
+        u64 hp = ic_strcpy(hdr, "RUNTIME EXIT ", 150)
+        hp = ic_append_u64(hdr, hp, g_run_exit, 150)
+        hp = ic_strcat(hdr, hp, "  |  RUN ", 150)
+        hp = ic_append_u64(hdr, hp, g_run_ms, 150)
+        ic_strcat(hdr, hp, "ms", 150)
+        hcol = 0xF85149
+    }
+    ic_text_clip(sidew + 14, cy + 24, g_cw - 76, hdr, fn16, 256, hcol)
+    // [CLR] console button
+    ic_rect(g_cw - 64, cy + 6, 54, 24, 0x21262D, 255)
+    ic_text(g_cw - 52, cy + 23, "CLR", fn16, 256, 0x8B949E)
+
+    i64 c_line_h = 24
+    i64 c_vis = (ch - 46) / c_line_h
+    u64 c_txt_col = 0xC9D1D9
+    if g_run_state == 3 { c_txt_col = 0xFFA198 }
+    i64 cln = 0
+    u64 cp = 0
+    u8[256] cline
+    while cp < g_con_len {
+        u64 cls = cp
+        while cp < g_con_len && load8(g_con_buf + cp) != 10 { cp = cp + 1 }
+        u64 clen = cp - cls
+        if cln >= g_con_scroll && cln < g_con_scroll + c_vis {
+            u64 take = clen; if take > 250 { take = 250 }
+            ic_memcpy(cline, g_con_buf + cls, take)
+            store8(cline + take, 0)
+            i64 ly = cy + 58 + (cln - g_con_scroll) * c_line_h
+            ic_text_clip(sidew + 14, ly, g_cw - 14, cline, fn16, 256, c_txt_col)
+        }
+        if cp < g_con_len { cp = cp + 1 }
+        cln = cln + 1
+    }
+
+    // 7. Bottom Status Bar
+    ic_rect(0, sty, g_cw, ic_stat_h() + g_safe_bot, 0x1F6FEB, 255)
+    u8[200] sbar
+    u64 sp = ic_strcpy(sbar, "Ln ", 190)
+    sp = ic_append_u64(sbar, sp, cur_ln_1, 190)
+    sp = ic_strcat(sbar, sp, ", Col ", 190)
+    sp = ic_append_u64(sbar, sp, cur_col_1, 190)
+    sp = ic_strcat(sbar, sp, "  |  ", 190)
+    sp = ic_append_u64(sbar, sp, tot_lines, 190)
+    sp = ic_strcat(sbar, sp, " lines  |  Entry: ", 190)
+    sp = ic_strcat(sbar, sp, tab_fname(ide_pick_entry_tab()), 190)
+    if g_is_mobile == 0 {
+        ic_strcat(sbar, sp, "  |  F2 Rename  Ctrl+F Find  Ctrl+Z Undo", 195)
+    }
+    ic_text_clip(12, sty + 18, g_cw - 12, sbar, fn16, 256, 0xFFFFFF)
+
+    // 8. Mobile Files Drawer Modal
+    if g_files_ui != 0 {
+        ic_rect(0, 0, g_cw, g_ch, 0x000000, 175)
+        i64 mx = 36; i64 my = by + 66; i64 mw = g_cw - 72; i64 mh = 660
+        ic_rect(mx - 1, my - 1, mw + 2, mh + 2, 0x30363D, 255)
+        ic_rect(mx, my, mw, mh, 0x161B22, 255)
+        ic_rect(mx, my, mw, 50, 0x21262D, 255)
+        ic_text(mx + 18, my + 33, "PROJECT FILES & TEMPLATES", f24, 256, 0xE6EDF3)
+        ic_rect(mx + mw - 102, my + 9, 90, 32, 0x238636, 255)
+        u64 nw = kr_fb_measure_text(fn16, "+ NEW", 256)
+        ic_text(mx + mw - 102 + (90 - nw) / 2, my + 31, "+ NEW", fn16, 256, 0xFFFFFF)
+
+        u64[4] tnames
+        store64(tnames + 0,  "Multi-File Demo (main.kr + math_utils.kr)")
+        store64(tnames + 8,  "primes.kr       (Primes <= 10,000)")
+        store64(tnames + 16, "memory.kr       (Heap alloc/dealloc)")
+        store64(tnames + 24, "android_app.kr  (Standalone APK App!)")
+        u64 k = 0
+        while k < 4 {
+            i64 ry = my + 58 + k * 44
+            ic_rect(mx + 14, ry, mw - 28, 38, 0x0D1117, 255)
+            u64 tc = 0x58A6FF; if k == 3 { tc = 0xA371F7 }
+            ic_text_clip(mx + 24, ry + 25, mx + mw - 24, load64(tnames + k * 8), fn16, 256, tc)
+            k = k + 1
+        }
+        ic_text(mx + 18, my + 252, "PROJECT DIRECTORY (.kr):", fn16, 256, 0x8B949E)
+        u64 fi = 0
+        while fi < g_proj_cnt && fi < 8 {
+            i64 ry = my + 266 + fi * 46
+            ic_rect(mx + 14, ry, mw - 28, 38, 0x0D1117, 255)
+            ic_text_clip(mx + 24, ry + 25, mx + mw - 72, g_proj_pool + fi * 128, fn16, 256, 0x3FB950)
+            ic_rect(mx + mw - 64, ry + 5, 44, 28, 0x4A1E1E, 255)
+            ic_text(mx + mw - 54, ry + 24, "DEL", fn16, 256, 0xFFA198)
+            fi = fi + 1
+        }
+    }
+
+    // 9. Inline Prompt Modal (Rename / New File / Find)
+    if g_prompt_mode != 0 {
+        ic_rect(0, 0, g_cw, g_ch, 0x000000, 170)
+        i64 pw = 540
+        if pw > g_cw - 40 { pw = g_cw - 40 }
+        i64 px = (g_cw - pw) / 2
+        i64 py = by + 90
+        ic_rect(px - 1, py - 1, pw + 2, 142, 0x58A6FF, 255)
+        ic_rect(px, py, pw, 140, 0x161B22, 255)
+
+        u64 ptitle = "RENAME FILE:"
+        if g_prompt_mode == 2 { ptitle = "NEW FILE NAME:" }
+        if g_prompt_mode == 3 { ptitle = "FIND IN FILE:" }
+        if g_prompt_mode == 4 { ptitle = "OPEN PROJECT DIR:" }
+        if g_prompt_mode == 5 { ptitle = "GOTO LINE NUMBER:" }
+        if g_prompt_mode == 6 { ptitle = "REPLACE ALL (old->new):" }
+        if g_prompt_mode == 7 { ptitle = "SEARCH PROJECT (.kr):" }
+        ic_text(px + 18, py + 32, ptitle, f24, 256, 0xE6EDF3)
+
+        // Input box
+        ic_rect(px + 18, py + 46, pw - 36, 40, 0x30363D, 255)
+        ic_rect(px + 19, py + 47, pw - 38, 38, 0x0D1117, 255)
+        ic_text_clip(px + 28, py + 74, px + pw - 28, g_prompt_buf, f24, 256, 0xE6EDF3)
+        if blink != 0 {
+            u64 cw = kr_fb_measure_text(f24, g_prompt_buf, 256)
+            ic_rect(px + 28 + cw, py + 55, 3, 22, 0xF0B429, 255)
+        }
+
+        // [CANCEL] and [OK] buttons
+        ic_rect(px + pw - 208, py + 96, 90, 34, 0x21262D, 255)
+        ic_text(px + pw - 190, py + 119, "CANCEL", fn16, 256, 0x8B949E)
+        ic_rect(px + pw - 108, py + 96, 90, 34, 0x238636, 255)
+        ic_text(px + pw - 74, py + 119, "OK", fn16, 256, 0xFFFFFF)
+    }
+}
+
+// ---- Unified Pointer / Click / Wheel Input ----
+
+fn ic_editor_pos_at(i64 x, i64 y) -> u64 {
+    i64 ey = ic_ed_y()
+    i64 gx = ic_side_w() + 60
+    i64 target_ln = tab_scr(g_tab_cur) + (y - ey - 8) / 30
+    if target_ln < 0 { target_ln = 0 }
+
+    u64 buf = tab_buf(g_tab_cur)
+    u64 len = tab_len(g_tab_cur)
+    i64 ln = 0
+    u64 p = 0
+    while p < len && ln < target_ln {
+        if load8(buf + p) == 10 { ln = ln + 1 }
+        p = p + 1
+    }
+    u64 ls = p
+    while p < len && load8(buf + p) != 10 { p = p + 1 }
+    u64 llen = p - ls
+    if x <= gx { return ls }
+
+    i64 rel_x = x - gx + tab_scr_x(g_tab_cur)
+    u64 f24 = fd24_blob()
+    u8[256] pfx
+    u64 best = llen
+    u64 col = 0
+    while col <= llen && col < 250 {
+        ic_memcpy(pfx, buf + ls, col)
+        store8(pfx + col, 0)
+        if kr_fb_measure_text(f24, pfx, 256) >= rel_x { best = col; break }
+        col = col + 1
+    }
+    return ls + best
+}
+
+fn ic_editor_click(i64 x, i64 y) {
+    u64 pos = ic_editor_pos_at(x, y)
+    tab_set_sel(g_tab_cur, 0 - 1)
+    tab_set_cur(g_tab_cur, pos)
+}
+
+fn ide_core_click(i64 x, i64 y) {
+    i64 by    = ic_bar_y()
+    i64 bh    = ic_bar_h()
+    i64 sidew = ic_side_w()
+    i64 ty    = ic_tabs_y()
+    i64 th    = ic_tabs_h()
+    i64 ey    = ic_ed_y()
+    i64 eh    = ic_ed_h()
+    i64 cy    = ic_con_y()
+
+    // Inline prompt modal clicks
+    if g_prompt_mode != 0 {
+        i64 pw = 540; if pw > g_cw - 40 { pw = g_cw - 40 }
+        i64 px = (g_cw - pw) / 2
+        i64 py = by + 90
+        if x < px || x > px + pw || y < py || y > py + 140 { g_prompt_mode = 0; return }
+        if y >= py + 96 && y <= py + 130 {
+            if x >= px + pw - 208 && x <= px + pw - 118 { g_prompt_mode = 0; return }
+            if x >= px + pw - 108 && x <= px + pw - 18  { ic_prompt_submit(); return }
+        }
+        return
+    }
+
+    // Mobile files modal
+    if g_files_ui != 0 {
+        i64 mx = 36; i64 my = by + 66; i64 mw = g_cw - 72; i64 mh = 660
+        if x < mx || x > mx + mw || y < my || y > my + mh { g_files_ui = 0; return }
+        if x >= mx + mw - 102 && y <= my + 50 {
+            g_files_ui = 0
+            ide_core_key(110, 1) // opens New File prompt
+            return
+        }
+        u64 k = 0
+        while k < 4 {
+            i64 ry = my + 58 + k * 44
+            if y >= ry && y <= ry + 38 { ide_load_template(k); g_files_ui = 0; return }
+            k = k + 1
+        }
+        u64 fi = 0
+        while fi < g_proj_cnt && fi < 8 {
+            i64 ry = my + 266 + fi * 46
+            if y >= ry && y <= ry + 38 {
+                u64 fnm = g_proj_pool + fi * 128
+                if x >= mx + mw - 64 {
+                    ic_strcpy(g_req_del_fname, fnm, 124)
+                    i64 ti = ide_tab_find(fnm)
+                    if ti >= 0 && g_tab_cnt > 1 { ide_tab_close(ti) }
+                    g_act_flags = g_act_flags | 64
+                    return
+                }
+                ic_strcpy(g_req_open_fname, fnm, 124)
+                g_act_flags = g_act_flags | 8
+                g_files_ui = 0
+                return
+            }
+            fi = fi + 1
+        }
+        return
+    }
+
+    // Toolbar clicks
+    if y >= by && y < by + bh {
+        if g_is_mobile != 0 {
+            if x >= 178 && x <= 252 { g_act_flags = g_act_flags | 16; g_files_ui = 1 - g_files_ui; return }
+            if x >= 258 && x <= 320 { ic_prompt_open(1, tab_fname(g_tab_cur)); return }
+            if x >= 326 && x <= 394 { g_act_flags = g_act_flags | 2; return }
+            if x >= 400 && x <= 452 { g_act_flags = g_act_flags | 4; return }
+            if x >= 458 && x <= 526 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return }
+            if x >= 532 && x <= 706 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }; return }
+        } else {
+            i64 rx  = g_cw - 140
+            i64 ax  = rx - 108
+            i64 sx  = ax - 106
+            i64 rnx = sx - 94
+            i64 nx  = rnx - 92
+            if x >= rx  && x <= rx + 126 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }; return }
+            if x >= ax  && x <= ax + 100 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return }
+            if x >= sx  && x <= sx + 98  { g_act_flags = g_act_flags | 2; return }
+            if x >= rnx && x <= rnx + 86 { ic_prompt_open(1, tab_fname(g_tab_cur)); return }
+            if x >= nx  && x <= nx + 84  { ide_core_key(110, 1); return }
+        }
+        return
+    }
+
+    // Desktop Sidebar clicks
+    if sidew > 0 && x < sidew && y >= ty {
+        u64 row = 0
+        while row < 14 && (g_proj_scroll + row) < g_proj_cnt {
+            u64 fi = g_proj_scroll + row
+            i64 ry = ty + 42 + row * 30
+            if y >= ry && y < ry + 28 {
+                u64 fnm = g_proj_pool + fi * 128
+                if x >= sidew - 28 {
+                    ic_strcpy(g_req_del_fname, fnm, 124)
+                    i64 ti = ide_tab_find(fnm)
+                    if ti >= 0 && g_tab_cnt > 1 { ide_tab_close(ti) }
+                    g_act_flags = g_act_flags | 64
+                    return
+                }
+                ic_strcpy(g_req_open_fname, fnm, 124)
+                g_act_flags = g_act_flags | 8
+                return
+            }
+            row = row + 1
+        }
+        i64 t_hdr_y = ty + 472
+        if y >= t_hdr_y + 34  && y < t_hdr_y + 60  { ide_load_template(0); return }
+        if y >= t_hdr_y + 60  && y < t_hdr_y + 86  { ide_load_template(1); return }
+        if y >= t_hdr_y + 86  && y < t_hdr_y + 112 { ide_load_template(2); return }
+        if y >= t_hdr_y + 112 && y < t_hdr_y + 138 { ide_load_template(3); return }
+        return
+    }
+
+    // Tabs strip clicks
+    if y >= ty && y < ty + th && x >= sidew {
+        u64 fn16 = fd16_blob()
+        i64 tx = sidew
+        u64 ti = 0
+        while ti < g_tab_cnt {
+            u8[140] tlbl
+            u64 tp = ic_strcpy(tlbl, tab_fname(ti), 110)
+            if tab_dirty(ti) != 0 { tp = ic_strcat(tlbl, tp, "*", 120) }
+            u64 tw = kr_fb_measure_text(fn16, tlbl, 256) + 36
+            if tw < 96 { tw = 96 }
+            if tw > 190 { tw = 190 }
+            if tx + tw > g_cw - 44 { break }
+            if x >= tx && x < tx + tw {
+                if g_tab_cnt > 1 && x >= tx + tw - 24 { ide_tab_close(ti) }
+                else { g_tab_cur = ti }
+                return
+            }
+            tx = tx + tw
+            ti = ti + 1
+        }
+        if g_tab_cnt < 8 && x >= tx && x <= tx + 36 { ide_core_key(110, 1) }
+        return
+    }
+
+    // Mobile symbol bar clicks
+    if g_is_mobile != 0 {
+        i64 sy = ic_sym_y()
+        if y >= sy && y < sy + 48 {
+            i64 cell_w = g_cw / 12
+            i64 idx = x / cell_w
+            if idx == 0  { ic_insert_str("    ") }
+            if idx == 1  { ic_insert_char(123) }
+            if idx == 2  { ic_insert_char(125) }
+            if idx == 3  { ic_insert_char(40) }
+            if idx == 4  { ic_insert_char(41) }
+            if idx == 5  { ic_insert_char(91) }
+            if idx == 6  { ic_insert_char(93) }
+            if idx == 7  { ic_insert_char(59) }
+            if idx == 8  { ic_insert_char(61) }
+            if idx == 9  { ic_insert_str("-> ") }
+            if idx == 10 { ic_insert_char(34) }
+            if idx == 11 { ic_insert_str("// ") }
+            return
+        }
+    }
+
+    // Console clicks: [CLR] or jump to clicked file:line (search hit or compiler error)
+    if y >= cy && y < ic_stat_y() && x >= sidew {
+        if y < cy + 36 && x >= g_cw - 64 {
+            g_con_len = 0; store8(g_con_buf, 0); g_run_state = 0; g_err_line = 0
+            return
+        }
+        // Parse clicked console line for "<file>:<line>:" pattern
+        i64 target_row = g_con_scroll + (y - cy - 42) / 22
+        if target_row >= 0 && g_con_len > 0 {
+            i64 r = 0
+            u64 p = 0
+            while p < g_con_len && r < target_row {
+                if load8(g_con_buf + p) == 10 { r = r + 1 }
+                p = p + 1
+            }
+            u64 ls = p
+            while p < g_con_len && load8(g_con_buf + p) != 10 { p = p + 1 }
+            // Look for ".kr:<digits>"
+            u64 col_pos = 0
+            u64 k = ls
+            while k < p {
+                if load8(g_con_buf + k) == 58 { col_pos = k; break }
+                k = k + 1
+            }
+            if col_pos > ls + 3 && col_pos - ls < 120 {
+                u64 ln = 0
+                u64 d = col_pos + 1
+                while d < p {
+                    u64 c = load8(g_con_buf + d)
+                    if c >= 48 && c <= 57 { ln = ln * 10 + (c - 48); d = d + 1 }
+                    else { break }
+                }
+                if ln > 0 {
+                    u8[128] cf
+                    u64 fn_len = col_pos - ls
+                    ic_memcpy(cf, g_con_buf + ls, fn_len)
+                    store8(cf + fn_len, 0)
+                    i64 ti = ide_tab_find(cf)
+                    if ti >= 0 {
+                        g_tab_cur = ti
+                        ic_goto_line(ln)
+                    } else {
+                        ic_strcpy(g_req_open_fname, cf, 124)
+                        g_pending_goto_line = ln
+                        g_act_flags = g_act_flags | 8
+                    }
+                    return
+                }
+            }
+        }
+        if g_run_state == 3 && g_err_line > 0 {
+            i64 et = ide_tab_find(g_err_fname)
+            if et >= 0 { g_tab_cur = et }
+            ic_goto_line(g_err_line)
+        }
+        return
+    }
+
+    // Editor click -> place cursor
+    if x >= sidew && y >= ey && y < ey + eh {
+        ic_editor_click(x, y)
+    }
+}
+
+fn ide_core_wheel(i64 x, i64 y, i64 delta_lines) {
+    if ic_side_w() > 0 && x < ic_side_w() && y >= ic_tabs_y() {
+        g_proj_scroll = g_proj_scroll - delta_lines
+        if g_proj_scroll < 0 { g_proj_scroll = 0 }
+        return
+    }
+    if y >= ic_ed_y() && y < ic_ed_y() + ic_ed_h() {
+        i64 scr = tab_scr(g_tab_cur) - delta_lines
+        if scr < 0 { scr = 0 }
+        tab_set_scr(g_tab_cur, scr)
+    } else if y >= ic_con_y() {
+        g_con_scroll = g_con_scroll - delta_lines
+        if g_con_scroll < 0 { g_con_scroll = 0 }
+    }
+}
+
+fn ide_core_pointer(u64 kind, i64 x, i64 y) {
+    if kind == 0 {
+        g_ptr_down = 1; g_ptr_x0 = x; g_ptr_y0 = y; g_ptr_ly = y; g_ptr_drag = 0
+        if y >= ic_ed_y() && y < ic_ed_y() + ic_ed_h() { g_ptr_pane = 1 }
+        else if y >= ic_con_y() { g_ptr_pane = 2 }
+        else { g_ptr_pane = 0 }
+        if g_is_mobile == 0 { ide_core_click(x, y) }
+    } else if kind == 1 && g_ptr_down != 0 {
+        if g_is_mobile == 0 {
+            // Desktop mouse drag-selection inside editor
+            if g_ptr_pane == 1 && g_prompt_mode == 0 && x >= ic_side_w() {
+                if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
+                tab_set_cur(g_tab_cur, ic_editor_pos_at(x, y))
+            }
+        } else {
+            i64 dy = y - g_ptr_ly
+            i64 ady = y - g_ptr_y0
+            if ady < 0 { ady = 0 - ady }
+            if ady > 14 { g_ptr_drag = 1 }
+            if g_ptr_drag != 0 && (dy >= 20 || dy <= 0 - 20) {
+                i64 step = dy / 20
+                g_ptr_ly = y
+                if g_ptr_pane == 1 {
+                    i64 scr = tab_scr(g_tab_cur) - step
+                    if scr < 0 { scr = 0 }
+                    tab_set_scr(g_tab_cur, scr)
+                } else if g_ptr_pane == 2 {
+                    g_con_scroll = g_con_scroll - step
+                    if g_con_scroll < 0 { g_con_scroll = 0 }
+                }
+            }
+        }
+    } else if kind == 2 {
+        if g_is_mobile != 0 && g_ptr_down != 0 && g_ptr_drag == 0 {
+            ide_core_click(x, y)
+        }
+        g_ptr_down = 0
+    }
+}
+
+// Procedural 32x32 BGRA window icon
+static u64 g_icon_buf = 0
+fn kr_icon_32x32_bgra() -> u64 {
+    if g_icon_buf != 0 { return g_icon_buf }
+    g_icon_buf = ide_mem_alloc(4096)
+    u64 y = 0
+    while y < 32 {
+        u64 x = 0
+        while x < 32 {
+            u64 col = 0xFF0D1117
+            if x < 2 || x >= 30 || y < 2 || y >= 30 { col = 0xFF1F6FEB }
+            else if y >= 22 && y <= 24 && x >= 15 && x <= 24 { col = 0xFF3FB950 }
+            else if x >= 8 && x <= 14 && ((y == 10 + (x - 8)) || (y == 22 - (x - 8))) { col = 0xFF3FB950 }
+            store32(g_icon_buf + (y * 32 + x) * 4, col)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return g_icon_buf
+}

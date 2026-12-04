@@ -1,0 +1,514 @@
+// src/main_win.kr -- Kyrbis Windows x86_64 PE Shell
+//
+// Zero CRT, zero MSVC, zero Windows SDK: pure-KernRift Win32 GDI + kernel32.dll
+// over shared cross-platform `ide_core.kr`.
+// Compiles multi-file projects in `.\workspace` using `krc.exe` via CreateProcessA + pipe.
+
+import "font_data_16.kr"
+import "font_data_24.kr"
+import "fb_renderer.kr"
+import "win32_platform.kr"
+import "ide_core.kr"
+
+// ---- Core Host Callbacks required by ide_core.kr ----
+fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
+fn ide_mem_free(u64 p) { dealloc(p) }
+fn ide_now_ms() -> u64 { return time_ns() / 1000000 }
+
+// ---- Extra kernel32.dll APIs for file I/O + CreateProcessA pipes ----
+static u64 p_CreateDirA      = 0
+static u64 p_CreateFileA     = 0
+static u64 p_ReadFile        = 0
+static u64 p_WriteFile       = 0
+static u64 p_GetFileSize     = 0
+static u64 p_CloseHandle     = 0
+static u64 p_CreatePipe      = 0
+static u64 p_SetHandleInfo   = 0
+static u64 p_CreateProcessA  = 0
+static u64 p_WaitSingleObj   = 0
+static u64 p_GetExitCodeProc = 0
+static u64 p_Sleep           = 0
+static u64 p_MoveFileA       = 0
+static u64 p_DeleteFileA     = 0
+static u64 p_GlobalAlloc     = 0
+static u64 p_GlobalLock      = 0
+static u64 p_GlobalUnlock    = 0
+static u64 p_OpenClipboard   = 0
+static u64 p_EmptyClipboard  = 0
+static u64 p_SetClipData     = 0
+static u64 p_GetClipData     = 0
+static u64 p_CloseClipboard  = 0
+
+fn win_ide_init_k32() {
+    u64 k32 = LoadLibraryA("kernel32.dll")
+    u64 user32 = LoadLibraryA("user32.dll")
+    p_CreateDirA      = GetProcAddress(k32, "CreateDirectoryA")
+    p_CreateFileA     = GetProcAddress(k32, "CreateFileA")
+    p_ReadFile        = GetProcAddress(k32, "ReadFile")
+    p_WriteFile       = GetProcAddress(k32, "WriteFile")
+    p_GetFileSize     = GetProcAddress(k32, "GetFileSize")
+    p_CloseHandle     = GetProcAddress(k32, "CloseHandle")
+    p_CreatePipe      = GetProcAddress(k32, "CreatePipe")
+    p_SetHandleInfo   = GetProcAddress(k32, "SetHandleInformation")
+    p_CreateProcessA  = GetProcAddress(k32, "CreateProcessA")
+    p_WaitSingleObj   = GetProcAddress(k32, "WaitForSingleObject")
+    p_GetExitCodeProc = GetProcAddress(k32, "GetExitCodeProcess")
+    p_Sleep           = GetProcAddress(k32, "Sleep")
+    p_MoveFileA       = GetProcAddress(k32, "MoveFileA")
+    p_DeleteFileA     = GetProcAddress(k32, "DeleteFileA")
+    p_GlobalAlloc     = GetProcAddress(k32, "GlobalAlloc")
+    p_GlobalLock      = GetProcAddress(k32, "GlobalLock")
+    p_GlobalUnlock    = GetProcAddress(k32, "GlobalUnlock")
+    p_OpenClipboard   = GetProcAddress(user32, "OpenClipboard")
+    p_EmptyClipboard  = GetProcAddress(user32, "EmptyClipboard")
+    p_SetClipData     = GetProcAddress(user32, "SetClipboardData")
+    p_GetClipData     = GetProcAddress(user32, "GetClipboardData")
+    p_CloseClipboard  = GetProcAddress(user32, "CloseClipboard")
+}
+
+fn win_os_clip_copy() {
+    if g_clip_len == 0 || p_OpenClipboard == 0 { return }
+    if w64_c1(p_OpenClipboard, 0) == 0 { return }
+    w64_c1(p_EmptyClipboard, 0)
+    u64 hmem = w64_c2(p_GlobalAlloc, 0x0002, g_clip_len + 1) // GMEM_MOVEABLE
+    if hmem != 0 {
+        u64 ptr = w64_c1(p_GlobalLock, hmem)
+        if ptr != 0 {
+            ic_memcpy(ptr, g_clip_buf, g_clip_len)
+            store8(ptr + g_clip_len, 0)
+            w64_c1(p_GlobalUnlock, hmem)
+            w64_c2(p_SetClipData, 1, hmem) // CF_TEXT = 1
+        }
+    }
+    w64_c1(p_CloseClipboard, 0)
+}
+
+fn win_os_clip_paste() {
+    if p_OpenClipboard != 0 && w64_c1(p_OpenClipboard, 0) != 0 {
+        u64 hmem = w64_c1(p_GetClipData, 1) // CF_TEXT
+        if hmem != 0 {
+            u64 ptr = w64_c1(p_GlobalLock, hmem)
+            if ptr != 0 {
+                u64 n = ic_strlen(ptr)
+                if n >= 65535 { n = 65534 }
+                // Strip \r so editor stays clean LF
+                u64 out = 0
+                u64 i = 0
+                while i < n {
+                    u64 c = load8(ptr + i)
+                    if c != 13 { store8(g_clip_buf + out, c); out = out + 1 }
+                    i = i + 1
+                }
+                store8(g_clip_buf + out, 0)
+                g_clip_len = out
+                w64_c1(p_GlobalUnlock, hmem)
+            }
+        }
+        w64_c1(p_CloseClipboard, 0)
+    }
+    ide_paste_now()
+}
+
+fn win_scan_project() {
+    ide_proj_clear()
+    u64 fdata = alloc(512)
+    ic_memset(fdata, 0, 512)
+    u64 h = w64_c2(p_FindFirstFileA, "workspace\\*.kr", fdata)
+    if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
+        while 1 == 1 {
+            ide_proj_add(fdata + 44)
+            if w64_c2(p_FindNextFileA, h, fdata) == 0 { break }
+        }
+        w64_c1(p_FindClose, h)
+    }
+    ic_memset(fdata, 0, 512)
+    u64 h2 = w64_c2(p_FindFirstFileA, "workspace\\src\\*.kr", fdata)
+    if h2 != 0 && h2 != 0xFFFFFFFFFFFFFFFF {
+        u8[128] sub
+        while 1 == 1 {
+            u64 sp = ic_strcpy(sub, "src\\", 20)
+            ic_strcat(sub, sp, fdata + 44, 124)
+            ide_proj_add(sub)
+            if w64_c2(p_FindNextFileA, h2, fdata) == 0 { break }
+        }
+        w64_c1(p_FindClose, h2)
+    }
+    dealloc(fdata)
+}
+
+fn win_save_all_tabs() {
+    w64_c2(p_CreateDirA, "workspace", 0)
+    u8[512] path
+    u64[8] args
+    u32[2] written
+    u64 i = 0
+    while i < ide_tab_count() {
+        u64 p = ic_strcpy(path, "workspace\\", 400)
+        ic_strcat(path, p, tab_fname(i), 500)
+        store64(args + 0,  path)
+        store64(args + 8,  0x40000000) // GENERIC_WRITE
+        store64(args + 16, 0)
+        store64(args + 24, 0)
+        store64(args + 32, 2)          // CREATE_ALWAYS
+        store64(args + 40, 0x80)       // FILE_ATTRIBUTE_NORMAL
+        store64(args + 48, 0)
+        u64 h = w64_call(p_CreateFileA, args, 7)
+        if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
+            w64_c5(p_WriteFile, h, tab_buf(i), tab_len(i), written, 0)
+            w64_c1(p_CloseHandle, h)
+            tab_set_dirty(i, 0)
+        }
+        i = i + 1
+    }
+    ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150)
+    win_scan_project()
+}
+
+fn win_open_disk_file(u64 fname) {
+    u8[512] path
+    u64 p = ic_strcpy(path, "workspace\\", 400)
+    ic_strcat(path, p, fname, 500)
+    u64[8] args
+    store64(args + 0,  path)
+    store64(args + 8,  0x80000000) // GENERIC_READ
+    store64(args + 16, 1)          // FILE_SHARE_READ
+    store64(args + 24, 0)
+    store64(args + 32, 3)          // OPEN_EXISTING
+    store64(args + 40, 0x80)
+    store64(args + 48, 0)
+    u64 h = w64_call(p_CreateFileA, args, 7)
+    if h == 0 || h == 0xFFFFFFFFFFFFFFFF { return }
+    u64 sz = w64_c2(p_GetFileSize, h, 0)
+    if sz < 65535 {
+        u64 tmp = alloc(sz + 1)
+        u32[2] got
+        store32(got, 0)
+        w64_c5(p_ReadFile, h, tmp, sz, got, 0)
+        u64 n = load32(got)
+        store8(tmp + n, 0)
+        ide_tab_load_bytes(fname, tmp, n)
+        dealloc(tmp)
+    }
+    w64_c1(p_CloseHandle, h)
+}
+
+fn win_rename_file(u64 old_nm, u64 new_nm) {
+    u8[512] p1
+    u8[512] p2
+    u64 l1 = ic_strcpy(p1, "workspace\\", 400); ic_strcat(p1, l1, old_nm, 500)
+    u64 l2 = ic_strcpy(p2, "workspace\\", 400); ic_strcat(p2, l2, new_nm, 500)
+    w64_c2(p_MoveFileA, p1, p2)
+    win_save_all_tabs()
+}
+
+fn win_delete_file(u64 nm) {
+    u8[512] p1
+    u64 l1 = ic_strcpy(p1, "workspace\\", 400); ic_strcat(p1, l1, nm, 500)
+    w64_c1(p_DeleteFileA, p1)
+    win_scan_project()
+}
+
+fn win_search_disk_project() {
+    u64 q = g_req_search
+    u64 qlen = ic_strlen(q)
+    if qlen == 0 { return }
+    u64 tmp = alloc(65536)
+    if tmp == 0 { return }
+    u64[8] args
+    u32[2] got
+    u64 hits = 0
+    u64 fi = 0
+    while fi < g_proj_cnt && hits < 80 {
+        u64 fnm = g_proj_pool + fi * 128
+        if ide_tab_find(fnm) < 0 {
+            u8[512] path
+            u64 pp = ic_strcpy(path, "workspace\\", 400)
+            ic_strcat(path, pp, fnm, 500)
+            store64(args + 0,  path)
+            store64(args + 8,  0x80000000) // GENERIC_READ
+            store64(args + 16, 1)          // FILE_SHARE_READ
+            store64(args + 24, 0)
+            store64(args + 32, 3)          // OPEN_EXISTING
+            store64(args + 40, 0x80)
+            store64(args + 48, 0)
+            u64 h = w64_call(p_CreateFileA, args, 7)
+            if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
+                store32(got, 0)
+                w64_c5(p_ReadFile, h, tmp, 65535, got, 0)
+                w64_c1(p_CloseHandle, h)
+                u64 n = load32(got)
+                if n > 0 {
+                    u64 ln = 1; u64 ls = 0; u64 p = 0
+                    while p <= n && hits < 80 {
+                        if p == n || load8(tmp + p) == 10 {
+                            u64 llen = p - ls
+                            u64 k = 0; u64 found = 0
+                            while k + qlen <= llen {
+                                u64 ok = 1; u64 j = 0
+                                while j < qlen {
+                                    if load8(tmp + ls + k + j) != load8(q + j) { ok = 0; break }
+                                    j = j + 1
+                                }
+                                if ok != 0 { found = 1; break }
+                                k = k + 1
+                            }
+                            if found != 0 {
+                                u8[256] row
+                                u64 rp = ic_strcpy(row, fnm, 100)
+                                rp = ic_strcat(row, rp, ":", 110)
+                                rp = ic_append_u64(row, rp, ln, 120)
+                                rp = ic_strcat(row, rp, ": ", 128)
+                                u64 s0 = ls
+                                while s0 < p && load8(tmp + s0) == 32 { s0 = s0 + 1 }
+                                u64 sn = p - s0; if sn > 100 { sn = 100 }
+                                ic_memcpy(row + rp, tmp + s0, sn); rp = rp + sn
+                                store8(row + rp, 10); rp = rp + 1
+                                ic_con_append(row, rp)
+                                hits = hits + 1
+                            }
+                            ln = ln + 1; ls = p + 1
+                        }
+                        p = p + 1
+                    }
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    dealloc(tmp)
+}
+
+fn win_run_cmd(u64 cmdline, u64 out_buf, u64 out_cap, u64 out_exit) -> u64 {
+    store64(out_exit, 127)
+    store8(out_buf, 0)
+
+    // SECURITY_ATTRIBUTES (24 bytes): nLength=24, lpSD=0, bInheritHandle=1
+    u64[3] sa
+    store32(sa + 0,  24)
+    store64(sa + 8,  0)
+    store32(sa + 16, 1)
+
+    u64[1] h_read
+    u64[1] h_write
+    store64(h_read, 0); store64(h_write, 0)
+    if w64_c4(p_CreatePipe, h_read, h_write, sa, 0) == 0 { return 0 }
+    u64 hr = load64(h_read)
+    u64 hw = load64(h_write)
+    w64_c3(p_SetHandleInfo, hr, 1, 0) // HANDLE_FLAG_INHERIT = 0 on read end
+
+    // STARTUPINFOA (104 bytes)
+    u64 si = alloc(128)
+    u64 pi = alloc(32)
+    ic_memset(si, 0, 128)
+    ic_memset(pi, 0, 32)
+    store32(si + 0,  104)
+    store32(si + 60, 0x101) // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+    store64(si + 88, hw)    // hStdOutput
+    store64(si + 96, hw)    // hStdError
+
+    u64[10] cp_args
+    store64(cp_args + 0,  0)
+    store64(cp_args + 8,  cmdline)
+    store64(cp_args + 16, 0)
+    store64(cp_args + 24, 0)
+    store64(cp_args + 32, 1)          // bInheritHandles = TRUE
+    store64(cp_args + 40, 0x08000000) // CREATE_NO_WINDOW
+    store64(cp_args + 48, 0)
+    store64(cp_args + 56, 0)
+    store64(cp_args + 64, si)
+    store64(cp_args + 72, pi)
+    u64 ok = w64_call(p_CreateProcessA, cp_args, 10)
+    w64_c1(p_CloseHandle, hw)
+
+    if ok == 0 {
+        w64_c1(p_CloseHandle, hr)
+        dealloc(si); dealloc(pi)
+        return 0
+    }
+
+    u64 got = 0
+    u8[512] tmp
+    u32[2] nread
+    while 1 == 1 {
+        store32(nread, 0)
+        u64 r = w64_c5(p_ReadFile, hr, tmp, 512, nread, 0)
+        u64 n = load32(nread)
+        if r == 0 || n == 0 { break }
+        if got + 1 < out_cap {
+            u64 take = n
+            if got + take >= out_cap { take = out_cap - 1 - got }
+            ic_memcpy(out_buf + got, tmp, take)
+            got = got + take
+        }
+    }
+    store8(out_buf + got, 0)
+    w64_c1(p_CloseHandle, hr)
+
+    u64 hproc = load64(pi + 0)
+    u64 hthr  = load64(pi + 8)
+    w64_c2(p_WaitSingleObj, hproc, 5000)
+    u32[2] ec
+    store32(ec, 127)
+    w64_c2(p_GetExitCodeProc, hproc, ec)
+    store64(out_exit, load32(ec))
+    w64_c1(p_CloseHandle, hproc)
+    w64_c1(p_CloseHandle, hthr)
+    dealloc(si); dealloc(pi)
+    return got
+}
+
+fn win_build_apk() {
+    g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
+    win_save_all_tabs()
+    u64 atab = ide_tab_active()
+    u8[512] cmd
+    u64 p = ic_strcpy(cmd, "krc.exe --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-pkg=org.heniokhos.userapp --apk-label=MyApp workspace\\", 400)
+    p = ic_strcat(cmd, p, tab_fname(atab), 460)
+    ic_strcat(cmd, p, " -o workspace\\MyApp.apk", 508)
+    u64[1] c_exit
+    u64 t0 = ide_now_ms()
+    u64 clen = win_run_cmd(cmd, g_con_buf, 32760, c_exit)
+    g_comp_ms = ide_now_ms() - t0
+    g_run_ms  = 0
+    g_run_exit = load64(c_exit)
+    if g_run_exit != 0 {
+        g_con_len = clen; g_run_state = 3
+        ide_parse_console_error()
+    } else {
+        g_con_len = ic_strcpy(g_con_buf, "SIGNED APK BUILT: workspace\\MyApp.apk\n", 32760)
+        g_run_state = 2
+    }
+    g_run_busy = 0
+}
+
+fn win_compile_and_run() {
+    g_run_busy = 1
+    g_run_state = 1
+    g_con_scroll = 0
+    win_save_all_tabs()
+
+    u64 entry = ide_pick_entry_tab()
+    u8[512] cmd
+    u64 p = ic_strcpy(cmd, "krc.exe --arch=x86_64 --target=windows workspace\\", 400)
+    p = ic_strcat(cmd, p, tab_fname(entry), 460)
+    ic_strcat(cmd, p, " -o workspace\\ide_out.exe", 508)
+
+    u64[1] c_exit
+    u64 t0 = ide_now_ms()
+    u64 clen = win_run_cmd(cmd, g_con_buf, 32760, c_exit)
+    g_comp_ms = ide_now_ms() - t0
+    u64 crc = load64(c_exit)
+
+    if crc != 0 {
+        g_con_len = clen
+        if clen == 0 { g_con_len = ic_strcpy(g_con_buf, "error: failed to run krc.exe (ensure krc.exe is in PATH)\n", 32760) }
+        g_run_exit = crc; g_run_state = 3
+        ide_parse_console_error()
+        g_run_busy = 0
+        return
+    }
+
+    u8[128] rcmd
+    ic_strcpy(rcmd, "workspace\\ide_out.exe", 120)
+    u64[1] r_exit
+    u64 rt0 = ide_now_ms()
+    u64 rlen = win_run_cmd(rcmd, g_con_buf, 32760, r_exit)
+    g_run_ms = ide_now_ms() - rt0
+    g_run_exit = load64(r_exit)
+    if rlen == 0 { g_con_len = ic_strcpy(g_con_buf, "(program produced no stdout)\n", 32760) }
+    else { g_con_len = rlen }
+    if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 4 }
+    g_run_busy = 0
+}
+
+fn main() -> u64 {
+    if win_init_apis() < 0 { return 1 }
+    win_ide_init_k32()
+    ide_core_init(0) // desktop mode
+    win_save_all_tabs()
+
+    u64 win_w = 1280
+    u64 win_h = 820
+    u64 xw = alloc(16384)
+    ic_memset(xw, 0, 16384)
+    if win_x11_open(xw, 0, 0, win_w, win_h) < 0 { return 1 }
+
+    u64 fb_cap = win_w * win_h * 4
+    u64 fb = alloc(fb_cap)
+    u64[8] ev
+
+    while 1 == 1 {
+        while win_x11_poll_event(xw, ev) != 0 {
+            u64 et = load64(ev + 0)
+            if et == 4 { win_x11_close(xw); return 0 }
+            if et == 9 {
+                // WM_CHAR
+                u64 ch = load64(ev + 8)
+                if ch == 13 { ide_core_key(10, 0) }
+                else if ch == 8 || ch == 9 || ch == 27 { ide_core_key(ch, 0) }
+                else if ch == 1  { ide_core_key(97,  1) } // Ctrl+A
+                else if ch == 3  { ide_core_key(99,  1) } // Ctrl+C
+                else if ch == 6  { ide_core_key(102, 1) } // Ctrl+F
+                else if ch == 14 { ide_core_key(110, 1) } // Ctrl+N
+                else if ch == 18 { ide_core_key(114, 1) } // Ctrl+R
+                else if ch == 19 { ide_core_key(115, 1) } // Ctrl+S
+                else if ch == 22 { ide_core_key(118, 1) } // Ctrl+V
+                else if ch == 23 { ide_core_key(119, 1) } // Ctrl+W
+                else if ch == 24 { ide_core_key(120, 1) } // Ctrl+X
+                else if ch == 25 { ide_core_key(121, 1) } // Ctrl+Y
+                else if ch == 26 { ide_core_key(122, 1) } // Ctrl+Z
+                else if ch >= 32 && ch <= 126 { ide_core_key(ch, 0) }
+            } else if et == 1 {
+                u64 ks = load64(ev + 8)
+                if ks == 0xFF52 { ide_core_key(256, 0) }
+                else if ks == 0xFF54 { ide_core_key(257, 0) }
+                else if ks == 0xFF51 { ide_core_key(258, 0) }
+                else if ks == 0xFF53 { ide_core_key(259, 0) }
+                else if ks == 0xFF50 { ide_core_key(260, 0) }
+                else if ks == 0xFF57 { ide_core_key(261, 0) }
+                else if ks == 0xFFFF { ide_core_key(127, 0) }
+                else if ks == 0xFFBF { ide_core_key(262, 0) }
+                else if ks == 0xFFC9 { ide_core_key(263, 0) }
+            } else if et == 2 { ide_core_pointer(0, load64(ev + 16), load64(ev + 24)) }
+            else if et == 6 { ide_core_pointer(1, load64(ev + 16), load64(ev + 24)) }
+            else if et == 5 { ide_core_pointer(2, 0, 0) }
+            else if et == 7 {
+                i64 d = 0 - 3
+                if load64(ev + 8) != 0 { d = 3 }
+                ide_core_wheel(load64(ev + 16), load64(ev + 24), d)
+            } else if et == 3 {
+                u64 nw = load64(ev + 8)
+                u64 nh = load64(ev + 16)
+                if nw >= 480 && nh >= 360 {
+                    win_w = nw; win_h = nh
+                    if win_w * win_h * 4 > fb_cap {
+                        dealloc(fb)
+                        fb_cap = win_w * win_h * 4
+                        fb = alloc(fb_cap)
+                    }
+                }
+            }
+        }
+
+        u64 act = g_act_flags
+        g_act_flags = 0
+        if (act & 2)  != 0 { win_save_all_tabs() }
+        if (act & 16) != 0 { win_scan_project() }
+        if (act & 8)  != 0 {
+            win_open_disk_file(g_req_open_fname)
+            if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+        }
+        if (act & 32)  != 0 { win_rename_file(g_req_old_fname, g_req_new_fname) }
+        if (act & 64)  != 0 { win_delete_file(g_req_del_fname) }
+        if (act & 256)  != 0 { win_os_clip_copy() }
+        if (act & 512)  != 0 { win_os_clip_paste() }
+        if (act & 1024) != 0 { win_build_apk() }
+        if (act & 2048) != 0 { win_search_disk_project() }
+        if (act & 1)    != 0 { win_compile_and_run() }
+
+        ide_core_render(fb, win_w, win_h)
+        win_x11_present(xw, fb, win_w, win_h)
+        w64_c1(p_Sleep, 16)
+    }
+    return 0
+}

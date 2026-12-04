@@ -1,0 +1,685 @@
+// src/main_linux.kr -- Kyrbis Linux Desktop Shell (x86_64 & ARM64)
+//
+// Zero libc, zero libX11: pure-KernRift X11 wire protocol (`x11_wire.kr`) +
+// raw Linux syscalls over shared `ide_core.kr`.
+// Supports multi-file projects in `./workspace` (or argv[1]) with native `krc` + `execve`.
+
+import "font_data_16.kr"
+import "font_data_24.kr"
+import "fb_renderer.kr"
+import "x11_wire.kr"
+import "ide_core.kr"
+
+// ---- Core Host Callbacks required by ide_core.kr ----
+fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
+fn ide_mem_free(u64 p) { dealloc(p) }
+fn ide_now_ms() -> u64 { return time_ns() / 1000000 }
+
+// ---- Dual-Arch Linux Syscall Wrappers (x86_64=1, arm64=2) ----
+fn lx_open(u64 path, u64 flags, u64 mode) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(56, 0 - 100, path, flags, mode, 0, 0) }
+    return syscall_raw(2, path, flags, mode, 0, 0, 0)
+}
+fn lx_read(i64 fd, u64 buf, u64 n) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(63, fd, buf, n, 0, 0, 0) }
+    return syscall_raw(0, fd, buf, n, 0, 0, 0)
+}
+fn lx_write(i64 fd, u64 buf, u64 n) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(64, fd, buf, n, 0, 0, 0) }
+    return syscall_raw(1, fd, buf, n, 0, 0, 0)
+}
+fn lx_lseek(i64 fd, i64 off, u64 whence) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(62, fd, off, whence, 0, 0, 0) }
+    return syscall_raw(8, fd, off, whence, 0, 0, 0)
+}
+fn lx_close(i64 fd) {
+    if get_arch_id() == 2 { syscall_raw(57, fd, 0, 0, 0, 0, 0); return }
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+}
+fn lx_mkdir(u64 path, u64 mode) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(34, 0 - 100, path, mode, 0, 0, 0) }
+    return syscall_raw(83, path, mode, 0, 0, 0, 0)
+}
+fn lx_rename(u64 oldp, u64 newp) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(38, 0 - 100, oldp, 0 - 100, newp, 0, 0) }
+    return syscall_raw(82, oldp, newp, 0, 0, 0, 0)
+}
+fn lx_unlink(u64 path) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(35, 0 - 100, path, 0, 0, 0, 0) }
+    return syscall_raw(87, path, 0, 0, 0, 0, 0)
+}
+fn lx_getdents64(i64 fd, u64 buf, u64 sz) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(61, fd, buf, sz, 0, 0, 0) }
+    return syscall_raw(217, fd, buf, sz, 0, 0, 0)
+}
+fn lx_pipe2(u64 fds) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(59, fds, 0, 0, 0, 0, 0) }
+    return syscall_raw(293, fds, 0, 0, 0, 0, 0)
+}
+fn lx_fork() -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(220, 17, 0, 0, 0, 0, 0) } // clone(SIGCHLD)
+    return syscall_raw(57, 0, 0, 0, 0, 0, 0)
+}
+fn lx_dup2(i64 oldfd, i64 newfd) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(24, oldfd, newfd, 0, 0, 0, 0) } // dup3
+    return syscall_raw(33, oldfd, newfd, 0, 0, 0, 0)
+}
+fn lx_execve(u64 path, u64 argv, u64 envp) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(221, path, argv, envp, 0, 0, 0) }
+    return syscall_raw(59, path, argv, envp, 0, 0, 0)
+}
+fn lx_wait4(i64 pid, u64 st) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(260, pid, st, 0, 0, 0, 0) }
+    return syscall_raw(61, pid, st, 0, 0, 0, 0)
+}
+fn lx_sleep_ms(u64 ms) {
+    u64[2] ts
+    store64(ts + 0, ms / 1000)
+    store64(ts + 8, (ms % 1000) * 1000000)
+    if get_arch_id() == 2 { syscall_raw(101, ts, 0, 0, 0, 0, 0); return }
+    syscall_raw(35, ts, 0, 0, 0, 0, 0)
+}
+fn lx_exit_group(i64 code) {
+    if get_arch_id() == 2 { syscall_raw(94, code, 0, 0, 0, 0, 0); return }
+    syscall_raw(231, code, 0, 0, 0, 0, 0)
+}
+
+// ---- Environment & Project Directory ----
+static u64 cli_argc   = 0
+static u64 cli_argv   = 0
+static u64 g_proj_dir = 0 // 256B
+static u64 g_krc_bin  = 0 // 256B
+static u64 g_disp_str = 0 // 64B
+static u64 g_xauth    = 0 // 256B
+static u64 g_envp_raw = 0
+
+fn lx_read_env() {
+    u64 buf = alloc(32768)
+    i64 fd = lx_open("/proc/self/environ", 0, 0)
+    if fd < 0 { dealloc(buf); return }
+    i64 n = lx_read(fd, buf, 32760)
+    lx_close(fd)
+    if n <= 0 { dealloc(buf); return }
+    store8(buf + n, 0)
+
+    u8[256] home
+    store8(home, 0)
+    u64 i = 0
+    while i < n {
+        u64 s = buf + i
+        u64 sl = ic_strlen(s)
+        if sl > 8 && ic_streq_n(s, 8, "DISPLAY=") != 0 {
+            ic_strcpy(g_disp_str, s + 8, 60)
+        } else if sl > 11 && ic_streq_n(s, 11, "XAUTHORITY=") != 0 {
+            ic_strcpy(g_xauth, s + 11, 250)
+        } else if sl > 5 && ic_streq_n(s, 5, "HOME=") != 0 {
+            ic_strcpy(home, s + 5, 250)
+        }
+        i = i + sl + 1
+    }
+    if load8(g_disp_str) == 0 { ic_strcpy(g_disp_str, ":0", 60) }
+    if load8(g_xauth) == 0 && load8(home) != 0 {
+        u64 p = ic_strcpy(g_xauth, home, 220)
+        ic_strcat(g_xauth, p, "/.Xauthority", 250)
+    }
+
+    // Locate krc binary: ~/.local/bin/krc -> /usr/local/bin/krc -> /usr/bin/krc
+    u8[256] cand
+    if load8(home) != 0 {
+        u64 p = ic_strcpy(cand, home, 220)
+        ic_strcat(cand, p, "/.local/bin/krc", 250)
+        i64 tf = lx_open(cand, 0, 0)
+        if tf >= 0 { lx_close(tf); ic_strcpy(g_krc_bin, cand, 250) }
+    }
+    if load8(g_krc_bin) == 0 {
+        i64 tf = lx_open("/usr/local/bin/krc", 0, 0)
+        if tf >= 0 { lx_close(tf); ic_strcpy(g_krc_bin, "/usr/local/bin/krc", 250) }
+    }
+    if load8(g_krc_bin) == 0 {
+        ic_strcpy(g_krc_bin, "/usr/bin/krc", 250)
+    }
+    dealloc(buf)
+}
+
+fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) {
+    u8[512] full
+    u64 fp = ic_strcpy(full, base, 400)
+    if load8(rel) != 0 {
+        fp = ic_strcat(full, fp, "/", 405)
+        ic_strcat(full, fp, rel, 500)
+    }
+    i64 fd = lx_open(full, 0x10000, 0) // O_RDONLY | O_DIRECTORY
+    if fd < 0 { return }
+    u64 dbuf = alloc(8192)
+    while 1 == 1 {
+        i64 n = lx_getdents64(fd, dbuf, 8192)
+        if n <= 0 { break }
+        u64 pos = 0
+        while pos < n {
+            u64 reclen = load16(dbuf + pos + 16)
+            u64 dtype  = load8(dbuf + pos + 18)
+            u64 nm     = dbuf + pos + 19
+            if load8(nm) != 46 {
+                u64 nl = ic_strlen(nm)
+                u8[256] sub
+                u64 sp = 0
+                if load8(rel) != 0 {
+                    sp = ic_strcpy(sub, rel, 200)
+                    sp = ic_strcat(sub, sp, "/", 205)
+                }
+                ic_strcat(sub, sp, nm, 250)
+                if dtype == 4 && depth < 2 {
+                    if ic_streq(nm, "build") == 0 && ic_streq(nm, "dist") == 0 && ic_streq(nm, "target") == 0 {
+                        lx_scan_dir_rec(base, sub, depth + 1)
+                    }
+                } else if nl >= 4 && load8(nm + nl - 3) == 46 && load8(nm + nl - 2) == 107 && load8(nm + nl - 1) == 114 {
+                    ide_proj_add(sub)
+                }
+            }
+            if reclen == 0 { break }
+            pos = pos + reclen
+        }
+    }
+    dealloc(dbuf)
+    lx_close(fd)
+}
+
+fn lx_scan_project() {
+    ide_proj_clear()
+    lx_scan_dir_rec(g_proj_dir, "", 0)
+}
+
+fn lx_save_all_tabs() {
+    lx_mkdir(g_proj_dir, 0x1ED)
+    u8[512] path
+    u64 i = 0
+    while i < ide_tab_count() {
+        u64 p = ic_strcpy(path, g_proj_dir, 400)
+        p = ic_strcat(path, p, "/", 405)
+        ic_strcat(path, p, tab_fname(i), 500)
+        i64 fd = lx_open(path, 577, 0x1A4) // O_WRONLY|O_CREAT|O_TRUNC
+        if fd >= 0 {
+            lx_write(fd, tab_buf(i), tab_len(i))
+            lx_close(fd)
+            tab_set_dirty(i, 0)
+        }
+        i = i + 1
+    }
+    ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150)
+    lx_scan_project()
+}
+
+fn lx_open_disk_file(u64 fname) {
+    u8[512] path
+    u64 p = ic_strcpy(path, g_proj_dir, 400)
+    p = ic_strcat(path, p, "/", 405)
+    ic_strcat(path, p, fname, 500)
+    i64 fd = lx_open(path, 0, 0)
+    if fd < 0 { return }
+    i64 sz = lx_lseek(fd, 0, 2)
+    lx_lseek(fd, 0, 0)
+    if sz >= 0 && sz < 65535 {
+        u64 tmp = alloc(sz + 1)
+        u64 got = 0
+        while got < sz {
+            i64 n = lx_read(fd, tmp + got, sz - got)
+            if n <= 0 { break }
+            got = got + n
+        }
+        store8(tmp + got, 0)
+        ide_tab_load_bytes(fname, tmp, got)
+        dealloc(tmp)
+    }
+    lx_close(fd)
+}
+
+fn lx_rename_file(u64 old_nm, u64 new_nm) {
+    u8[512] p1
+    u8[512] p2
+    u64 l1 = ic_strcpy(p1, g_proj_dir, 400); l1 = ic_strcat(p1, l1, "/", 405); ic_strcat(p1, l1, old_nm, 500)
+    u64 l2 = ic_strcpy(p2, g_proj_dir, 400); l2 = ic_strcat(p2, l2, "/", 405); ic_strcat(p2, l2, new_nm, 500)
+    lx_rename(p1, p2)
+    lx_save_all_tabs()
+}
+
+fn lx_delete_file(u64 nm) {
+    u8[512] p1
+    u64 l1 = ic_strcpy(p1, g_proj_dir, 400); l1 = ic_strcat(p1, l1, "/", 405); ic_strcat(p1, l1, nm, 500)
+    lx_unlink(p1)
+    lx_scan_project()
+}
+
+fn lx_run_cmd(u64 exe, u64 argv_ptrs, u64 out_buf, u64 out_cap, u64 out_exit) -> u64 {
+    store64(out_exit, 127)
+    store8(out_buf, 0)
+    u32[2] pfd
+    if lx_pipe2(pfd) != 0 { return 0 }
+    i64 pr = load32(pfd + 0)
+    i64 pw = load32(pfd + 4)
+
+    i64 pid = lx_fork()
+    if pid < 0 { lx_close(pr); lx_close(pw); return 0 }
+    if pid == 0 {
+        lx_dup2(pw, 1)
+        lx_dup2(pw, 2)
+        lx_close(pr)
+        lx_close(pw)
+        u64[1] env0
+        store64(env0, 0)
+        lx_execve(exe, argv_ptrs, env0)
+        lx_exit_group(127)
+    }
+    lx_close(pw)
+    u64 got = 0
+    u8[512] tmp
+    while 1 == 1 {
+        i64 n = lx_read(pr, tmp, 512)
+        if n <= 0 { break }
+        if got + 1 < out_cap {
+            u64 take = n
+            if got + take >= out_cap { take = out_cap - 1 - got }
+            ic_memcpy(out_buf + got, tmp, take)
+            got = got + take
+        }
+    }
+    lx_close(pr)
+    store8(out_buf + got, 0)
+    u32[2] wst
+    store32(wst, 0)
+    lx_wait4(pid, wst)
+    u64 ws = load32(wst)
+    u64 sig = ws & 0x7F
+    if sig != 0 { store64(out_exit, 128 + sig) }
+    else { store64(out_exit, (ws >> 8) & 0xFF) }
+    return got
+}
+
+fn lx_os_clip_copy() {
+    if g_clip_len == 0 { return }
+    u32[2] pfd
+    if lx_pipe2(pfd) != 0 { return }
+    i64 pr = load32(pfd + 0)
+    i64 pw = load32(pfd + 4)
+    i64 pid = lx_fork()
+    if pid < 0 { lx_close(pr); lx_close(pw); return }
+    if pid == 0 {
+        lx_dup2(pr, 0)
+        lx_close(pr); lx_close(pw)
+        u64[5] av
+        store64(av + 0, "/usr/bin/xclip")
+        store64(av + 8, "-selection")
+        store64(av + 16, "clipboard")
+        store64(av + 24, 0)
+        u64[2] ev
+        u8[80] de
+        u64 dp = ic_strcpy(de, "DISPLAY=", 20)
+        ic_strcat(de, dp, g_disp_str, 76)
+        store64(ev + 0, de); store64(ev + 8, 0)
+        lx_execve("/usr/bin/xclip", av, ev)
+        lx_exit_group(127)
+    }
+    lx_close(pr)
+    lx_write(pw, g_clip_buf, g_clip_len)
+    lx_close(pw)
+}
+
+fn lx_os_clip_paste() {
+    u64[5] av
+    store64(av + 0, "/usr/bin/xclip")
+    store64(av + 8, "-selection")
+    store64(av + 16, "clipboard")
+    store64(av + 24, "-o")
+    store64(av + 32, 0)
+    u32[2] pfd
+    if lx_pipe2(pfd) == 0 {
+        i64 pr = load32(pfd + 0)
+        i64 pw = load32(pfd + 4)
+        i64 pid = lx_fork()
+        if pid == 0 {
+            lx_dup2(pw, 1); lx_close(pr); lx_close(pw)
+            u64[2] ev
+            u8[80] de
+            u64 dp = ic_strcpy(de, "DISPLAY=", 20)
+            ic_strcat(de, dp, g_disp_str, 76)
+            store64(ev + 0, de); store64(ev + 8, 0)
+            lx_execve("/usr/bin/xclip", av, ev)
+            lx_exit_group(127)
+        }
+        lx_close(pw)
+        if pid > 0 {
+            u64 got = 0
+            u8[512] tmp
+            while 1 == 1 {
+                i64 n = lx_read(pr, tmp, 512)
+                if n <= 0 { break }
+                if got + 1 < 65535 {
+                    u64 take = n
+                    if got + take >= 65535 { take = 65534 - got }
+                    ic_memcpy(g_clip_buf + got, tmp, take)
+                    got = got + take
+                }
+            }
+            lx_close(pr)
+            u32[2] wst; lx_wait4(pid, wst)
+            if got > 0 { store8(g_clip_buf + got, 0); g_clip_len = got }
+        } else {
+            lx_close(pr)
+        }
+    }
+    ide_paste_now()
+}
+
+fn lx_build_apk() {
+    g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
+    lx_save_all_tabs()
+    u64 atab = ide_tab_active()
+    u8[512] src_path
+    u8[512] apk_path
+    u64 p = ic_strcpy(src_path, g_proj_dir, 400)
+    p = ic_strcat(src_path, p, "/", 405)
+    ic_strcat(src_path, p, tab_fname(atab), 500)
+    p = ic_strcpy(apk_path, g_proj_dir, 420)
+    ic_strcat(apk_path, p, "/MyApp.apk", 500)
+
+    u64[12] av
+    store64(av + 0,  g_krc_bin)
+    store64(av + 8,  "--emit=apk")
+    store64(av + 16, "--arch=arm64")
+    store64(av + 24, "--target=android")
+    store64(av + 32, "--apk-min-sdk=21")
+    store64(av + 40, "--apk-pkg=org.heniokhos.userapp")
+    store64(av + 48, "--apk-label=MyApp")
+    store64(av + 56, src_path)
+    store64(av + 64, "-o")
+    store64(av + 72, apk_path)
+    store64(av + 80, 0)
+
+    u64[1] c_exit
+    u64 t0 = ide_now_ms()
+    u64 clen = lx_run_cmd(g_krc_bin, av, g_con_buf, 32760, c_exit)
+    g_comp_ms = ide_now_ms() - t0
+    g_run_ms  = 0
+    g_run_exit = load64(c_exit)
+    if g_run_exit != 0 {
+        g_con_len = clen; g_run_state = 3
+        ide_parse_console_error()
+    } else {
+        g_con_len = ic_strcpy(g_con_buf, "SIGNED APK BUILT: ", 32760)
+        g_con_len = ic_strcat(g_con_buf, g_con_len, apk_path, 32760)
+        g_con_len = ic_strcat(g_con_buf, g_con_len, "\n", 32760)
+        g_run_state = 2
+    }
+    g_run_busy = 0
+}
+
+fn lx_compile_and_run() {
+    g_run_busy = 1
+    g_run_state = 1
+    g_con_scroll = 0
+    lx_save_all_tabs()
+
+    u64 entry = ide_pick_entry_tab()
+    u8[512] src_path
+    u8[512] bin_path
+    u64 p = ic_strcpy(src_path, g_proj_dir, 400)
+    p = ic_strcat(src_path, p, "/", 405)
+    ic_strcat(src_path, p, tab_fname(entry), 500)
+
+    p = ic_strcpy(bin_path, g_proj_dir, 420)
+    ic_strcat(bin_path, p, "/ide_out", 500)
+
+    u64[8] argv_krc
+    store64(argv_krc + 0,  g_krc_bin)
+    if get_arch_id() == 2 { store64(argv_krc + 8, "--arch=arm64") }
+    else { store64(argv_krc + 8, "--arch=x86_64") }
+    store64(argv_krc + 16, "--target=linux")
+    store64(argv_krc + 24, src_path)
+    store64(argv_krc + 32, "-o")
+    store64(argv_krc + 40, bin_path)
+    store64(argv_krc + 48, 0)
+
+    u64[1] c_exit
+    u64 t0 = ide_now_ms()
+    u64 clen = lx_run_cmd(g_krc_bin, argv_krc, g_con_buf, 32760, c_exit)
+    g_comp_ms = ide_now_ms() - t0
+    u64 crc = load64(c_exit)
+
+    if crc != 0 {
+        g_con_len = clen
+        if clen == 0 { g_con_len = ic_strcpy(g_con_buf, "error: failed to execute krc\n", 32760) }
+        g_run_exit = crc; g_run_state = 3
+        ide_parse_console_error()
+        g_run_busy = 0
+        return
+    }
+
+    u64[2] argv_run
+    store64(argv_run + 0, bin_path)
+    store64(argv_run + 8, 0)
+    u64[1] r_exit
+    u64 rt0 = ide_now_ms()
+    u64 rlen = lx_run_cmd(bin_path, argv_run, g_con_buf, 32760, r_exit)
+    g_run_ms = ide_now_ms() - rt0
+    g_run_exit = load64(r_exit)
+    if rlen == 0 { g_con_len = ic_strcpy(g_con_buf, "(program produced no stdout)\n", 32760) }
+    else { g_con_len = rlen }
+    if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 4 }
+    g_run_busy = 0
+}
+
+// Map X11 keysym + modifier state (Shift=1, Caps=2, Ctrl=4) to ide_core_key
+fn lx_x11_key(u64 ks, u64 st) {
+    u64 shift = (st & 1)
+    u64 caps  = (st >> 1) & 1
+    u64 ctrl  = (st >> 2) & 1
+
+    if ks == 0xFF08 { ide_core_key(8, ctrl); return }
+    if ks == 0xFF09 { ide_core_key(9, ctrl); return }
+    if ks == 0xFF0D || ks == 0xFF8D { ide_core_key(10, ctrl); return }
+    if ks == 0xFF1B { ide_core_key(27, 0); return }  // Escape
+    if ks == 0xFFFF { ide_core_key(127, 0); return } // Delete
+    if ks == 0xFF50 { ide_core_key_ex(260, 0, shift); return } // Home
+    if ks == 0xFF57 { ide_core_key_ex(261, 0, shift); return } // End
+    if ks == 0xFFBF { ide_core_key(262, 0); return }           // F2
+    if ks == 0xFFC9 { ide_core_key(263, 0); return }           // F12 Go-to-Definition
+    if ks == 0xFF52 { ide_core_key_ex(256, 0, shift); return } // Up
+    if ks == 0xFF54 { ide_core_key_ex(257, 0, shift); return } // Down
+    if ks == 0xFF51 { ide_core_key_ex(258, 0, shift); return } // Left
+    if ks == 0xFF53 { ide_core_key_ex(259, 0, shift); return } // Right
+    if ks < 32 || ks > 126 { return }
+
+    u64 ch = ks
+    if ch >= 97 && ch <= 122 {
+        if (shift ^ caps) != 0 { ch = ch - 32 }
+    } else if shift != 0 {
+        if ch == 48 { ch = 41 }      // 0 -> )
+        else if ch == 49 { ch = 33 } // 1 -> !
+        else if ch == 50 { ch = 64 } // 2 -> @
+        else if ch == 51 { ch = 35 } // 3 -> #
+        else if ch == 52 { ch = 36 } // 4 -> $
+        else if ch == 53 { ch = 37 } // 5 -> %
+        else if ch == 54 { ch = 94 } // 6 -> ^
+        else if ch == 55 { ch = 38 } // 7 -> &
+        else if ch == 56 { ch = 42 } // 8 -> *
+        else if ch == 57 { ch = 40 } // 9 -> (
+        else if ch == 45 { ch = 95 } // - -> _
+        else if ch == 61 { ch = 43 } // = -> +
+        else if ch == 91 { ch = 123 } // [ -> {
+        else if ch == 93 { ch = 125 } // ] -> }
+        else if ch == 92 { ch = 124 } // \ -> |
+        else if ch == 59 { ch = 58 }  // ; -> :
+        else if ch == 39 { ch = 34 }  // ' -> "
+        else if ch == 44 { ch = 60 }  // , -> <
+        else if ch == 46 { ch = 62 }  // . -> >
+        else if ch == 47 { ch = 63 }  // / -> ?
+        else if ch == 96 { ch = 126 } // ` -> ~
+    }
+    ide_core_key_ex(ch, ctrl, shift)
+}
+
+fn lx_search_disk_project() {
+    u64 q = g_req_search
+    u64 qlen = ic_strlen(q)
+    if qlen == 0 { return }
+    u64 tmp = alloc(65536)
+    if tmp == 0 { return }
+    u64 hits = 0
+    u64 fi = 0
+    while fi < g_proj_cnt && hits < 80 {
+        u64 fnm = g_proj_pool + fi * 128
+        if ide_tab_find(fnm) < 0 {
+            u8[384] path
+            u64 pp = ic_strcpy(path, g_proj_dir, 240)
+            pp = ic_strcat(path, pp, "/", 248)
+            ic_strcat(path, pp, fnm, 380)
+            i64 fd = lx_open(path, 0, 0)
+            if fd >= 0 {
+                i64 n = lx_read(fd, tmp, 65535)
+                lx_close(fd)
+                if n > 0 {
+                    u64 ln = 1
+                    u64 ls = 0
+                    u64 p = 0
+                    while p <= n && hits < 80 {
+                        if p == n || load8(tmp + p) == 10 {
+                            u64 llen = p - ls
+                            u64 k = 0
+                            u64 found = 0
+                            while k + qlen <= llen {
+                                u64 ok = 1
+                                u64 j = 0
+                                while j < qlen {
+                                    if load8(tmp + ls + k + j) != load8(q + j) { ok = 0; break }
+                                    j = j + 1
+                                }
+                                if ok != 0 { found = 1; break }
+                                k = k + 1
+                            }
+                            if found != 0 {
+                                u8[256] row
+                                u64 rp = ic_strcpy(row, fnm, 100)
+                                rp = ic_strcat(row, rp, ":", 110)
+                                rp = ic_append_u64(row, rp, ln, 120)
+                                rp = ic_strcat(row, rp, ": ", 128)
+                                u64 s0 = ls
+                                while s0 < p && load8(tmp + s0) == 32 { s0 = s0 + 1 }
+                                u64 sn = p - s0
+                                if sn > 100 { sn = 100 }
+                                ic_memcpy(row + rp, tmp + s0, sn)
+                                rp = rp + sn
+                                store8(row + rp, 10)
+                                rp = rp + 1
+                                ic_con_append(row, rp)
+                                hits = hits + 1
+                            }
+                            ln = ln + 1
+                            ls = p + 1
+                        }
+                        p = p + 1
+                    }
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    dealloc(tmp)
+}
+
+fn lx_open_project_dir(u64 dir) {
+    ic_strcpy(g_proj_dir, dir, 250)
+    lx_mkdir(g_proj_dir, 0x1ED)
+    lx_scan_project()
+    if g_proj_cnt > 0 {
+        // Open main.kr if present, else first .kr file
+        u64 pick = g_proj_pool
+        u64 i = 0
+        while i < g_proj_cnt {
+            if ic_streq(g_proj_pool + i * 128, "main.kr") != 0 { pick = g_proj_pool + i * 128; break }
+            i = i + 1
+        }
+        lx_open_disk_file(pick)
+    } else {
+        lx_save_all_tabs()
+    }
+}
+
+fn main() -> u64 {
+    g_proj_dir = alloc(256)
+    g_krc_bin  = alloc(256)
+    g_disp_str = alloc(64)
+    g_xauth    = alloc(256)
+    ic_memset(g_proj_dir, 0, 256)
+    ic_memset(g_krc_bin,  0, 256)
+    ic_memset(g_disp_str, 0, 64)
+    ic_memset(g_xauth,    0, 256)
+
+    lx_read_env()
+    ide_core_init(0) // desktop mode
+    if cli_argc > 1 && cli_argv != 0 {
+        lx_open_project_dir(load64(cli_argv + 8))
+    } else {
+        lx_open_project_dir("./workspace")
+    }
+
+    u64 win_w = 1280
+    u64 win_h = 820
+    u64 xw = alloc(16384)
+    ic_memset(xw, 0, 16384)
+    if kr_x11_open(xw, g_disp_str, g_xauth, win_w, win_h) < 0 {
+        println_str("Kyrbis: failed to connect to X11 display")
+        return 1
+    }
+
+    u64 fb_cap = win_w * win_h * 4
+    u64 fb = alloc(fb_cap)
+    u64[8] ev
+
+    while 1 == 1 {
+        while x11_poll_event(xw, ev) != 0 {
+            u64 et = load64(ev + 0)
+            if et == 4 { kr_x11_close(xw); return 0 } // WM_DELETE_WINDOW
+            if et == 1 { lx_x11_key(load64(ev + 8), load64(ev + 16)) }
+            else if et == 2 { ide_core_pointer(0, load64(ev + 16), load64(ev + 24)) }
+            else if et == 6 { ide_core_pointer(1, load64(ev + 16), load64(ev + 24)) }
+            else if et == 5 { ide_core_pointer(2, 0, 0) }
+            else if et == 7 {
+                i64 d = 0 - 3
+                if load64(ev + 8) != 0 { d = 3 }
+                ide_core_wheel(load64(ev + 16), load64(ev + 24), d)
+            } else if et == 3 {
+                u64 nw = load64(ev + 8)
+                u64 nh = load64(ev + 16)
+                if nw >= 480 && nh >= 360 {
+                    win_w = nw; win_h = nh
+                    if win_w * win_h * 4 > fb_cap {
+                        dealloc(fb)
+                        fb_cap = win_w * win_h * 4
+                        fb = alloc(fb_cap)
+                    }
+                }
+            }
+        }
+
+        u64 act = g_act_flags
+        g_act_flags = 0
+        if (act & 2)  != 0 { lx_save_all_tabs() }
+        if (act & 16) != 0 { lx_scan_project() }
+        if (act & 8)  != 0 {
+            lx_open_disk_file(g_req_open_fname)
+            if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+        }
+        if (act & 32)  != 0 { lx_rename_file(g_req_old_fname, g_req_new_fname) }
+        if (act & 64)  != 0 { lx_delete_file(g_req_del_fname) }
+        if (act & 128)  != 0 { lx_open_project_dir(g_req_dir_path) }
+        if (act & 256)  != 0 { lx_os_clip_copy() }
+        if (act & 512)  != 0 { lx_os_clip_paste() }
+        if (act & 1024) != 0 { lx_build_apk() }
+        if (act & 2048) != 0 { lx_search_disk_project() }
+        if (act & 1)    != 0 { lx_compile_and_run() }
+
+        ide_core_render(fb, win_w, win_h)
+        kr_x11_present(xw, fb, win_w, win_h)
+        lx_sleep_ms(16)
+    }
+    return 0
+}

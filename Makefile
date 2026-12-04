@@ -1,0 +1,60 @@
+KRC ?= krc
+KERNRIFT_DIR ?= ../KernRift
+KRC_SRC ?= $(KERNRIFT_DIR)/build/krc.kr
+KRC_STD ?= $(KERNRIFT_DIR)/std
+
+SHARED = src/ide_core.kr src/fb_renderer.kr src/font_data_16.kr src/font_data_24.kr
+
+.PHONY: all linux linux-arm64 win macos apk clean install
+
+all: linux linux-arm64 win macos apk
+
+kyrbis: src/main_linux.kr src/x11_wire.kr $(SHARED)
+	$(KRC) --arch=x86_64 --target=linux src/main_linux.kr -o kyrbis
+
+linux: kyrbis
+
+kyrbis_arm64: src/main_linux.kr src/x11_wire.kr $(SHARED)
+	$(KRC) --arch=arm64 --target=linux src/main_linux.kr -o kyrbis_arm64
+
+linux-arm64: kyrbis_arm64
+
+kyrbis.exe: src/main_win.kr src/win32_platform.kr $(SHARED)
+	$(KRC) --arch=x86_64 --target=windows src/main_win.kr -o kyrbis.exe
+
+win: kyrbis.exe
+
+kyrbis_macos_arm64: src/main_macos.kr $(SHARED)
+	$(KRC) --arch=arm64 --target=macos src/main_macos.kr -o kyrbis_macos_arm64
+
+macos: kyrbis_macos_arm64
+
+build/krc_arm64.elf: $(KRC_SRC)
+	@mkdir -p build
+	$(KRC) --arch=arm64 --target=android $(KRC_SRC) -o build/krc_arm64.elf
+
+Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/jni_keyboard.kr $(SHARED)
+	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 \
+		--apk-pkg=org.heniokhos.kyrbis \
+		--apk-label="Kyrbis" \
+		--apk-version-code=6 \
+		--apk-version-name=0.6.0 \
+		--apk-icon=assets/icon.png \
+		--apk-asset=build/krc_arm64.elf:assets/krc_arm64.elf \
+		--apk-asset=$(KRC_STD)/android.kr:assets/std/android.kr \
+		--apk-asset=$(KRC_STD)/sha256.kr:assets/std/sha256.kr \
+		--apk-asset=$(KRC_STD)/cstr.kr:assets/std/cstr.kr \
+		--apk-asset=$(KRC_STD)/fmt.kr:assets/std/fmt.kr \
+		--apk-asset=$(KRC_STD)/color.kr:assets/std/color.kr \
+		--apk-asset=$(KRC_STD)/fixedpoint.kr:assets/std/fixedpoint.kr \
+		--apk-asset=$(KRC_STD)/alloc.kr:assets/std/alloc.kr \
+		--apk-asset=$(KRC_STD)/args.kr:assets/std/args.kr \
+		src/main_ide_apk.kr -o Kyrbis.apk
+
+apk: Kyrbis.apk
+
+install: Kyrbis.apk
+	adb install -r Kyrbis.apk
+
+clean:
+	rm -rf build Kyrbis.apk kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 KernRift_IDE.apk kernrift_ide kernrift_ide_arm64 kernrift_ide.exe kernrift_ide_macos_arm64 workspace

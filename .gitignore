@@ -1,0 +1,12 @@
+build/
+workspace/
+kyrbis
+kyrbis_arm64
+kyrbis.exe
+kyrbis_macos_arm64
+Kyrbis.apk
+kernrift_ide
+kernrift_ide_arm64
+kernrift_ide.exe
+kernrift_ide_macos_arm64
+KernRift_IDE.apk

@@ -1,0 +1,982 @@
+// src/win32_platform.kr -- Pure KernRift Win32 Window, GDI StretchDIBits, winmm waveOut, & Win64 ABI Bridge
+// Zero C, zero MSVC/MinGW, zero external linker:
+//   - Direct PE IAT imports from kernel32.dll (LoadLibraryA, GetProcAddress, VirtualAlloc/Protect/Free, File I/O, QPC, Sleep)
+//   - W^X-protected runtime thunks: SysV->Win64 16-arg trampoline + Win64->SysV WndProc/ThreadProc thunks
+//   - Dynamic resolution of user32.dll, gdi32.dll, winmm.dll, kernel32.dll
+//   - Drop-in replacement for x11_wire.kr & audio_pulse.kr (zero changes to player_core, fb_renderer, app_ui)
+
+extern fn ExitProcess(u64 code)
+extern fn CreateFileA(u64 name, u64 access, u64 share, u64 sa, u64 disp, u64 flags, u64 tmpl) -> u64
+extern fn ReadFile(u64 h, u64 buf, u64 n, u64 out_n, u64 ov) -> u64
+extern fn WriteFile(u64 h, u64 buf, u64 n, u64 out_n, u64 ov) -> u64
+extern fn CloseHandle(u64 h) -> u64
+extern fn GetFileSizeEx(u64 h, u64 out_sz) -> u64
+extern fn VirtualAlloc(u64 addr, u64 sz, u64 flType, u64 flProt) -> u64
+extern fn VirtualFree(u64 addr, u64 sz, u64 flType) -> u64
+extern fn VirtualProtect(u64 addr, u64 sz, u64 newProt, u64 oldProt) -> u64
+extern fn QueryPerformanceCounter(u64 out_cnt) -> u64
+extern fn QueryPerformanceFrequency(u64 out_freq) -> u64
+extern fn Sleep(u64 ms)
+extern fn GetCommandLineA() -> u64
+extern fn GetModuleFileNameA(u64 hmod, u64 buf, u64 sz) -> u64
+extern fn LoadLibraryA(u64 name) -> u64
+extern fn GetProcAddress(u64 mod, u64 name) -> u64
+
+// Resolved Win32 function pointers + W^X thunk addresses
+static u64 g_win64_tramp       = 0
+static u64 g_wndproc_thunk     = 0
+static u64 g_thread_thunk      = 0
+static u64 g_active_xw         = 0
+static u64 g_active_ui         = 0
+static u64 g_active_fb_bytes   = 0
+static u64 g_qpc_freq          = 10000000
+
+// user32.dll
+static u64 p_RegisterClassExA  = 0
+static u64 p_CreateWindowExA   = 0
+static u64 p_ShowWindow        = 0
+static u64 p_UpdateWindow      = 0
+static u64 p_PeekMessageA      = 0
+static u64 p_TranslateMessage  = 0
+static u64 p_DispatchMessageA  = 0
+static u64 p_DefWindowProcA    = 0
+static u64 p_GetDC             = 0
+static u64 p_ReleaseDC         = 0
+static u64 p_DestroyWindow     = 0
+static u64 p_LoadCursorA       = 0
+static u64 p_AdjustWindowRect  = 0
+static u64 p_GetClientRect     = 0
+static u64 p_ValidateRect      = 0
+static u64 p_RegisterWindowMessageA = 0
+static u64 p_CreateIconIndirect = 0
+static u64 p_GetWindowLongPtrA = 0
+static u64 p_SetWindowLongPtrA = 0
+static u64 p_GetWindowRect     = 0
+static u64 p_SetWindowPos      = 0
+static u64 p_MonitorFromWindow = 0
+static u64 p_GetMonitorInfoA   = 0
+static u64 p_ScreenToClient    = 0
+
+// shell32.dll (drag-and-drop)
+static u64 p_DragAcceptFiles   = 0
+static u64 p_DragQueryFileA    = 0
+static u64 p_DragFinish        = 0
+
+// gdi32.dll
+static u64 p_StretchDIBits     = 0
+static u64 p_CreateBitmap      = 0
+static u64 p_DeleteObject      = 0
+
+// ole32.dll (COM ITaskbarList3 for taskbar hover Prev / Play-Pause / Next buttons)
+static u64 p_CoInitializeEx    = 0
+static u64 p_CoCreateInstance  = 0
+static u64 g_msg_tbc           = 0
+static u64 g_tbl3              = 0
+static u64 g_tbl3_added        = 0
+static u64 g_tbl3_playing      = 2
+static u64 g_ico_prev          = 0
+static u64 g_ico_play          = 0
+static u64 g_ico_pause         = 0
+static u64 g_ico_next          = 0
+
+// winmm.dll
+static u64 p_waveOutOpen            = 0
+static u64 p_waveOutPrepareHeader   = 0
+static u64 p_waveOutUnprepareHeader = 0
+static u64 p_waveOutWrite           = 0
+static u64 p_waveOutReset           = 0
+static u64 p_waveOutClose           = 0
+
+// kernel32.dll (dynamic)
+static u64 p_CreateThread       = 0
+static u64 p_FindFirstFileA     = 0
+static u64 p_FindNextFileA      = 0
+static u64 p_FindClose          = 0
+static u64 p_GetFileAttributesA = 0
+static u64 p_GetModuleHandleA   = 0
+
+// comdlg32.dll (native Windows file picker)
+static u64 p_GetOpenFileNameA   = 0
+
+// ---------------------------------------------------------------------------
+// Win64 Call Helpers (invoke dynamic Win32 APIs via W^X SysV->Win64 trampoline)
+// ---------------------------------------------------------------------------
+fn w64_call(u64 fn_ptr, u64 args_ptr, u64 nargs) -> u64 {
+    if fn_ptr == 0 || g_win64_tramp == 0 { return 0 }
+    return call_ptr(g_win64_tramp, fn_ptr, args_ptr, nargs)
+}
+
+fn w64_c1(u64 fp, u64 a0) -> u64 {
+    u64[4] a
+    a[0] = a0; a[1] = 0; a[2] = 0; a[3] = 0
+    return w64_call(fp, a, 1)
+}
+
+fn w64_c2(u64 fp, u64 a0, u64 a1) -> u64 {
+    u64[4] a
+    a[0] = a0; a[1] = a1; a[2] = 0; a[3] = 0
+    return w64_call(fp, a, 2)
+}
+
+fn w64_c3(u64 fp, u64 a0, u64 a1, u64 a2) -> u64 {
+    u64[4] a
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = 0
+    return w64_call(fp, a, 3)
+}
+
+fn w64_c4(u64 fp, u64 a0, u64 a1, u64 a2, u64 a3) -> u64 {
+    u64[4] a
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3
+    return w64_call(fp, a, 4)
+}
+
+fn w64_c5(u64 fp, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) -> u64 {
+    u64[6] a
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3; a[4] = a4; a[5] = 0
+    return w64_call(fp, a, 5)
+}
+
+fn w64_c6(u64 fp, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) -> u64 {
+    u64[6] a
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3; a[4] = a4; a[5] = a5
+    return w64_call(fp, a, 6)
+}
+
+// ---------------------------------------------------------------------------
+// Build W^X Thunk Page & Resolve Win32 DLL Exports
+// ---------------------------------------------------------------------------
+fn win_init_apis() -> i64 {
+    u64 page = VirtualAlloc(0, 4096, 0x3000, 0x04) // MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
+    if page == 0 { return 0 - 1 }
+
+    // 1. Offset 0: SysV(rdi=fn, rsi=args, rdx=nargs) -> Win64(rcx,rdx,r8,r9 + stack, 16B aligned)
+    u64 p = page
+    store8(p + 0,  0x53)                                                       // push rbx
+    store8(p + 1,  0x55)                                                       // push rbp
+    store8(p + 2,  0x48); store8(p + 3,  0x89); store8(p + 4,  0xE5)           // mov rbp, rsp
+    store8(p + 5,  0x48); store8(p + 6,  0x83); store8(p + 7,  0xE4); store8(p + 8,  0xF0) // and rsp, -16
+    store8(p + 9,  0x48); store8(p + 10, 0x89); store8(p + 11, 0xFB)           // mov rbx, rdi
+    store8(p + 12, 0x49); store8(p + 13, 0x89); store8(p + 14, 0xF2)           // mov r10, rsi
+    store8(p + 15, 0x49); store8(p + 16, 0x89); store8(p + 17, 0xD3)           // mov r11, rdx
+    store8(p + 18, 0x48); store8(p + 19, 0x81); store8(p + 20, 0xEC)           // sub rsp, 128
+    store32(p + 21, 128)
+    store8(p + 25, 0x48); store8(p + 26, 0xC7); store8(p + 27, 0xC0)           // mov rax, 4
+    store32(p + 28, 4)
+    store8(p + 32, 0x4C); store8(p + 33, 0x39); store8(p + 34, 0xD8)           // cmp rax, r11
+    store8(p + 35, 0x7D); store8(p + 36, 0x0D)                                 // jge +13
+    store8(p + 37, 0x49); store8(p + 38, 0x8B); store8(p + 39, 0x0C); store8(p + 40, 0xC2) // mov rcx, [r10+rax*8]
+    store8(p + 41, 0x48); store8(p + 42, 0x89); store8(p + 43, 0x0C); store8(p + 44, 0xC4) // mov [rsp+rax*8], rcx
+    store8(p + 45, 0x48); store8(p + 46, 0xFF); store8(p + 47, 0xC0)           // inc rax
+    store8(p + 48, 0xEB); store8(p + 49, 0xEE)                                 // jmp -18
+    store8(p + 50, 0x49); store8(p + 51, 0x8B); store8(p + 52, 0x0A)           // mov rcx, [r10+0]
+    store8(p + 53, 0x49); store8(p + 54, 0x8B); store8(p + 55, 0x52); store8(p + 56, 0x08) // mov rdx, [r10+8]
+    store8(p + 57, 0x4D); store8(p + 58, 0x8B); store8(p + 59, 0x42); store8(p + 60, 0x10) // mov r8,  [r10+16]
+    store8(p + 61, 0x4D); store8(p + 62, 0x8B); store8(p + 63, 0x4A); store8(p + 64, 0x18) // mov r9,  [r10+24]
+    store8(p + 65, 0xFF); store8(p + 66, 0xD3)                                 // call rbx
+    store8(p + 67, 0x48); store8(p + 68, 0x89); store8(p + 69, 0xEC)           // mov rsp, rbp
+    store8(p + 70, 0x5D)                                                       // pop rbp
+    store8(p + 71, 0x5B)                                                       // pop rbx
+    store8(p + 72, 0xC3)                                                       // ret
+    g_win64_tramp = p
+
+    // 2. Offset 128: Win64 WndProc(rcx,rdx,r8,r9) -> SysV kr_win_wndproc(rdi,rsi,rdx,rcx)
+    u64 w = page + 128
+    store8(w + 0,  0x57); store8(w + 1,  0x56)                                 // push rdi; push rsi
+    store8(w + 2,  0x48); store8(w + 3,  0x83); store8(w + 4,  0xEC); store8(w + 5,  0x08) // sub rsp, 8
+    store8(w + 6,  0x48); store8(w + 7,  0x89); store8(w + 8,  0xCF)           // mov rdi, rcx
+    store8(w + 9,  0x48); store8(w + 10, 0x89); store8(w + 11, 0xD6)           // mov rsi, rdx
+    store8(w + 12, 0x4C); store8(w + 13, 0x89); store8(w + 14, 0xC2)           // mov rdx, r8
+    store8(w + 15, 0x4C); store8(w + 16, 0x89); store8(w + 17, 0xC9)           // mov rcx, r9
+    store8(w + 18, 0x48); store8(w + 19, 0xB8)                                 // movabs rax, kr_win_wndproc
+    store64(w + 20, fn_addr("kr_win_wndproc"))
+    store8(w + 28, 0xFF); store8(w + 29, 0xD0)                                 // call rax
+    store8(w + 30, 0x48); store8(w + 31, 0x83); store8(w + 32, 0xC4); store8(w + 33, 0x08) // add rsp, 8
+    store8(w + 34, 0x5E); store8(w + 35, 0x5F); store8(w + 36, 0xC3)           // pop rsi; pop rdi; ret
+    g_wndproc_thunk = w
+
+    // 3. Offset 256: Win64 ThreadProc(rcx=pair_ptr) -> SysV pair[0](rdi=pair[1])
+    u64 t = page + 256
+    store8(t + 0,  0x57); store8(t + 1,  0x56)                                 // push rdi; push rsi
+    store8(t + 2,  0x48); store8(t + 3,  0x83); store8(t + 4,  0xEC); store8(t + 5,  0x08) // sub rsp, 8
+    store8(t + 6,  0x48); store8(t + 7,  0x8B); store8(t + 8,  0x01)           // mov rax, [rcx+0] (fn_ptr)
+    store8(t + 9,  0x48); store8(t + 10, 0x8B); store8(t + 11, 0x79); store8(t + 12, 0x08) // mov rdi, [rcx+8] (arg)
+    store8(t + 13, 0xFF); store8(t + 14, 0xD0)                                 // call rax
+    store8(t + 15, 0x48); store8(t + 16, 0x83); store8(t + 17, 0xC4); store8(t + 18, 0x08) // add rsp, 8
+    store8(t + 19, 0x5E); store8(t + 20, 0x5F)                                 // pop rsi; pop rdi
+    store8(t + 21, 0x31); store8(t + 22, 0xC0); store8(t + 23, 0xC3)           // xor eax, eax; ret
+    g_thread_thunk = t
+
+    // Lock thunk page to PAGE_EXECUTE_READ (0x20) -- strict W^X!
+    u64[1] old_prot
+    old_prot[0] = 0
+    VirtualProtect(page, 4096, 0x20, old_prot)
+
+    // Load DLLs and resolve exports
+    u64 m_u32 = LoadLibraryA("user32.dll")
+    u64 m_g32 = LoadLibraryA("gdi32.dll")
+    u64 m_wmm = LoadLibraryA("winmm.dll")
+    u64 m_k32 = LoadLibraryA("kernel32.dll")
+    if m_u32 == 0 || m_g32 == 0 || m_k32 == 0 { return 0 - 2 }
+
+    p_RegisterClassExA  = GetProcAddress(m_u32, "RegisterClassExA")
+    p_CreateWindowExA   = GetProcAddress(m_u32, "CreateWindowExA")
+    p_ShowWindow        = GetProcAddress(m_u32, "ShowWindow")
+    p_UpdateWindow      = GetProcAddress(m_u32, "UpdateWindow")
+    p_PeekMessageA      = GetProcAddress(m_u32, "PeekMessageA")
+    p_TranslateMessage  = GetProcAddress(m_u32, "TranslateMessage")
+    p_DispatchMessageA  = GetProcAddress(m_u32, "DispatchMessageA")
+    p_DefWindowProcA    = GetProcAddress(m_u32, "DefWindowProcA")
+    p_GetDC             = GetProcAddress(m_u32, "GetDC")
+    p_ReleaseDC         = GetProcAddress(m_u32, "ReleaseDC")
+    p_DestroyWindow     = GetProcAddress(m_u32, "DestroyWindow")
+    p_LoadCursorA       = GetProcAddress(m_u32, "LoadCursorA")
+    p_AdjustWindowRect  = GetProcAddress(m_u32, "AdjustWindowRect")
+    p_GetClientRect     = GetProcAddress(m_u32, "GetClientRect")
+    p_ValidateRect      = GetProcAddress(m_u32, "ValidateRect")
+    p_RegisterWindowMessageA = GetProcAddress(m_u32, "RegisterWindowMessageA")
+    p_CreateIconIndirect = GetProcAddress(m_u32, "CreateIconIndirect")
+    p_GetWindowLongPtrA  = GetProcAddress(m_u32, "GetWindowLongPtrA")
+    p_SetWindowLongPtrA  = GetProcAddress(m_u32, "SetWindowLongPtrA")
+    p_GetWindowRect      = GetProcAddress(m_u32, "GetWindowRect")
+    p_SetWindowPos       = GetProcAddress(m_u32, "SetWindowPos")
+    p_MonitorFromWindow  = GetProcAddress(m_u32, "MonitorFromWindow")
+    p_GetMonitorInfoA    = GetProcAddress(m_u32, "GetMonitorInfoA")
+    p_ScreenToClient     = GetProcAddress(m_u32, "ScreenToClient")
+
+    u64 m_sh32 = LoadLibraryA("shell32.dll")
+    if m_sh32 != 0 {
+        p_DragAcceptFiles = GetProcAddress(m_sh32, "DragAcceptFiles")
+        p_DragQueryFileA  = GetProcAddress(m_sh32, "DragQueryFileA")
+        p_DragFinish      = GetProcAddress(m_sh32, "DragFinish")
+    }
+
+    p_StretchDIBits     = GetProcAddress(m_g32, "StretchDIBits")
+    p_CreateBitmap      = GetProcAddress(m_g32, "CreateBitmap")
+    p_DeleteObject      = GetProcAddress(m_g32, "DeleteObject")
+
+    u64 m_ole = LoadLibraryA("ole32.dll")
+    if m_ole != 0 {
+        p_CoInitializeEx   = GetProcAddress(m_ole, "CoInitializeEx")
+        p_CoCreateInstance = GetProcAddress(m_ole, "CoCreateInstance")
+    }
+    if p_RegisterWindowMessageA != 0 {
+        g_msg_tbc = w64_c1(p_RegisterWindowMessageA, "TaskbarButtonCreated") & 0xFFFFFFFF
+    }
+
+    if m_wmm != 0 {
+        p_waveOutOpen            = GetProcAddress(m_wmm, "waveOutOpen")
+        p_waveOutPrepareHeader   = GetProcAddress(m_wmm, "waveOutPrepareHeader")
+        p_waveOutUnprepareHeader = GetProcAddress(m_wmm, "waveOutUnprepareHeader")
+        p_waveOutWrite           = GetProcAddress(m_wmm, "waveOutWrite")
+        p_waveOutReset           = GetProcAddress(m_wmm, "waveOutReset")
+        p_waveOutClose           = GetProcAddress(m_wmm, "waveOutClose")
+    }
+
+    p_CreateThread       = GetProcAddress(m_k32, "CreateThread")
+    p_FindFirstFileA     = GetProcAddress(m_k32, "FindFirstFileA")
+    p_FindNextFileA      = GetProcAddress(m_k32, "FindNextFileA")
+    p_FindClose          = GetProcAddress(m_k32, "FindClose")
+    p_GetFileAttributesA = GetProcAddress(m_k32, "GetFileAttributesA")
+    p_GetModuleHandleA   = GetProcAddress(m_k32, "GetModuleHandleA")
+
+    u64 m_cdlg = LoadLibraryA("comdlg32.dll")
+    if m_cdlg != 0 {
+        p_GetOpenFileNameA = GetProcAddress(m_cdlg, "GetOpenFileNameA")
+    }
+
+    u64[1] freq
+    freq[0] = 0
+    QueryPerformanceFrequency(freq)
+    if freq[0] > 0 { g_qpc_freq = freq[0] }
+
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Window & Event Ring (Drop-in for x11_wire.kr)
+// xw layout (4096 B):
+//   +0x00: hwnd (u64)
+//   +0x08: hdc  (u64)
+//   +0x10: ev_head (u64)
+//   +0x18: ev_tail (u64)
+//   +0x20: win_w (u64)
+//   +0x28: win_h (u64)
+//   +0x100..+0x900: 64-entry event ring (32 bytes each: et, a1, a2, a3)
+// ---------------------------------------------------------------------------
+fn win_push_ev(u64 xw, u64 et, u64 a1, u64 a2, u64 a3) {
+    if xw == 0 { return }
+    u64 head = load64(xw + 0x10)
+    u64 tail = load64(xw + 0x18)
+    u64 next = (head + 1) & 63
+    if next == tail { return }
+    u64 slot = xw + 0x100 + head * 32
+    store64(slot + 0,  et)
+    store64(slot + 8,  a1)
+    store64(slot + 16, a2)
+    store64(slot + 24, a3)
+    store64(xw + 0x10, next)
+}
+
+fn win_vk_to_keysym(u64 vk) -> u64 {
+    if vk == 0x1B { return 0xFF1B }      // VK_ESCAPE
+    if vk == 0x20 { return 0x0020 }      // VK_SPACE
+    if vk == 0x09 { return 0xFF09 }      // VK_TAB
+    if vk == 0x0D { return 0xFF0D }      // VK_RETURN
+    if vk == 0x08 { return 0xFF08 }      // VK_BACK
+    if vk == 0x25 { return 0xFF51 }      // VK_LEFT
+    if vk == 0x26 { return 0xFF52 }      // VK_UP
+    if vk == 0x27 { return 0xFF53 }      // VK_RIGHT
+    if vk == 0x28 { return 0xFF54 }      // VK_DOWN
+    if vk == 0xB3 { return 0x1008FF14 }  // VK_MEDIA_PLAY_PAUSE
+    if vk == 0xB2 { return 0x1008FF15 }  // VK_MEDIA_STOP
+    if vk == 0xB0 { return 0x1008FF17 }  // VK_MEDIA_NEXT_TRACK
+    if vk == 0xB1 { return 0x1008FF16 }  // VK_MEDIA_PREV_TRACK
+    if vk == 0xDB { return 91 }          // '['
+    if vk == 0xDD { return 93 }          // ']'
+    if vk == 0x7A { return 0xFFC8 }      // VK_F11 -> X11 XK_F11
+    if vk >= 65 && vk <= 90 { return vk } // 'A'..'Z'
+    return 0
+}
+
+fn win_bind_ui(u64 ui, u64 fb_bytes) {
+    g_active_ui = ui
+    g_active_fb_bytes = fb_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Taskbar Hover Thumbnail Buttons (COM ITaskbarList3 + runtime 16x16 ARGB icons)
+// ---------------------------------------------------------------------------
+fn win_make_icon16(u64 kind) -> u64 {
+    if p_CreateBitmap == 0 || p_CreateIconIndirect == 0 { return 0 }
+    // 16x16 BGRA (1024 bytes = 128 u64) + 32-byte AND mask (4 u64)
+    u64[128] pix
+    u64[4] msk
+    u64 i = 0
+    while i < 128 { pix[i] = 0; i = i + 1 }
+    msk[0] = 0; msk[1] = 0; msk[2] = 0; msk[3] = 0
+    u64 pp = pix
+    u64 col = 0xFFFFFFFF
+
+    u64 y = 0
+    while y < 16 {
+        u64 x = 0
+        while x < 16 {
+            u64 on = 0
+            if kind == 0 {
+                // Prev: |<
+                if x >= 2 && x <= 3 && y >= 3 && y <= 12 { on = 1 }
+                if y >= 3 && y <= 12 {
+                    i64 dy = y - 7
+                    if dy < 0 { dy = 0 - dy }
+                    if x >= 6 + dy && x <= 13 { on = 1 }
+                }
+            } else if kind == 1 {
+                // Play: >
+                if y >= 2 && y <= 13 {
+                    i64 dy = y - 7
+                    if dy < 0 { dy = 0 - dy }
+                    if x >= 4 && x <= 12 - dy { on = 1 }
+                }
+            } else if kind == 2 {
+                // Pause: ||
+                if y >= 2 && y <= 13 && ((x >= 3 && x <= 6) || (x >= 9 && x <= 12)) { on = 1 }
+            } else {
+                // Next: >|
+                if x >= 12 && x <= 13 && y >= 3 && y <= 12 { on = 1 }
+                if y >= 3 && y <= 12 {
+                    i64 dy = y - 7
+                    if dy < 0 { dy = 0 - dy }
+                    if x >= 2 && x <= 9 - dy { on = 1 }
+                }
+            }
+            if on != 0 { store32(pp + (y * 16 + x) * 4, col) }
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    u64 hcol = w64_c5(p_CreateBitmap, 16, 16, 1, 32, pp)
+    u64 hmsk = w64_c5(p_CreateBitmap, 16, 16, 1, 1, msk)
+    if hcol == 0 || hmsk == 0 { return 0 }
+    u64[4] ii
+    ii[0] = 0; ii[1] = 0; ii[2] = 0; ii[3] = 0
+    store32(ii + 0, 1) // fIcon = TRUE
+    store64(ii + 16, hmsk)
+    store64(ii + 24, hcol)
+    u64 hico = w64_c1(p_CreateIconIndirect, ii)
+    if p_DeleteObject != 0 {
+        w64_c1(p_DeleteObject, hcol)
+        w64_c1(p_DeleteObject, hmsk)
+    }
+    return hico
+}
+
+fn win_fill_thumbbtn(u64 dst, u64 id, u64 hico, u64 tip_ascii) {
+    u64 i = 0
+    while i < 552 { store8(dst + i, 0); i = i + 1 }
+    store32(dst + 0, 14)      // THB_ICON(2) | THB_TOOLTIP(4) | THB_FLAGS(8)
+    store32(dst + 4, id)      // iId
+    store64(dst + 16, hico)   // hIcon
+    // ASCII -> UTF-16LE szTip[260] at +24
+    u64 k = 0
+    while k < 64 {
+        u64 ch = load8(tip_ascii + k)
+        store16(dst + 24 + k * 2, ch)
+        if ch == 0 { break }
+        k = k + 1
+    }
+    store32(dst + 544, 0)     // THBF_ENABLED
+}
+
+fn win_taskbar_attach(u64 hwnd) {
+    if hwnd == 0 || p_CoInitializeEx == 0 || p_CoCreateInstance == 0 { return }
+    if g_ico_prev == 0 {
+        g_ico_prev  = win_make_icon16(0)
+        g_ico_play  = win_make_icon16(1)
+        g_ico_pause = win_make_icon16(2)
+        g_ico_next  = win_make_icon16(3)
+    }
+    if g_tbl3 == 0 {
+        w64_c2(p_CoInitializeEx, 0, 2) // COINIT_APARTMENTTHREADED
+        // CLSID_TaskbarList {56FDF344-FD6D-11D0-958A-006097C9A090}
+        u64[2] clsid
+        store32(clsid + 0, 0x56FDF344)
+        store16(clsid + 4, 0xFD6D)
+        store16(clsid + 6, 0x11D0)
+        store8(clsid + 8,  0x95); store8(clsid + 9,  0x8A); store8(clsid + 10, 0x00); store8(clsid + 11, 0x60)
+        store8(clsid + 12, 0x97); store8(clsid + 13, 0xC9); store8(clsid + 14, 0xA0); store8(clsid + 15, 0x90)
+        // IID_ITaskbarList3 {EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}
+        u64[2] iid
+        store32(iid + 0, 0xEA1AFB91)
+        store16(iid + 4, 0x9E28)
+        store16(iid + 6, 0x4B86)
+        store8(iid + 8,  0x90); store8(iid + 9,  0xE9); store8(iid + 10, 0x9E); store8(iid + 11, 0x9F)
+        store8(iid + 12, 0x8A); store8(iid + 13, 0x5E); store8(iid + 14, 0xEF); store8(iid + 15, 0xAF)
+
+        u64[1] out_p
+        out_p[0] = 0
+        u64 hr = w64_c5(p_CoCreateInstance, clsid, 0, 1, iid, out_p)
+        if (hr & 0x80000000) != 0 || out_p[0] == 0 { return }
+        g_tbl3 = out_p[0]
+        u64 vt = load64(g_tbl3)
+        w64_c1(load64(vt + 3 * 8), g_tbl3) // HrInit()
+    }
+    u64 btns = VirtualAlloc(0, 4096, 0x3000, 0x04)
+    if btns == 0 { return }
+    win_fill_thumbbtn(btns + 0,    1001, g_ico_prev,  "Previous")
+    win_fill_thumbbtn(btns + 552,  1002, g_ico_pause, "Play / Pause")
+    win_fill_thumbbtn(btns + 1104, 1003, g_ico_next,  "Next")
+    u64 vt2 = load64(g_tbl3)
+    w64_c4(load64(vt2 + 15 * 8), g_tbl3, hwnd, 3, btns) // ThumbBarAddButtons
+    VirtualFree(btns, 0, 0x8000)
+    g_tbl3_added = 1
+    g_tbl3_playing = 1
+}
+
+fn win_taskbar_set_playing(u64 playing) {
+    if g_tbl3 == 0 || g_tbl3_added == 0 || g_active_xw == 0 { return }
+    if playing == g_tbl3_playing { return }
+    u64 hwnd = load64(g_active_xw + 0x00)
+    if hwnd == 0 { return }
+    u64 btn = VirtualAlloc(0, 4096, 0x3000, 0x04)
+    if btn == 0 { return }
+    if playing != 0 {
+        win_fill_thumbbtn(btn, 1002, g_ico_pause, "Pause")
+    } else {
+        win_fill_thumbbtn(btn, 1002, g_ico_play, "Play")
+    }
+    u64 vt = load64(g_tbl3)
+    w64_c4(load64(vt + 16 * 8), g_tbl3, hwnd, 1, btn) // ThumbBarUpdateButtons
+    VirtualFree(btn, 0, 0x8000)
+    g_tbl3_playing = playing
+}
+
+fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
+    u64 xw = g_active_xw
+    if g_msg_tbc != 0 && msg == g_msg_tbc {
+        win_taskbar_attach(hwnd)
+        return 0
+    }
+    // WM_COMMAND = 0x0111 from taskbar thumbnail buttons (HIWORD(wp) == THBN_CLICKED = 0x1800)
+    if msg == 0x0111 && ((wp >> 16) & 0xFFFF) == 0x1800 {
+        u64 bid = wp & 0xFFFF
+        if bid == 1001 { win_push_ev(xw, 1, 80, 0, 0) }      // 'P' -> Prev
+        if bid == 1002 { win_push_ev(xw, 1, 0x0020, 0, 0) }  // Space -> Play/Pause
+        if bid == 1003 { win_push_ev(xw, 1, 78, 0, 0) }      // 'N' -> Next
+        return 0
+    }
+    // WM_CLOSE = 0x0010, WM_DESTROY = 0x0002
+    if msg == 0x0010 || msg == 0x0002 {
+        win_push_ev(xw, 4, 0, 0, 0)
+        return 0
+    }
+    // WM_ERASEBKGND = 0x0014 -> return 1 (we paint every pixel, prevents flicker)
+    if msg == 0x0014 {
+        return 1
+    }
+    // WM_SIZE = 0x0005 -> notify event loop of resize
+    if msg == 0x0005 {
+        u64 nw = lp & 0xFFFF
+        u64 nh = (lp >> 16) & 0xFFFF
+        if nw >= 320 && nh >= 240 {
+            store64(xw + 0x20, nw)
+            store64(xw + 0x28, nh)
+            win_push_ev(xw, 3, nw, nh, 0)
+        }
+        return 0
+    }
+    // WM_PAINT = 0x000F -> blit current framebuffer immediately and validate
+    if msg == 0x000F {
+        if g_active_ui != 0 && xw != 0 {
+            u64 pw = load64(g_active_ui + 0x20)
+            u64 ph = load64(g_active_ui + 0x28)
+            u64 fb = load64(g_active_ui + 0x18)
+            if fb != 0 && pw >= 320 && ph >= 240 {
+                win_x11_present(xw, fb, pw, ph)
+            }
+        }
+        w64_c2(p_ValidateRect, hwnd, 0)
+        return 0
+    }
+    // WM_CHAR = 0x0102 -> full printable ASCII + Ctrl shortcuts + BS/TAB/CR
+    if msg == 0x0102 {
+        win_push_ev(xw, 9, wp & 0xFFFF, 0, 0)
+        return 0
+    }
+    // WM_KEYDOWN = 0x0100 (arrows, Home, End, Delete, F2)
+    if msg == 0x0100 {
+        u64 vk = wp & 0xFFFF
+        if vk >= 0x25 && vk <= 0x28 {
+            win_push_ev(xw, 1, win_vk_to_keysym(vk), 0, 0)
+        } else if vk == 0x24 {
+            win_push_ev(xw, 1, 0xFF50, 0, 0) // Home
+        } else if vk == 0x23 {
+            win_push_ev(xw, 1, 0xFF57, 0, 0) // End
+        } else if vk == 0x2E {
+            win_push_ev(xw, 1, 0xFFFF, 0, 0) // Delete
+        } else if vk == 0x71 {
+            win_push_ev(xw, 1, 0xFFBF, 0, 0) // F2
+        }
+        return 0
+    }
+    // WM_LBUTTONDOWN = 0x0201
+    if msg == 0x0201 {
+        u64 mx = lp & 0xFFFF
+        u64 my = (lp >> 16) & 0xFFFF
+        win_push_ev(xw, 2, 1, mx, my)
+        return 0
+    }
+    // WM_LBUTTONUP = 0x0202
+    if msg == 0x0202 {
+        win_push_ev(xw, 5, 1, 0, 0)
+        return 0
+    }
+    // WM_MOUSEMOVE = 0x0200 (only while MK_LBUTTON = 1 is held)
+    if msg == 0x0200 && (wp & 1) != 0 {
+        i64 mx = lp & 0xFFFF
+        i64 my = (lp >> 16) & 0xFFFF
+        if (mx & 0x8000) != 0 { mx = mx | 0xFFFFFFFFFFFF0000 }
+        if (my & 0x8000) != 0 { my = my | 0xFFFFFFFFFFFF0000 }
+        win_push_ev(xw, 6, 1, mx, my)
+        return 0
+    }
+    // WM_MOUSEWHEEL = 0x020A
+    if msg == 0x020A {
+        i64 delta = (wp >> 16) & 0xFFFF
+        if (delta & 0x8000) != 0 { delta = delta | 0xFFFFFFFFFFFF0000 }
+        i64 sx = lp & 0xFFFF
+        i64 sy = (lp >> 16) & 0xFFFF
+        if (sx & 0x8000) != 0 { sx = sx | 0xFFFFFFFFFFFF0000 }
+        if (sy & 0x8000) != 0 { sy = sy | 0xFFFFFFFFFFFF0000 }
+        u64[1] pt
+        store32(pt + 0, sx & 0xFFFFFFFF)
+        store32(pt + 4, sy & 0xFFFFFFFF)
+        if p_ScreenToClient != 0 { w64_c2(p_ScreenToClient, hwnd, pt) }
+        i64 cx = load32(pt + 0); if (cx & 0x80000000) != 0 { cx = cx | 0xFFFFFFFF00000000 }
+        i64 cy = load32(pt + 4); if (cy & 0x80000000) != 0 { cy = cy | 0xFFFFFFFF00000000 }
+        if cx < 0 { cx = 0 }
+        if cy < 0 { cy = 0 }
+        u64 up = 0
+        if delta > 0 { up = 1 }
+        win_push_ev(xw, 7, up, cx, cy)
+        return 0
+    }
+    // WM_DROPFILES = 0x0233
+    if msg == 0x0233 && p_DragQueryFileA != 0 && p_DragFinish != 0 && xw != 0 {
+        u64 cnt = w64_c4(p_DragQueryFileA, wp, 0xFFFFFFFF, 0, 0) & 0xFFFFFFFF
+        if cnt > 16 { cnt = 16 }
+        u64 di = 0
+        while di < cnt {
+            u64 dst = xw + 0x1008 + di * 256
+            store8(dst, 0)
+            w64_c4(p_DragQueryFileA, wp, di, dst, 255)
+            di = di + 1
+        }
+        w64_c1(p_DragFinish, wp)
+        store64(xw + 0x1000, cnt)
+        if cnt > 0 { win_push_ev(xw, 8, cnt, 0, 0) }
+        return 0
+    }
+    return w64_c4(p_DefWindowProcA, hwnd, msg, wp, lp)
+}
+
+fn win_make_app_icon32() -> u64 {
+    if p_CreateBitmap == 0 || p_CreateIconIndirect == 0 { return 0 }
+    // 32x32 1-bpp AND mask = 128 bytes = 16 u64s (all zero; alpha channel drives transparency)
+    u64[16] msk
+    u64 i = 0
+    while i < 16 { msk[i] = 0; i = i + 1 }
+    u64 hcol = w64_c5(p_CreateBitmap, 32, 32, 1, 32, kr_icon_32x32_bgra())
+    u64 hmsk = w64_c5(p_CreateBitmap, 32, 32, 1, 1, msk)
+    if hcol == 0 || hmsk == 0 { return 0 }
+    u64[4] ii
+    ii[0] = 0; ii[1] = 0; ii[2] = 0; ii[3] = 0
+    store32(ii + 0, 1) // fIcon = TRUE
+    store64(ii + 16, hmsk)
+    store64(ii + 24, hcol)
+    u64 hico = w64_c1(p_CreateIconIndirect, ii)
+    if p_DeleteObject != 0 {
+        w64_c1(p_DeleteObject, hcol)
+        w64_c1(p_DeleteObject, hmsk)
+    }
+    return hico
+}
+
+fn win_x11_open(u64 xw, u64 _disp, u64 _xauth, u64 w, u64 h) -> i64 {
+    g_active_xw = xw
+    store64(xw + 0x10, 0)
+    store64(xw + 0x18, 0)
+    store64(xw + 0x20, w)
+    store64(xw + 0x28, h)
+
+    u64 hinst = w64_c1(p_GetModuleHandleA, 0)
+    u64 hcur  = w64_c2(p_LoadCursorA, 0, 32512) // IDC_ARROW
+    u64 happ  = win_make_app_icon32()
+
+    // WNDCLASSEXA (80 bytes)
+    u64[12] wc
+    u64 i = 0
+    while i < 12 { wc[i] = 0; i = i + 1 }
+    u64 wcp = wc
+    store32(wcp + 0,  80)                   // cbSize
+    store32(wcp + 4,  0x0020)               // CS_OWNDC (private DC, zero resize flicker)
+    store64(wcp + 8,  g_wndproc_thunk)      // lpfnWndProc
+    store64(wcp + 24, hinst)                // hInstance
+    store64(wcp + 32, happ)                 // hIcon (taskbar / Alt-Tab)
+    store64(wcp + 40, hcur)                 // hCursor
+    store64(wcp + 64, "KyrbisWinClass") // lpszClassName
+    store64(wcp + 72, happ)                 // hIconSm (titlebar)
+    w64_c1(p_RegisterClassExA, wcp)
+
+    // AdjustWindowRect for WS_OVERLAPPEDWINDOW (0x00CF0000) so client area is exact w x h
+    u64[2] rc
+    u64 rcp = rc
+    store32(rcp + 0, 0)
+    store32(rcp + 4, 0)
+    store32(rcp + 8, w)
+    store32(rcp + 12, h)
+    w64_c3(p_AdjustWindowRect, rcp, 0x00CF0000, 0)
+    i64 r_l = load32(rcp + 0); if (r_l & 0x80000000) != 0 { r_l = r_l | 0xFFFFFFFF00000000 }
+    i64 r_t = load32(rcp + 4); if (r_t & 0x80000000) != 0 { r_t = r_t | 0xFFFFFFFF00000000 }
+    i64 r_r = load32(rcp + 8)
+    i64 r_b = load32(rcp + 12)
+    i64 ww = r_r - r_l
+    i64 wh = r_b - r_t
+    if ww < w || ww > w + 64 { ww = w + 16 }
+    if wh < h || wh > h + 96 { wh = h + 39 }
+
+    // CreateWindowExA (12 args)
+    u64[12] ca
+    ca[0]  = 0                       // dwExStyle
+    ca[1]  = "KyrbisWinClass"   // lpClassName
+    ca[2]  = "Kyrbis"           // lpWindowName
+    ca[3]  = 0x10CF0000              // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+    ca[4]  = 120                     // X
+    ca[5]  = 80                      // Y
+    ca[6]  = ww                      // nWidth
+    ca[7]  = wh                      // nHeight
+    ca[8]  = 0                       // hWndParent
+    ca[9]  = 0                       // hMenu
+    ca[10] = hinst                   // hInstance
+    ca[11] = 0                       // lpParam
+    u64 hwnd = w64_call(p_CreateWindowExA, ca, 12)
+    if hwnd == 0 { return 0 - 1 }
+
+    w64_c2(p_ShowWindow, hwnd, 5) // SW_SHOW
+    w64_c1(p_UpdateWindow, hwnd)
+    u64 hdc = w64_c1(p_GetDC, hwnd)
+    store64(xw + 0x00, hwnd)
+    store64(xw + 0x08, hdc)
+    store64(xw + 0x1000, 0)
+    if p_DragAcceptFiles != 0 { w64_c2(p_DragAcceptFiles, hwnd, 1) }
+    win_taskbar_attach(hwnd)
+    return 0
+}
+
+fn win_drop_count(u64 xw) -> u64 { return load64(xw + 0x1000) }
+fn win_drop_path(u64 xw, u64 idx) -> u64 { return xw + 0x1008 + idx * 256 }
+fn win_drop_clear(u64 xw) { store64(xw + 0x1000, 0) }
+
+fn win_get_cfg_path(u64 out_buf, u64 cap) -> u64 {
+    if cap < 32 { return 0 }
+    u64 n = GetModuleFileNameA(0, out_buf, cap - 16) & 0xFFFFFFFF
+    if n == 0 {
+        // Fallback: relative "spicyrift.cfg"
+        u64 s = "spicyrift.cfg"
+        u64 k = 0
+        while k < 14 { store8(out_buf + k, load8(s + k)); k = k + 1 }
+        return 13
+    }
+    i64 last_sep = 0 - 1
+    i64 i = n - 1
+    while i >= 0 {
+        u64 c = load8(out_buf + i)
+        if c == 92 || c == 47 { last_sep = i; break }
+        i = i - 1
+    }
+    u64 pos = 0
+    if last_sep >= 0 { pos = last_sep + 1 }
+    u64 fnm = "spicyrift.cfg"
+    u64 j = 0
+    while j < 13 && pos + j + 1 < cap {
+        store8(out_buf + pos + j, load8(fnm + j))
+        j = j + 1
+    }
+    store8(out_buf + pos + j, 0)
+    return pos + j
+}
+
+fn win_x11_poll_event(u64 xw, u64 ev) -> u64 {
+    // Pump pending Win32 messages into our event ring
+    u64[8] msg
+    u64 msgp = msg
+    u64 guard = 0
+    while guard < 32 {
+        guard = guard + 1
+        u64 has = w64_c5(p_PeekMessageA, msgp, 0, 0, 0, 1) // PM_REMOVE = 1
+        if has == 0 { break }
+        if load32(msgp + 8) == 0x0012 { // WM_QUIT
+            win_push_ev(xw, 4, 0, 0, 0)
+            break
+        }
+        w64_c1(p_TranslateMessage, msgp)
+        w64_c1(p_DispatchMessageA, msgp)
+    }
+
+    u64 head = load64(xw + 0x10)
+    u64 tail = load64(xw + 0x18)
+    if head == tail { return 0 }
+    u64 slot = xw + 0x100 + tail * 32
+    u64 et = load64(slot + 0)
+    store64(ev + 0,  et)
+    store64(ev + 8,  load64(slot + 8))
+    store64(ev + 16, load64(slot + 16))
+    store64(ev + 24, load64(slot + 24))
+    store64(xw + 0x18, (tail + 1) & 63)
+    return et
+}
+
+fn win_x11_present(u64 xw, u64 fb, u64 w, u64 h) -> i64 {
+    u64 hdc = load64(xw + 0x08)
+    if hdc == 0 { return 0 - 1 }
+
+    // Top-down 32bpp BI_RGB BITMAPINFOHEADER (40 bytes) -- exact 1:1 match for 0xFFRRGGBB!
+    u64[6] bmi
+    u64 i = 0
+    while i < 6 { bmi[i] = 0; i = i + 1 }
+    u64 bmip = bmi
+    store32(bmip + 0,  40)               // biSize
+    store32(bmip + 4,  w)                // biWidth
+    store32(bmip + 8,  (0 - h) & 0xFFFFFFFF) // biHeight = -h (top-down)
+    store16(bmip + 12, 1)                // biPlanes
+    store16(bmip + 14, 32)               // biBitCount
+    store32(bmip + 16, 0)                // BI_RGB
+
+    // StretchDIBits (13 args)
+    u64[14] sa
+    sa[0]  = hdc
+    sa[1]  = 0          // xDest
+    sa[2]  = 0          // yDest
+    sa[3]  = w          // DestWidth
+    sa[4]  = h          // DestHeight
+    sa[5]  = 0          // xSrc
+    sa[6]  = 0          // ySrc
+    sa[7]  = w          // SrcWidth
+    sa[8]  = h          // SrcHeight
+    sa[9]  = fb         // lpBits
+    sa[10] = bmip       // lpbmi
+    sa[11] = 0          // DIB_RGB_COLORS
+    sa[12] = 0x00CC0020 // SRCCOPY
+    sa[13] = 0
+    w64_call(p_StretchDIBits, sa, 13)
+    return 0
+}
+
+fn win_toggle_fullscreen(u64 xw) {
+    u64 hwnd = load64(xw + 0x00)
+    if hwnd == 0 || p_GetWindowLongPtrA == 0 || p_SetWindowLongPtrA == 0 || p_SetWindowPos == 0 { return }
+    u64 is_fs = load64(xw + 0x70)
+    if is_fs == 0 {
+        // Save current window rect at xw + 0x80 (16 bytes)
+        w64_c2(p_GetWindowRect, hwnd, xw + 0x80)
+        u64 style = w64_c2(p_GetWindowLongPtrA, hwnd, 0 - 16) // GWL_STYLE = -16
+        w64_c3(p_SetWindowLongPtrA, hwnd, 0 - 16, style & (0 - 0x00CF0001))
+        u64 hmon = w64_c2(p_MonitorFromWindow, hwnd, 2) // MONITOR_DEFAULTTONEAREST
+        u64[6] mi
+        mi[0] = 0; mi[1] = 0; mi[2] = 0; mi[3] = 0; mi[4] = 0; mi[5] = 0
+        store32(mi + 0, 40) // cbSize = sizeof(MONITORINFO)
+        if w64_c2(p_GetMonitorInfoA, hmon, mi) != 0 {
+            i64 l = load32(mi + 4);  if (l & 0x80000000) != 0 { l = l | 0xFFFFFFFF00000000 }
+            i64 t = load32(mi + 8);  if (t & 0x80000000) != 0 { t = t | 0xFFFFFFFF00000000 }
+            i64 r = load32(mi + 12); if (r & 0x80000000) != 0 { r = r | 0xFFFFFFFF00000000 }
+            i64 b = load32(mi + 16); if (b & 0x80000000) != 0 { b = b | 0xFFFFFFFF00000000 }
+            u64[8] sp
+            sp[0] = hwnd; sp[1] = 0; sp[2] = l; sp[3] = t; sp[4] = r - l; sp[5] = b - t; sp[6] = 0x0060; sp[7] = 0
+            w64_call(p_SetWindowPos, sp, 7)
+        }
+        store64(xw + 0x70, 1)
+    } else {
+        w64_c3(p_SetWindowLongPtrA, hwnd, 0 - 16, 0x10CF0000) // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+        i64 l = load32(xw + 0x80); if (l & 0x80000000) != 0 { l = l | 0xFFFFFFFF00000000 }
+        i64 t = load32(xw + 0x84); if (t & 0x80000000) != 0 { t = t | 0xFFFFFFFF00000000 }
+        i64 r = load32(xw + 0x88); if (r & 0x80000000) != 0 { r = r | 0xFFFFFFFF00000000 }
+        i64 b = load32(xw + 0x8C); if (b & 0x80000000) != 0 { b = b | 0xFFFFFFFF00000000 }
+        u64[8] sp
+        sp[0] = hwnd; sp[1] = 0; sp[2] = l; sp[3] = t; sp[4] = r - l; sp[5] = b - t; sp[6] = 0x0060; sp[7] = 0
+        w64_call(p_SetWindowPos, sp, 7)
+        store64(xw + 0x70, 0)
+    }
+}
+
+fn win_pick_mp3_file(u64 xw, u64 out_path, u64 cap) -> u64 {
+    if p_GetOpenFileNameA == 0 || cap < 16 { return 0 }
+    store8(out_path, 0)
+    u64[20] ofn
+    u64 i = 0
+    while i < 20 { ofn[i] = 0; i = i + 1 }
+    u64 p = ofn
+    store32(p + 0,  152) // sizeof(OPENFILENAMEA) on x64
+    store64(p + 8,  load64(xw + 0x00)) // hwndOwner
+    store64(p + 24, "MP3 Audio (*.mp3)\x00*.mp3\x00All Files (*.*)\x00*.*\x00\x00")
+    store32(p + 44, 1)   // nFilterIndex
+    store64(p + 48, out_path)
+    store32(p + 56, cap) // nMaxFile
+    store64(p + 88, "Add MP3 Track")
+    store32(p + 96, 0x00081808) // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    u64 ok = w64_c1(p_GetOpenFileNameA, p) & 0xFFFFFFFF
+    if ok == 0 || load8(out_path) == 0 { return 0 }
+    return 1
+}
+
+fn win_x11_close(u64 xw) {
+    u64 hwnd = load64(xw + 0x00)
+    u64 hdc  = load64(xw + 0x08)
+    if hwnd != 0 && hdc != 0 { w64_c2(p_ReleaseDC, hwnd, hdc) }
+    if hwnd != 0 { w64_c1(p_DestroyWindow, hwnd) }
+    store64(xw + 0x00, 0)
+    store64(xw + 0x08, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Audio Output via winmm.dll waveOut (Drop-in for audio_pulse.kr)
+// krau layout (32 KiB):
+//   +0x00: hWaveOut (u64)
+//   +0x08: cur_buf  (u64, 0..3)
+//   +0x10..+0x1F: reserved
+//   +0x100: 4 x WAVEHDR (48 B each, stride 64 B -> 256 B)
+//   +0x200: 4 x 4608 B PCM ring slots (stride 5120 B -> 20480 B)
+// ---------------------------------------------------------------------------
+fn win_audio_open(u64 krau, u64 _sock, u64 rate) -> i64 {
+    if p_waveOutOpen == 0 { return 0 - 1 }
+    store64(krau + 0x00, 0)
+    store64(krau + 0x08, 0)
+
+    u64[4] wfx
+    wfx[0] = 0; wfx[1] = 0; wfx[2] = 0; wfx[3] = 0
+    u64 wp = wfx
+    store16(wp + 0,  1)          // WAVE_FORMAT_PCM
+    store16(wp + 2,  2)          // stereo
+    store32(wp + 4,  rate)       // nSamplesPerSec
+    store32(wp + 8,  rate * 4)   // nAvgBytesPerSec
+    store16(wp + 12, 4)          // nBlockAlign
+    store16(wp + 14, 16)         // wBitsPerSample
+    store16(wp + 16, 0)          // cbSize
+
+    u64[1] hwo
+    hwo[0] = 0
+    // waveOutOpen(&hwo, WAVE_MAPPER=-1, &wfx, 0, 0, CALLBACK_NULL=0)
+    u64 res = w64_c6(p_waveOutOpen, hwo, 0xFFFFFFFF, wp, 0, 0, 0)
+    if res != 0 || hwo[0] == 0 { return 0 - 1 }
+    store64(krau + 0x00, hwo[0])
+
+    // Pre-initialize 4 WAVEHDRs
+    u64 i = 0
+    while i < 4 {
+        u64 hdr = krau + 0x100 + i * 64
+        u64 j = 0
+        while j < 48 { store8(hdr + j, 0); j = j + 1 }
+        store64(hdr + 0,  krau + 0x200 + i * 5120) // lpData
+        store32(hdr + 8,  4608)                    // dwBufferLength
+        store32(hdr + 24, 0)                       // dwFlags (unused initially)
+        i = i + 1
+    }
+    return 0
+}
+
+fn win_audio_write(u64 krau, u64 pcm, u64 nbytes) -> i64 {
+    u64 hwo = load64(krau + 0x00)
+    if hwo == 0 || nbytes == 0 { return 0 - 1 }
+    if nbytes > 5120 { nbytes = 5120 }
+
+    u64 idx = load64(krau + 0x08)
+    u64 hdr = krau + 0x100 + idx * 64
+    u64 dst = krau + 0x200 + idx * 5120
+
+    // If this header was previously prepared, wait for WHDR_DONE (bit 0) then unprepare
+    u64 flags = load32(hdr + 24)
+    if (flags & 2) != 0 {
+        u64 spin = 0
+        while (load32(hdr + 24) & 1) == 0 && spin < 250 {
+            Sleep(2)
+            spin = spin + 1
+        }
+        w64_c3(p_waveOutUnprepareHeader, hwo, hdr, 48)
+    }
+
+    // Copy PCM into ring slot
+    u64 i = 0
+    while i + 8 <= nbytes {
+        store64(dst + i, load64(pcm + i))
+        i = i + 8
+    }
+    while i < nbytes {
+        store8(dst + i, load8(pcm + i))
+        i = i + 1
+    }
+
+    // Prepare & submit
+    store64(hdr + 0,  dst)
+    store32(hdr + 8,  nbytes)
+    store32(hdr + 24, 0)
+    if w64_c3(p_waveOutPrepareHeader, hwo, hdr, 48) != 0 { return 0 - 1 }
+    if w64_c3(p_waveOutWrite, hwo, hdr, 48) != 0 { return 0 - 1 }
+
+    store64(krau + 0x08, (idx + 1) & 3)
+    return nbytes
+}
+
+fn win_audio_close(u64 krau) {
+    u64 hwo = load64(krau + 0x00)
+    if hwo == 0 { return }
+    w64_c1(p_waveOutReset, hwo)
+    u64 i = 0
+    while i < 4 {
+        u64 hdr = krau + 0x100 + i * 64
+        if (load32(hdr + 24) & 2) != 0 {
+            w64_c3(p_waveOutUnprepareHeader, hwo, hdr, 48)
+        }
+        i = i + 1
+    }
+    w64_c1(p_waveOutClose, hwo)
+    store64(krau + 0x00, 0)
+}

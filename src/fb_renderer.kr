@@ -1,0 +1,438 @@
+// src/fb_renderer.kr -- Pure KernRift Software ARGB Framebuffer Renderer
+// Strict W^X (zero writable statics), <= 6 register args on all @export functions
+// (100% SysV x86_64 register-only ABI), zero OpenGL, zero libc.
+// Directly portable to ApexRift's bare-metal GOP framebuffer.
+
+fn fb_sar(i64 v, u64 sh) -> i64 {
+    if v < 0 { return 0 - ((0 - v) >> sh) }
+    return v >> sh
+}
+
+fn fb_sin256(i64 ang) -> i64 {
+    i64 a = ang & 1023
+    i64 sgn = 1
+    if a >= 512 {
+        a = a - 512
+        sgn = 0 - 1
+    }
+    if a > 256 { a = 512 - a }
+    i64 y = (a * (512 - a)) >> 8
+    return y * sgn
+}
+
+fn fb_cos256(i64 ang) -> i64 {
+    return fb_sin256(ang + 256)
+}
+
+fn fb_blend_px(u64 fb, u64 idx, u64 r, u64 g, u64 b, u64 a) {
+    if a == 0 { return }
+    if a >= 255 {
+        store32(fb + idx * 4, 0xFF000000 | (r << 16) | (g << 8) | b)
+        return
+    }
+    u64 dst = load32(fb + idx * 4)
+    u64 dr = (dst >> 16) & 255
+    u64 dg = (dst >> 8) & 255
+    u64 db = dst & 255
+    u64 ia = 255 - a
+    u64 nr = (r * a + dr * ia) >> 8
+    u64 ng = (g * a + dg * ia) >> 8
+    u64 nb = (b * a + db * ia) >> 8
+    store32(fb + idx * 4, 0xFF000000 | (nr << 16) | (ng << 8) | nb)
+}
+
+fn fb_falloff256(u64 x) -> u64 {
+    u64 u = x >> 4
+    u64 denom = 256 + u * 4 + ((u * u) >> 4)
+    if denom == 0 { return 256 }
+    u64 v = 65536 / denom
+    if v > 256 { v = 256 }
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// 1. Spicy-Lyrics Animated Blurred Fluid Background (6 register args!)
+//    time_energy = (time_ms << 16) | (energy_q8 & 0xFFFF)
+//    colors_ptr  = u64[3] { c0_hex, c1_hex, c2_hex }
+// ---------------------------------------------------------------------------
+@export
+fn kr_fb_draw_bg(u64 fb, u64 rscr, u64 w, u64 h, u64 time_energy, u64 colors_ptr) {
+    if w == 0 || h == 0 { return }
+    u64 time_ms   = time_energy >> 16
+    u64 energy_q8 = time_energy & 0xFFFF
+    u64 c0_hex    = load64(colors_ptr + 0)
+    u64 c1_hex    = load64(colors_ptr + 8)
+    u64 c2_hex    = load64(colors_ptr + 16)
+
+    u64 tw = (w + 15) / 16 + 1
+    u64 th = (h + 15) / 16 + 1
+    if tw > 160 { tw = 160 }
+    if th > 100 { th = 100 }
+
+    i64 t = (time_ms * 45) / 1000
+    i64 p0x = 72  + fb_sar(56 * fb_sin256((t * 11) / 10), 8)
+    i64 p0y = 158 + fb_sar(50 * fb_cos256((t * 8) / 10), 8)
+    i64 p1x = 184 + fb_sar(50 * fb_cos256((t * 9) / 10), 8)
+    i64 p1y = 92  + fb_sar(60 * fb_sin256((t * 12) / 10), 8)
+    i64 p2x = 128 + fb_sar(64 * fb_sin256((t * 6) / 10 + 320), 8)
+    i64 p2y = 128 + fb_sar(56 * fb_cos256((t * 7) / 10 + 180), 8)
+
+    u64 r0 = (c0_hex >> 16) & 255; u64 g0 = (c0_hex >> 8) & 255; u64 b0 = c0_hex & 255
+    u64 r1 = (c1_hex >> 16) & 255; u64 g1 = (c1_hex >> 8) & 255; u64 b1 = c1_hex & 255
+    u64 r2 = (c2_hex >> 16) & 255; u64 g2 = (c2_hex >> 8) & 255; u64 b2 = c2_hex & 255
+
+    u64 pulse = 230 + ((energy_q8 * 145) >> 8)
+
+    u64 gy = 0
+    while gy < th {
+        i64 uy = (gy * 16 * 256) / h
+        u64 gx = 0
+        while gx < tw {
+            i64 ux = (gx * 16 * 256) / w
+            i64 dx0 = ux - p0x; i64 dy0 = uy - p0y
+            i64 dx1 = ux - p1x; i64 dy1 = uy - p1y
+            i64 dx2 = ux - p2x; i64 dy2 = uy - p2y
+
+            u64 d0 = fb_falloff256(((dx0 * dx0 + dy0 * dy0) * 3) >> 6)
+            u64 d1 = fb_falloff256(((dx1 * dx1 + dy1 * dy1) * 3) >> 6)
+            u64 d2 = fb_falloff256(((dx2 * dx2 + dy2 * dy2) * 2) >> 6)
+
+            i64 vx = ux - 128; i64 vy = uy - 128
+            u64 vdist = (vx * vx + vy * vy) >> 7
+            u64 vig = 256
+            if vdist < 140 { vig = 256 - vdist } else { vig = 116 }
+
+            u64 cr = 12 + ((((r0 * d0 * 224 + r1 * d1 * 206 + r2 * d2 * 176) >> 16) * pulse) >> 8)
+            u64 cg = 10 + ((((g0 * d0 * 224 + g1 * d1 * 206 + g2 * d2 * 176) >> 16) * pulse) >> 8)
+            u64 cb = 18 + ((((b0 * d0 * 224 + b1 * d1 * 206 + b2 * d2 * 176) >> 16) * pulse) >> 8)
+
+            cr = (cr * vig) >> 8
+            cg = (cg * vig) >> 8
+            cb = (cb * vig) >> 8
+            if cr > 255 { cr = 255 }
+            if cg > 255 { cg = 255 }
+            if cb > 255 { cb = 255 }
+
+            store32(rscr + (gy * tw + gx) * 4, 0xFF000000 | (cr << 16) | (cg << 8) | cb)
+            gx = gx + 1
+        }
+        gy = gy + 1
+    }
+
+    // Fast tile-incremental 2x2 block upscaler (0 multiplies & 0 loads in inner pixel loop,
+    // 64-bit stores write 2 pixels per store -> ~6-8x faster on CPU, visually identical blur)
+    u64 w_even = w & (0 - 2)
+    u64 y = 0
+    while y < h {
+        u64 ty = y >> 4
+        if ty + 1 >= th { ty = th - 2 }
+        u64 fy = y & 15
+        u64 ify = 16 - fy
+        u64 row0 = rscr + ty * tw * 4
+        u64 row1 = rscr + (ty + 1) * tw * 4
+        u64 fb_row0 = fb + y * w * 4
+        u64 has_row1 = 0
+        u64 fb_row1 = fb_row0
+        if y + 1 < h {
+            has_row1 = 1
+            fb_row1 = fb + (y + 1) * w * 4
+        }
+
+        // Precompute left edge of tile 0 (Q8.4 fixed-point: 0..4080)
+        u64 c00 = load32(row0)
+        u64 c01 = load32(row1)
+        i64 lr = ((c00 >> 16) & 255) * ify + ((c01 >> 16) & 255) * fy
+        i64 lg = ((c00 >> 8)  & 255) * ify + ((c01 >> 8)  & 255) * fy
+        i64 lb = (c00 & 255) * ify + (c01 & 255) * fy
+
+        u64 tx = 0
+        u64 x = 0
+        while x < w_even {
+            u64 tx1 = tx + 1
+            if tx1 >= tw { tx1 = tw - 1 }
+            u64 c10 = load32(row0 + tx1 * 4)
+            u64 c11 = load32(row1 + tx1 * 4)
+            i64 rr = ((c10 >> 16) & 255) * ify + ((c11 >> 16) & 255) * fy
+            i64 rg = ((c10 >> 8)  & 255) * ify + ((c11 >> 8)  & 255) * fy
+            i64 rb = (c10 & 255) * ify + (c11 & 255) * fy
+
+            // Step per 2-pixel jump across 16-pixel tile (8 steps -> >> 3)
+            i64 dr = fb_sar(rr - lr, 3)
+            i64 dg = fb_sar(rg - lg, 3)
+            i64 db = fb_sar(rb - lb, 3)
+            i64 cr = lr
+            i64 cg = lg
+            i64 cb = lb
+
+            u64 x_end = x + 16
+            if x_end > w_even { x_end = w_even }
+            while x < x_end {
+                u64 pr = (cr >> 4) & 255
+                u64 pg = (cg >> 4) & 255
+                u64 pb = (cb >> 4) & 255
+                u64 px = 0xFF000000 | (pr << 16) | (pg << 8) | pb
+                u64 px64 = px | (px << 32)
+                store64(fb_row0 + x * 4, px64)
+                if has_row1 != 0 { store64(fb_row1 + x * 4, px64) }
+                cr = cr + dr
+                cg = cg + dg
+                cb = cb + db
+                x = x + 2
+            }
+
+            lr = rr; lg = rg; lb = rb
+            tx = tx + 1
+        }
+        // Handle odd trailing column if window width is odd
+        if w_even < w {
+            u64 pr = (lr >> 4) & 255
+            u64 pg = (lg >> 4) & 255
+            u64 pb = (lb >> 4) & 255
+            u64 px = 0xFF000000 | (pr << 16) | (pg << 8) | pb
+            store32(fb_row0 + w_even * 4, px)
+            if has_row1 != 0 { store32(fb_row1 + w_even * 4, px) }
+        }
+        y = y + 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Alpha-Blended Rectangle (3 register args!)
+//    rc_ptr = i64[8] { fb_w, fb_h, rx, ry, rw, rh, rgb, alpha }
+// ---------------------------------------------------------------------------
+@export
+fn kr_fb_rect(u64 fb, u64 rc_ptr) {
+    u64 fb_w  = load64(rc_ptr + 0)
+    u64 fb_h  = load64(rc_ptr + 8)
+    i64 rx    = load64(rc_ptr + 16)
+    i64 ry    = load64(rc_ptr + 24)
+    i64 rw    = load64(rc_ptr + 32)
+    i64 rh    = load64(rc_ptr + 40)
+    u64 rgb   = load64(rc_ptr + 48)
+    u64 alpha = load64(rc_ptr + 56)
+
+    if alpha == 0 || rw <= 0 || rh <= 0 { return }
+    i64 x0 = rx; if x0 < 0 { x0 = 0 }
+    i64 y0 = ry; if y0 < 0 { y0 = 0 }
+    i64 x1 = rx + rw; if x1 > fb_w { x1 = fb_w }
+    i64 y1 = ry + rh; if y1 > fb_h { y1 = fb_h }
+    if x0 >= x1 || y0 >= y1 { return }
+
+    u64 r = (rgb >> 16) & 255
+    u64 g = (rgb >> 8) & 255
+    u64 b = rgb & 255
+    u64 ra = r * alpha
+    u64 ga = g * alpha
+    u64 ba = b * alpha
+    u64 ia = 255 - alpha
+
+    i64 y = y0
+    while y < y1 {
+        u64 p = fb + (y * fb_w + x0) * 4
+        i64 n = x1 - x0
+        while n > 0 {
+            u64 dst = load32(p)
+            u64 nr = (ra + ((dst >> 16) & 255) * ia) >> 8
+            u64 ng = (ga + ((dst >> 8)  & 255) * ia) >> 8
+            u64 nb = (ba + (dst & 255) * ia) >> 8
+            store32(p, 0xFF000000 | (nr << 16) | (ng << 8) | nb)
+            p = p + 4
+            n = n - 1
+        }
+        y = y + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Native ApexSans ARF1 Direct Software Glyph Blitter (<= 4 register args!)
+// ---------------------------------------------------------------------------
+fn arf_find_glyph(u64 blob, u64 cp) -> u64 {
+    u64 count = load16(blob + 12)
+    u64 tofu  = load16(blob + 14)
+    u64 tbl   = blob + 16
+    i64 lo = 0
+    i64 hi = count - 2
+    while lo <= hi {
+        i64 mid = (lo + hi) >> 1
+        u64 rec = tbl + mid * 12
+        u64 gcp = load32(rec)
+        if gcp == cp { return rec }
+        if gcp < cp { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    return tbl + tofu * 12
+}
+
+fn arf_sign8(u64 b) -> i64 {
+    if (b & 128) != 0 { return b | 0xFFFFFFFFFFFFFF00 }
+    return b
+}
+
+@export
+fn kr_fb_measure_text(u64 blob, u64 txt, u64 scale_q8) -> u64 {
+    if blob == 0 || txt == 0 { return 0 }
+    u64 w_q8 = 0
+    u64 i = 0
+    while i < 512 {
+        u64 b0 = load8(txt + i)
+        if b0 == 0 { break }
+        u64 cp = b0
+        if b0 < 0x80 {
+            i = i + 1
+        } else if (b0 & 0xE0) == 0xC0 {
+            u64 b1 = load8(txt + i + 1)
+            cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            i = i + 2
+        } else if (b0 & 0xF0) == 0xE0 {
+            u64 b1 = load8(txt + i + 1)
+            u64 b2 = load8(txt + i + 2)
+            cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            i = i + 3
+        } else {
+            cp = 63
+            i = i + 1
+        }
+        u64 rec = arf_find_glyph(blob, cp)
+        u64 adv = load16(rec + 4)
+        w_q8 = w_q8 + adv * scale_q8
+    }
+    return w_q8 >> 8
+}
+
+fn arf_sample2(u64 src, u64 stride, u64 sx, u64 sy) -> u64 {
+    u64 byte = load8(src + sy * stride + (sx >> 2))
+    return (byte >> (6 - 2 * (sx & 3))) & 3
+}
+
+// tx_ptr = i64[9] { fb_w, fb_h, clip_w, clip_h, x, y, scale_q8, rgb, alpha }
+@export
+fn kr_fb_draw_text(u64 fb, u64 tx_ptr, u64 blob, u64 txt) {
+    if blob == 0 || txt == 0 { return }
+    u64 fb_w     = load64(tx_ptr + 0)
+    u64 fb_h     = load64(tx_ptr + 8)
+    u64 clip_w   = load64(tx_ptr + 16)
+    u64 clip_h   = load64(tx_ptr + 24)
+    i64 x        = load64(tx_ptr + 32)
+    i64 y        = load64(tx_ptr + 40)
+    u64 scale_q8 = load64(tx_ptr + 48)
+    u64 rgb      = load64(tx_ptr + 56)
+    u64 alpha    = load64(tx_ptr + 64)
+
+    if alpha == 0 || scale_q8 == 0 { return }
+    u64 count = load16(blob + 12)
+    u64 bmp_base = blob + 16 + count * 12
+    u64 r = (rgb >> 16) & 255
+    u64 g = (rgb >> 8) & 255
+    u64 b = rgb & 255
+
+    i64 pen_q8 = x * 256
+    u64 inv_scale = 65536 / scale_q8
+
+    u64 i = 0
+    while i < 512 {
+        u64 b0 = load8(txt + i)
+        if b0 == 0 { break }
+        u64 cp = b0
+        if b0 < 0x80 {
+            i = i + 1
+        } else if (b0 & 0xE0) == 0xC0 {
+            u64 b1 = load8(txt + i + 1)
+            cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            i = i + 2
+        } else if (b0 & 0xF0) == 0xE0 {
+            u64 b1 = load8(txt + i + 1)
+            u64 b2 = load8(txt + i + 2)
+            cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            i = i + 3
+        } else {
+            cp = 63
+            i = i + 1
+        }
+
+        u64 rec = arf_find_glyph(blob, cp)
+        u64 adv = load16(rec + 4)
+        i64 lb  = arf_sign8(load8(rec + 6))
+        i64 top = arf_sign8(load8(rec + 7))
+        u64 gw  = load8(rec + 8)
+        u64 gh  = load8(rec + 9)
+        u64 off = load16(rec + 10) * 4
+
+        if gw > 0 && gh > 0 {
+            i64 gx0 = fb_sar(pen_q8 + lb * scale_q8, 8)
+            i64 gy0 = y - fb_sar(top * scale_q8, 8)
+            u64 dw = (gw * scale_q8 + 128) >> 8
+            u64 dh = (gh * scale_q8 + 128) >> 8
+            u64 stride = (gw + 3) >> 2
+            u64 src = bmp_base + off
+
+            if scale_q8 == 256 {
+                // Exact 1:1 native pixel blitter (zero resampling blur)
+                u64 dy = 0
+                while dy < gh {
+                    i64 py = gy0 + dy
+                    if py >= 0 && py < clip_h && py < fb_h {
+                        u64 srow = src + dy * stride
+                        u64 frow = py * fb_w
+                        u64 dx = 0
+                        while dx < gw {
+                            i64 px = gx0 + dx
+                            if px >= 0 && px < clip_w && px < fb_w {
+                                u64 byte = load8(srow + (dx >> 2))
+                                u64 val = (byte >> (6 - 2 * (dx & 3))) & 3
+                                if val != 0 {
+                                    u64 ga = (val * 85 * alpha) >> 8
+                                    fb_blend_px(fb, frow + px, r, g, b, ga)
+                                }
+                            }
+                            dx = dx + 1
+                        }
+                    }
+                    dy = dy + 1
+                }
+            } else {
+                // Bilinear 2x2 filtered resampling (eliminates scaling shimmer & stair-stepping)
+                u64 dy = 0
+                while dy < dh {
+                    i64 py = gy0 + dy
+                    if py >= 0 && py < clip_h && py < fb_h {
+                        u64 sy_q8 = dy * inv_scale
+                        u64 sy0 = sy_q8 >> 8
+                        u64 fy  = sy_q8 & 255
+                        if sy0 >= gh { sy0 = gh - 1; fy = 0 }
+                        u64 sy1 = sy0 + 1
+                        if sy1 >= gh { sy1 = gh - 1 }
+                        u64 ify = 256 - fy
+                        u64 frow = py * fb_w
+                        u64 dx = 0
+                        while dx < dw {
+                            i64 px = gx0 + dx
+                            if px >= 0 && px < clip_w && px < fb_w {
+                                u64 sx_q8 = dx * inv_scale
+                                u64 sx0 = sx_q8 >> 8
+                                u64 fx  = sx_q8 & 255
+                                if sx0 >= gw { sx0 = gw - 1; fx = 0 }
+                                u64 sx1 = sx0 + 1
+                                if sx1 >= gw { sx1 = gw - 1 }
+                                u64 ifx = 256 - fx
+
+                                u64 v00 = arf_sample2(src, stride, sx0, sy0)
+                                u64 v10 = arf_sample2(src, stride, sx1, sy0)
+                                u64 v01 = arf_sample2(src, stride, sx0, sy1)
+                                u64 v11 = arf_sample2(src, stride, sx1, sy1)
+                                if (v00 | v10 | v01 | v11) != 0 {
+                                    u64 cov = ((v00 * ifx * ify + v10 * fx * ify + v01 * ifx * fy + v11 * fx * fy) * 85) >> 16
+                                    if cov > 0 {
+                                        u64 ga = (cov * alpha) >> 8
+                                        fb_blend_px(fb, frow + px, r, g, b, ga)
+                                    }
+                                }
+                            }
+                            dx = dx + 1
+                        }
+                    }
+                    dy = dy + 1
+                }
+            }
+        }
+        pen_q8 = pen_q8 + adv * scale_q8
+    }
+}

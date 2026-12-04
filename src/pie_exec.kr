@@ -1,0 +1,215 @@
+// src/pie_exec.kr -- Pure-KernRift ARM64 PIE ELF Sandbox Runner
+//
+// Runs both the bundled `krc_arm64.elf` compiler AND compiled user binaries
+// inside a fork()'d child with piped stdout/stderr, alarm() timeout, and
+// anonymous mmap(RW) -> I-cache flush -> mprotect(RX) execution.
+// 100% SELinux-compliant on Android 5.1 through Android 17 (zero execve on app_data_file).
+
+fn a64_dc_cvau(u64 addr) {
+    asm("0xD50B7B20") // dc cvau, x0
+}
+
+fn a64_ic_ivau(u64 addr) {
+    asm("0xD50B7520") // ic ivau, x0
+}
+
+fn a64_dsb_ish() {
+    asm("0xD5033B9F") // dsb ish
+}
+
+fn a64_isb() {
+    asm("0xD5033FDF") // isb
+}
+
+fn a64_jump_with_stack(u64 new_sp, u64 entry) {
+    asm("0x9100001F") // mov sp, x0
+    asm("0xD61F0020") // br x1
+}
+
+fn pie_flush_icache(u64 start, u64 len) {
+    u64 p = start & (0 - 64)
+    u64 end = start + len
+    while p < end {
+        a64_dc_cvau(p)
+        p = p + 64
+    }
+    a64_dsb_ish()
+    p = start & (0 - 64)
+    while p < end {
+        a64_ic_ivau(p)
+        p = p + 64
+    }
+    a64_dsb_ish()
+    a64_isb()
+}
+
+fn pie_align_up(u64 v, u64 a) -> u64 {
+    return (v + a - 1) & (0 - a)
+}
+
+fn pie_align_down(u64 v, u64 a) -> u64 {
+    return v & (0 - a)
+}
+
+// Child-side ELF loader: maps PT_LOAD segments, flushes icache, jumps to e_entry.
+// Never returns; calls _exit() on error or user's _start calls exit_group().
+fn pie_exec_in_child(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs) {
+    if elf_buf == 0 || elf_len < 64 { _exit(126) }
+    // Verify ELF64 AArch64 magic
+    if load8(elf_buf + 0) != 0x7F || load8(elf_buf + 1) != 69 ||
+       load8(elf_buf + 2) != 76   || load8(elf_buf + 3) != 70 {
+        _exit(126)
+    }
+    u64 e_entry     = load64(elf_buf + 24)
+    u64 e_phoff     = load64(elf_buf + 32)
+    u64 e_phentsize = load16(elf_buf + 54)
+    u64 e_phnum     = load16(elf_buf + 56)
+    if e_phoff == 0 || e_phnum == 0 || e_phentsize < 56 { _exit(126) }
+
+    // Pass 1: find total virtual address span across all PT_LOAD segments
+    u64 max_end = 0
+    u64 i = 0
+    while i < e_phnum {
+        u64 ph = elf_buf + e_phoff + i * e_phentsize
+        u64 p_type = load32(ph + 0)
+        if p_type == 1 {
+            u64 p_vaddr = load64(ph + 16)
+            u64 p_memsz = load64(ph + 40)
+            u64 seg_end = p_vaddr + p_memsz
+            if seg_end > max_end { max_end = seg_end }
+        }
+        i = i + 1
+    }
+    if max_end == 0 { _exit(126) }
+    u64 total_span = pie_align_up(max_end, 65536)
+
+    // Reserve & map entire PIE image RW
+    i64 base_i = mmap(0, total_span, 3, 0x22, 0 - 1, 0) // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON
+    if base_i < 0 { _exit(126) }
+    u64 base = base_i
+
+    // Pass 2: copy PT_LOAD file contents (anonymous mmap is already zeroed for .bss)
+    i = 0
+    while i < e_phnum {
+        u64 ph = elf_buf + e_phoff + i * e_phentsize
+        if load32(ph + 0) == 1 {
+            u64 p_offset = load64(ph + 8)
+            u64 p_vaddr  = load64(ph + 16)
+            u64 p_filesz = load64(ph + 32)
+            if p_filesz > 0 && p_offset + p_filesz <= elf_len {
+                memcpy(base + p_vaddr, elf_buf + p_offset, p_filesz)
+            }
+        }
+        i = i + 1
+    }
+
+    // Pass 3: flush ARM64 icache & flip PF_X segments to PROT_READ|PROT_EXEC
+    i = 0
+    while i < e_phnum {
+        u64 ph = elf_buf + e_phoff + i * e_phentsize
+        if load32(ph + 0) == 1 {
+            u64 p_flags = load32(ph + 4)
+            u64 p_vaddr = load64(ph + 16)
+            u64 p_memsz = load64(ph + 40)
+            if (p_flags & 1) != 0 && p_memsz > 0 {
+                u64 s0 = pie_align_down(base + p_vaddr, 4096)
+                u64 s1 = pie_align_up(base + p_vaddr + p_memsz, 4096)
+                pie_flush_icache(s0, s1 - s0)
+                if mprotect(s0, s1 - s0, 5) != 0 { // PROT_READ|PROT_EXEC
+                    _exit(125)
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Allocate a clean 2 MiB stack for the child (krc needs ~256 KiB stack)
+    u64 stk_sz = 2 * 1024 * 1024
+    i64 stk_i = mmap(0, stk_sz, 3, 0x22, 0 - 1, 0)
+    if stk_i < 0 { _exit(126) }
+    u64 stk_top = stk_i + stk_sz - 1024
+
+    // Linux/Android AArch64 _start stack layout:
+    //   [sp + 0]         = argc
+    //   [sp + 8]         = argv[0]
+    //   ...
+    //   [sp + 8*argc]    = argv[argc-1]
+    //   [sp + 8*(argc+1)]= 0 (argv terminator)
+    //   [sp + 8*(argc+2)]= 0 (envp terminator)
+    u64 nwords = argc + 4
+    u64 sp_new = (stk_top - nwords * 8) & (0 - 16)
+    store64(sp_new + 0, argc)
+    u64 ai = 0
+    while ai < argc {
+        store64(sp_new + 8 + ai * 8, load64(argv_ptrs + ai * 8))
+        ai = ai + 1
+    }
+    store64(sp_new + 8 + argc * 8, 0)
+    store64(sp_new + 16 + argc * 8, 0)
+
+    a64_jump_with_stack(sp_new, base + e_entry)
+    _exit(124)
+}
+
+// Run a PIE ELF binary in a forked sandbox, capturing combined stdout+stderr.
+// Writes exit code (0..255, or 128+sig on signal) to *out_exit_box.
+// Returns number of output bytes written to out_buf (always null-terminated).
+fn kr_run_pie_elf(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
+                  u64 out_buf, u64 out_cap, u64 timeout_sec, u64 out_exit_box) -> u64 {
+    store64(out_exit_box, 127)
+    if out_buf != 0 && out_cap > 0 { store8(out_buf, 0) }
+    if elf_buf == 0 || elf_len < 64 { return 0 }
+
+    u32[2] pfd
+    store32(pfd + 0, 0)
+    store32(pfd + 4, 0)
+    if pipe(pfd) != 0 { return 0 }
+    i64 pr = load32(pfd + 0)
+    i64 pw = load32(pfd + 4)
+
+    i64 pid = fork()
+    if pid < 0 {
+        close(pr)
+        close(pw)
+        return 0
+    }
+    if pid == 0 {
+        // Child process
+        dup2(pw, 1)
+        dup2(pw, 2)
+        close(pr)
+        close(pw)
+        if timeout_sec > 0 { alarm(timeout_sec) }
+        pie_exec_in_child(elf_buf, elf_len, argc, argv_ptrs)
+        _exit(126)
+    }
+
+    // Parent process: close write end, drain read end
+    close(pw)
+    u64 got = 0
+    u8[512] tmp
+    while 1 == 1 {
+        i64 n = read(pr, tmp, 512)
+        if n <= 0 { break }
+        if out_buf != 0 && got + 1 < out_cap {
+            u64 take = n
+            if got + take >= out_cap { take = out_cap - 1 - got }
+            memcpy(out_buf + got, tmp, take)
+            got = got + take
+        }
+    }
+    close(pr)
+    if out_buf != 0 && out_cap > 0 { store8(out_buf + got, 0) }
+
+    u32[2] wst
+    store32(wst, 0)
+    waitpid(pid, wst, 0)
+    u64 ws = load32(wst)
+    u64 sig = ws & 0x7F
+    if sig != 0 {
+        store64(out_exit_box, 128 + sig)
+    } else {
+        store64(out_exit_box, (ws >> 8) & 0xFF)
+    }
+    return got
+}

@@ -1,0 +1,299 @@
+// src/main_macos.kr -- Pure-KernRift macOS Apple Silicon (ARM64) GUI IDE Shell
+//
+// Zero Objective-C, zero Xcode, zero clang, zero codesign:
+//   - Compiled directly by `krc --arch=arm64 --target=macos` with built-in
+//     LC_DYLD_CHAINED_FIXUPS (dlopen/dlsym from libSystem.B.dylib) and
+//     LC_CODE_SIGNATURE (Apple Silicon ad-hoc SHA-256 SuperBlob)
+//   - Dynamically loads Cocoa + CoreGraphics via dlopen/dlsym + objc_msgSend
+//   - Presents ide_core_render() 32-bit RGB framebuffer via CALayer.setContents(CGImageRef)
+//   - Non-blocking NSEvent polling for keyboard, mouse, drag selection, and scroll wheel
+//   - Native macOS NSPasteboard clipboard + POSIX project file I/O
+
+import "fb_renderer.kr"
+import "font_data_16.kr"
+import "font_data_24.kr"
+import "ide_core.kr"
+
+extern fn dlopen(u64 path, u64 mode) -> u64
+extern fn dlsym(u64 handle, u64 sym) -> u64
+extern fn open(u64 path, u64 flags, u64 mode) -> i64
+extern fn read(i64 fd, u64 buf, u64 count) -> i64
+extern fn write(i64 fd, u64 buf, u64 count) -> i64
+extern fn close(i64 fd) -> i64
+extern fn mkdir(u64 path, u64 mode) -> i64
+extern fn unlink(u64 path) -> i64
+extern fn rename(u64 oldp, u64 newp) -> i64
+extern fn usleep(u64 usec) -> i64
+extern fn opendir(u64 path) -> u64
+extern fn readdir(u64 dirp) -> u64
+extern fn closedir(u64 dirp) -> i64
+
+// ---- macOS Runtime Function Pointers (resolved via dlsym) ----
+static u64 p_objc_getClass  = 0
+static u64 p_sel_reg        = 0
+static u64 p_objc_msgSend   = 0
+static u64 p_cg_cs_rgb      = 0
+static u64 p_cg_bmp_ctx     = 0
+static u64 p_cg_bmp_img     = 0
+static u64 p_cg_img_rel     = 0
+static u64 p_cg_ctx_rel     = 0
+static u64 p_cg_cs_rel      = 0
+
+static u64 g_mac_proj_dir   = 0
+static u64 g_mac_running    = 1
+
+fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
+fn ide_now_ms() -> u64 { return time_ns() / 1000000 }
+
+fn mac_cls(u64 name) -> u64 { return call_ptr(p_objc_getClass, name) }
+fn mac_sel(u64 name) -> u64 { return call_ptr(p_sel_reg, name) }
+
+fn mac_nsstr(u64 cstr) -> u64 {
+    return call_ptr(p_objc_msgSend, mac_cls("NSString"), mac_sel("stringWithUTF8String:"), cstr)
+}
+
+// ---- Project File I/O (macOS BSD dirent: d_namlen at +6, d_name at +21 on 64-bit Darwin) ----
+
+fn mac_join_path(u64 dst, u64 dir, u64 rel) {
+    u64 p = ic_strcpy(dst, dir, 300)
+    p = ic_strcat(dst, p, "/", 305)
+    ic_strcat(dst, p, rel, 500)
+}
+
+fn mac_scan_project() {
+    ide_proj_clear()
+    u64 dp = opendir(g_mac_proj_dir)
+    if dp == 0 { return }
+    while 1 == 1 {
+        u64 ent = readdir(dp)
+        if ent == 0 { break }
+        // Darwin 64-bit struct dirent: d_ino(8), d_seekoff(8), d_reclen(2), d_namlen(2), d_type(1), d_name(21)
+        u64 nm = ent + 21
+        u64 nl = ic_strlen(nm)
+        if nl > 3 && load8(nm + nl - 3) == 46 && load8(nm + nl - 2) == 107 && load8(nm + nl - 1) == 114 {
+            ide_proj_add(nm)
+        }
+    }
+    closedir(dp)
+}
+
+fn mac_save_all_tabs() {
+    mkdir(g_mac_proj_dir, 0x1ED)
+    u8[512] path
+    u64 i = 0
+    while i < ide_tab_count() {
+        mac_join_path(path, g_mac_proj_dir, tab_fname(i))
+        // Darwin O_WRONLY|O_CREAT|O_TRUNC = 0x0601
+        i64 fd = open(path, 0x0601, 0x1A4)
+        if fd >= 0 {
+            write(fd, tab_buf(i), tab_len(i))
+            close(fd)
+            tab_set_dirty(i, 0)
+        }
+        i = i + 1
+    }
+    ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150)
+    mac_scan_project()
+}
+
+fn mac_open_disk_file(u64 fname) {
+    u8[512] path
+    mac_join_path(path, g_mac_proj_dir, fname)
+    i64 fd = open(path, 0, 0)
+    if fd < 0 { return }
+    u64 tmp = alloc(65536)
+    if tmp != 0 {
+        i64 n = read(fd, tmp, 65535)
+        if n >= 0 {
+            store8(tmp + n, 0)
+            ide_tab_load_bytes(fname, tmp, n)
+        }
+        dealloc(tmp)
+    }
+    close(fd)
+}
+
+// ---- macOS NSPasteboard Clipboard ----
+
+fn mac_clip_copy() {
+    if g_clip_len == 0 { return }
+    store8(g_clip_buf + g_clip_len, 0)
+    u64 pb = call_ptr(p_objc_msgSend, mac_cls("NSPasteboard"), mac_sel("generalPasteboard"))
+    if pb == 0 { return }
+    call_ptr(p_objc_msgSend, pb, mac_sel("clearContents"))
+    u64 ns = mac_nsstr(g_clip_buf)
+    u64 ty = mac_nsstr("public.utf8-plain-text")
+    call_ptr(p_objc_msgSend, pb, mac_sel("setString:forType:"), ns, ty)
+}
+
+fn mac_clip_paste() {
+    u64 pb = call_ptr(p_objc_msgSend, mac_cls("NSPasteboard"), mac_sel("generalPasteboard"))
+    if pb != 0 {
+        u64 ty = mac_nsstr("public.utf8-plain-text")
+        u64 ns = call_ptr(p_objc_msgSend, pb, mac_sel("stringForType:"), ty)
+        if ns != 0 {
+            u64 utf = call_ptr(p_objc_msgSend, ns, mac_sel("UTF8String"))
+            if utf != 0 {
+                u64 ul = ic_strlen(utf)
+                if ul > 32000 { ul = 32000 }
+                ic_memcpy(g_clip_buf, utf, ul)
+                store8(g_clip_buf + ul, 0)
+                g_clip_len = ul
+            }
+        }
+    }
+    ide_paste_now()
+}
+
+// ---- Entrypoint ----
+
+fn main() -> i64 {
+    // 1. Dynamically load Cocoa, CoreGraphics, and libobjc
+    u64 h_objc  = dlopen("/usr/lib/libobjc.A.dylib", 2)
+    u64 h_cocoa = dlopen("/System/Library/Frameworks/Cocoa.framework/Cocoa", 2)
+    u64 h_cg    = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 2)
+    if h_objc == 0 || h_cocoa == 0 || h_cg == 0 {
+        println_str("Kyrbis macOS: failed to dlopen Cocoa/CoreGraphics/libobjc")
+        return 1
+    }
+
+    p_objc_getClass = dlsym(h_objc, "objc_getClass")
+    p_sel_reg       = dlsym(h_objc, "sel_registerName")
+    p_objc_msgSend  = dlsym(h_objc, "objc_msgSend")
+    p_cg_cs_rgb     = dlsym(h_cg, "CGColorSpaceCreateDeviceRGB")
+    p_cg_bmp_ctx    = dlsym(h_cg, "CGBitmapContextCreate")
+    p_cg_bmp_img    = dlsym(h_cg, "CGBitmapContextCreateImage")
+    p_cg_img_rel    = dlsym(h_cg, "CGImageRelease")
+    p_cg_ctx_rel    = dlsym(h_cg, "CGContextRelease")
+    p_cg_cs_rel     = dlsym(h_cg, "CGColorSpaceRelease")
+
+    g_mac_proj_dir = alloc(256)
+    ic_strcpy(g_mac_proj_dir, "./workspace", 250)
+    mkdir(g_mac_proj_dir, 0x1ED)
+
+    ide_core_init(0)
+    mac_scan_project()
+
+    // 2. Initialize NSApplication
+    u64 app = call_ptr(p_objc_msgSend, mac_cls("NSApplication"), mac_sel("sharedApplication"))
+    call_ptr(p_objc_msgSend, app, mac_sel("setActivationPolicy:"), 0)
+    call_ptr(p_objc_msgSend, app, mac_sel("finishLaunching"))
+
+    // 3. Create NSWindow (1280x800, Titled|Closable|Miniaturizable|Resizable = 15, Buffered = 2)
+    u64 win_w = 1280
+    u64 win_h = 800
+    u64 win = call_ptr(p_objc_msgSend, mac_cls("NSWindow"), mac_sel("alloc"))
+    f64 rx = 100.0; f64 ry = 100.0; f64 rw = 1280.0; f64 rh = 800.0
+    win = call_ptr(p_objc_msgSend, win, mac_sel("initWithContentRect:styleMask:backing:defer:"), rx, ry, rw, rh, 15, 2, 0)
+    call_ptr(p_objc_msgSend, win, mac_sel("setTitle:"), mac_nsstr("Kyrbis"))
+    call_ptr(p_objc_msgSend, win, mac_sel("center"))
+    call_ptr(p_objc_msgSend, win, mac_sel("makeKeyAndOrderFront:"), 0)
+    call_ptr(p_objc_msgSend, app, mac_sel("activateIgnoringOtherApps:"), 1)
+
+    // 4. Enable CALayer backing on contentView for zero-subclass CGImage framebuffer blitting
+    u64 view = call_ptr(p_objc_msgSend, win, mac_sel("contentView"))
+    call_ptr(p_objc_msgSend, view, mac_sel("setWantsLayer:"), 1)
+    u64 layer = call_ptr(p_objc_msgSend, view, mac_sel("layer"))
+
+    u64 cs = call_ptr(p_cg_cs_rgb)
+    u64 fb = alloc(win_w * win_h * 4)
+    u64 mode_def = mac_nsstr("kCFRunLoopDefaultMode")
+    u64 past = call_ptr(p_objc_msgSend, mac_cls("NSDate"), mac_sel("distantPast"))
+
+    u64 sel_next = mac_sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    u64 sel_send = mac_sel("sendEvent:")
+    u64 sel_type = mac_sel("type")
+    u64 sel_mods = mac_sel("modifierFlags")
+    u64 sel_keyc = mac_sel("keyCode")
+    u64 sel_chrs = mac_sel("characters")
+    u64 sel_utf8 = mac_sel("UTF8String")
+    u64 sel_vis  = mac_sel("isVisible")
+    u64 sel_setc = mac_sel("setContents:")
+
+    // 5. Main Event + Render Loop
+    while g_mac_running != 0 {
+        if call_ptr(p_objc_msgSend, win, sel_vis) == 0 { break }
+
+        while 1 == 1 {
+            u64 ev = call_ptr(p_objc_msgSend, app, sel_next, 0xFFFFFFFFFFFFFFFF, past, mode_def, 1)
+            if ev == 0 { break }
+            u64 etype = call_ptr(p_objc_msgSend, ev, sel_type)
+            if etype == 10 {
+                // NSEventTypeKeyDown (10)
+                u64 mods = call_ptr(p_objc_msgSend, ev, sel_mods)
+                u64 ctrl = 0
+                if (mods & 0x140000) != 0 { ctrl = 1 } // Cmd (0x100000) or Ctrl (0x40000)
+                u64 shift = 0
+                if (mods & 0x20000) != 0 { shift = 1 }
+                u64 kc = call_ptr(p_objc_msgSend, ev, sel_keyc)
+                if kc == 51      { ide_core_key(8, ctrl) }
+                else if kc == 36 { ide_core_key(10, ctrl) }
+                else if kc == 48 { ide_core_key(9, ctrl) }
+                else if kc == 53 { ide_core_key(27, 0) }
+                else if kc == 117 { ide_core_key(127, 0) }
+                else if kc == 126 { ide_core_key_ex(256, 0, shift) }
+                else if kc == 125 { ide_core_key_ex(257, 0, shift) }
+                else if kc == 123 { ide_core_key_ex(258, 0, shift) }
+                else if kc == 124 { ide_core_key_ex(259, 0, shift) }
+                else if kc == 115 { ide_core_key_ex(260, 0, shift) }
+                else if kc == 119 { ide_core_key_ex(261, 0, shift) }
+                else if kc == 120 { ide_core_key(262, 0) }
+                else if kc == 111 { ide_core_key(263, 0) }
+                else {
+                    u64 cs_ev = call_ptr(p_objc_msgSend, ev, sel_chrs)
+                    if cs_ev != 0 {
+                        u64 utf = call_ptr(p_objc_msgSend, cs_ev, sel_utf8)
+                        if utf != 0 {
+                            u64 ch = load8(utf)
+                            if ch >= 32 && ch <= 126 { ide_core_key_ex(ch, ctrl, shift) }
+                        }
+                    }
+                }
+            } else {
+                call_ptr(p_objc_msgSend, app, sel_send, ev)
+            }
+        }
+
+        u64 act = g_act_flags
+        g_act_flags = 0
+        if (act & 2)   != 0 { mac_save_all_tabs() }
+        if (act & 16)  != 0 { mac_scan_project() }
+        if (act & 8)   != 0 {
+            mac_open_disk_file(g_req_open_fname)
+            if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+        }
+        if (act & 32)  != 0 {
+            u8[512] p1; u8[512] p2
+            mac_join_path(p1, g_mac_proj_dir, g_req_old_fname)
+            mac_join_path(p2, g_mac_proj_dir, g_req_new_fname)
+            rename(p1, p2)
+            mac_save_all_tabs()
+        }
+        if (act & 64)  != 0 {
+            u8[512] p1
+            mac_join_path(p1, g_mac_proj_dir, g_req_del_fname)
+            unlink(p1)
+            mac_scan_project()
+        }
+        if (act & 256) != 0 { mac_clip_copy() }
+        if (act & 512) != 0 { mac_clip_paste() }
+
+        ide_core_render(fb, win_w, win_h)
+
+        // Present 32-bit RGB framebuffer to CALayer via CGBitmapContextCreateImage
+        u64 ctx = call_ptr(p_cg_bmp_ctx, fb, win_w, win_h, 8, win_w * 4, cs, 0x2006)
+        if ctx != 0 {
+            u64 img = call_ptr(p_cg_bmp_img, ctx)
+            if img != 0 {
+                call_ptr(p_objc_msgSend, layer, sel_setc, img)
+                call_ptr(p_cg_img_rel, img)
+            }
+            call_ptr(p_cg_ctx_rel, ctx)
+        }
+        usleep(16000)
+    }
+
+    call_ptr(p_cg_cs_rel, cs)
+    dealloc(fb)
+    return 0
+}

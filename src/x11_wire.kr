@@ -1,0 +1,796 @@
+// src/x11_wire.kr -- Pure KernRift Raw X11 Wire Protocol Client
+// Zero libX11, zero libGL, zero libc: speaks X11 protocol v11.0 directly over
+// /tmp/.X11-unix/X<N> using Linux syscalls (`syscall_raw`), with MIT-MAGIC-COOKIE-1
+// .Xauthority parsing, CreateWindow, CreateGC, WM_NAME, WM_CLASS, WM_DELETE_WINDOW,
+// MapWindow, chunked ZPixmap PutImage, and KeyPress/ButtonPress/Configure/Close events.
+// Strict W^X (zero writable statics): all state in caller-owned 16 KiB `xw` buffer.
+//
+// Workspace Layout (`xw`: 16384 bytes):
+//   0x0000: fd (i64)
+//   0x0008: root_win (u64)
+//   0x0010: root_visual (u64)
+//   0x0018: root_depth (u64)
+//   0x0020: rid_base (u64)
+//   0x0028: win_id (u64)
+//   0x0030: gc_id (u64)
+//   0x0038: atom_wm_protocols (u64)
+//   0x0040: atom_wm_delete (u64)
+//   0x0048: min_keycode (u64)
+//   0x0050: max_keycode (u64)
+//   0x0058: pix_id (u64)
+//   0x0060: pix_w (u64)
+//   0x0068: pix_h (u64)
+//   0x0080: sockaddr_un (112 B)
+//   0x0100: tx_buf (4096 B)
+//   0x1100: rx_buf (4096 B)
+//   0x2100: keymap_u32[256] (1024 B: primary keysym per keycode 0..255)
+//   0x2500: pollfd (16 B)
+
+fn xw_sys_read(i64 fd, u64 buf, u64 n) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(63, fd, buf, n, 0, 0, 0) }
+    return syscall_raw(0, fd, buf, n, 0, 0, 0)
+}
+fn xw_sys_write(i64 fd, u64 buf, u64 n) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(64, fd, buf, n, 0, 0, 0) }
+    return syscall_raw(1, fd, buf, n, 0, 0, 0)
+}
+fn xw_sys_open_rd(u64 path) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(56, 0 - 100, path, 0, 0, 0, 0) }
+    return syscall_raw(2, path, 0, 0, 0, 0, 0)
+}
+fn xw_sys_close(i64 fd) {
+    if get_arch_id() == 2 { syscall_raw(57, fd, 0, 0, 0, 0, 0); return }
+    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+}
+fn xw_sys_socket() -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(198, 1, 1, 0, 0, 0, 0) }
+    return syscall_raw(41, 1, 1, 0, 0, 0, 0)
+}
+fn xw_sys_connect(i64 fd, u64 sa, u64 len) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(203, fd, sa, len, 0, 0, 0) }
+    return syscall_raw(42, fd, sa, len, 0, 0, 0)
+}
+fn xw_sys_poll0(u64 pfd) -> i64 {
+    if get_arch_id() == 2 {
+        u64[2] ts
+        store64(ts + 0, 0); store64(ts + 8, 0)
+        return syscall_raw(73, pfd, 1, ts, 0, 8, 0)
+    }
+    return syscall_raw(7, pfd, 1, 0, 0, 0, 0)
+}
+
+fn xw_read_exact(i64 fd, u64 buf, u64 n) -> i64 {
+    u64 done = 0
+    while done < n {
+        i64 r = xw_sys_read(fd, buf + done, n - done)
+        if r <= 0 { return 0 - 1 }
+        done = done + r
+    }
+    return done
+}
+
+fn xw_write_exact(i64 fd, u64 buf, u64 n) -> i64 {
+    u64 done = 0
+    while done < n {
+        i64 w = xw_sys_write(fd, buf + done, n - done)
+        if w <= 0 { return 0 - 1 }
+        done = done + w
+    }
+    return done
+}
+
+fn xw_be16(u64 p) -> u64 { return (load8(p) << 8) | load8(p + 1) }
+
+fn xw_pad4(u64 n) -> u64 { return (n + 3) & (0 - 4) }
+
+// Read MIT-MAGIC-COOKIE-1 from xauth file into tx+12 (name) and tx+12+pad(nlen) (data)
+// Returns (name_len << 32) | data_len, or 0 if unavailable
+fn xw_load_xauth(u64 xw, u64 xauth_path, u64 out_name, u64 out_data) -> u64 {
+    if xauth_path == 0 || load8(xauth_path) == 0 { return 0 }
+    // open(path, O_RDONLY=0, 0)
+    i64 afd = xw_sys_open_rd(xauth_path)
+    if afd < 0 { return 0 }
+    u64 rx = xw + 0x1100
+    i64 n = xw_sys_read(afd, rx, 2048)
+    xw_sys_close(afd)
+    if n < 12 { return 0 }
+
+    u64 p = 0
+    while p + 10 < n {
+        // u16 family, u16 addr_len, addr, u16 num_len, num, u16 name_len, name, u16 data_len, data
+        p = p + 2
+        u64 alen = xw_be16(rx + p); p = p + 2 + alen
+        if p + 2 > n { break }
+        u64 nlen = xw_be16(rx + p); p = p + 2 + nlen
+        if p + 2 > n { break }
+        u64 namelen = xw_be16(rx + p); p = p + 2
+        if p + namelen + 2 > n { break }
+        u64 name_ptr = rx + p; p = p + namelen
+        u64 datalen = xw_be16(rx + p); p = p + 2
+        if p + datalen > n { break }
+        u64 data_ptr = rx + p; p = p + datalen
+
+        // Use first valid MIT-MAGIC-COOKIE-1 (or any auth entry with len <= 64)
+        if namelen > 0 && namelen <= 64 && datalen > 0 && datalen <= 64 {
+            u64 i = 0
+            while i < namelen { store8(out_name + i, load8(name_ptr + i)); i = i + 1 }
+            i = 0
+            while i < datalen { store8(out_data + i, load8(data_ptr + i)); i = i + 1 }
+            return (namelen << 32) | datalen
+        }
+    }
+    return 0
+}
+
+// Intern an X11 atom synchronously (opcode 16)
+fn xw_intern_atom(u64 xw, u64 name_ptr, u64 name_len) -> u64 {
+    i64 fd = load64(xw + 0x00)
+    u64 tx = xw + 0x0100
+    u64 padded = xw_pad4(name_len)
+    u64 req_len = (8 + padded) >> 2
+    store8(tx + 0, 16) // InternAtom
+    store8(tx + 1, 0)  // only_if_exists = 0
+    store16(tx + 2, req_len)
+    store16(tx + 4, name_len)
+    store16(tx + 6, 0)
+    u64 i = 0
+    while i < padded {
+        if i < name_len { store8(tx + 8 + i, load8(name_ptr + i)) } else { store8(tx + 8 + i, 0) }
+        i = i + 1
+    }
+    if xw_write_exact(fd, tx, 8 + padded) < 0 { return 0 }
+
+    // Read 32-byte replies/events until reply (type == 1)
+    u64 rx = xw + 0x1100
+    u64 tries = 0
+    while tries < 32 {
+        if xw_read_exact(fd, rx, 32) < 0 { return 0 }
+        u64 rtype = load8(rx)
+        if rtype == 1 {
+            u64 extra = load32(rx + 4) * 4
+            if extra > 0 && extra <= 3000 { xw_read_exact(fd, rx + 32, extra) }
+            return load32(rx + 8)
+        }
+        tries = tries + 1
+    }
+    return 0
+}
+
+// ChangeProperty (opcode 18): format=8 or 32
+fn xw_change_prop(u64 xw, u64 prop_atom, u64 type_atom, u64 fmt, u64 data_ptr, u64 nitems) {
+    i64 fd = load64(xw + 0x00)
+    u64 win = load64(xw + 0x28)
+    u64 tx = xw + 0x0100
+    u64 nbytes = nitems * (fmt >> 3)
+    u64 padded = xw_pad4(nbytes)
+    store8(tx + 0, 18) // ChangeProperty
+    store8(tx + 1, 0)  // Replace
+    store16(tx + 2, (24 + padded) >> 2)
+    store32(tx + 4, win)
+    store32(tx + 8, prop_atom)
+    store32(tx + 12, type_atom)
+    store8(tx + 16, fmt)
+    store8(tx + 17, 0); store16(tx + 18, 0)
+    store32(tx + 20, nitems)
+    u64 i = 0
+    while i < padded {
+        if i < nbytes { store8(tx + 24 + i, load8(data_ptr + i)) } else { store8(tx + 24 + i, 0) }
+        i = i + 1
+    }
+    xw_write_exact(fd, tx, 24 + padded)
+}
+
+// Fetch primary KeySym per keycode via GetKeyboardMapping (opcode 101)
+fn xw_fetch_keymap(u64 xw) {
+    i64 fd = load64(xw + 0x00)
+    u64 minkc = load64(xw + 0x48)
+    u64 maxkc = load64(xw + 0x50)
+    if maxkc < minkc || maxkc > 255 { return }
+    u64 count = maxkc - minkc + 1
+
+    u64 tx = xw + 0x0100
+    store8(tx + 0, 101) // GetKeyboardMapping
+    store8(tx + 1, 0)
+    store16(tx + 2, 2)
+    store8(tx + 4, minkc)
+    store8(tx + 5, count)
+    store16(tx + 6, 0)
+    if xw_write_exact(fd, tx, 8) < 0 { return }
+
+    u64 rx = xw + 0x1100
+    u64 tries = 0
+    while tries < 32 {
+        if xw_read_exact(fd, rx, 32) < 0 { return }
+        if load8(rx) == 1 {
+            u64 kpk = load8(rx + 1)
+            u64 extra_words = load32(rx + 4)
+            u64 extra_bytes = extra_words * 4
+            u64 km = xw + 0x2100
+            // Stream-read extra_bytes in chunks of kpk*4 bytes per keycode
+            u64 kc_i = 0
+            u64 rem = extra_bytes
+            while rem > 0 {
+                u64 step = kpk * 4
+                if step == 0 || step > 256 { step = rem }
+                if step > rem { step = rem }
+                if step > 2048 { step = 2048 }
+                if xw_read_exact(fd, rx + 32, step) < 0 { return }
+                if kc_i < count && (minkc + kc_i) < 256 && step >= 4 {
+                    store32(km + (minkc + kc_i) * 4, load32(rx + 32))
+                }
+                kc_i = kc_i + 1
+                rem = rem - step
+            }
+            return
+        }
+        tries = tries + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Pure-KernRift X11 Wire API
+// ---------------------------------------------------------------------------
+fn kr_x11_open(u64 xw, u64 display_str, u64 xauth_path, u64 win_w, u64 win_h) -> i64 {
+    store64(xw + 0x00, 0 - 1)
+    // Parse display number from ":0" or ":1"
+    u64 dnum = 0
+    if display_str != 0 {
+        u64 p = 0
+        while p < 32 && load8(display_str + p) != 0 && load8(display_str + p) != 58 { p = p + 1 }
+        if load8(display_str + p) == 58 {
+            p = p + 1
+            while load8(display_str + p) >= 48 && load8(display_str + p) <= 57 {
+                dnum = dnum * 10 + (load8(display_str + p) - 48)
+                p = p + 1
+            }
+        }
+    }
+
+    // socket(AF_UNIX=1, SOCK_STREAM=1, 0)
+    i64 fd = xw_sys_socket()
+    if fd < 0 { return 0 - 1 }
+
+    // Build "/tmp/.X11-unix/X<dnum>" in sockaddr_un at xw + 0x80
+    u64 sa = xw + 0x80
+    u64 z = 0
+    while z < 112 { store8(sa + z, 0); z = z + 1 }
+    store16(sa, 1) // AF_UNIX
+    u64 pfx = "/tmp/.X11-unix/X"
+    u64 i = 0
+    while i < 16 { store8(sa + 2 + i, load8(pfx + i)); i = i + 1 }
+    if dnum >= 10 {
+        store8(sa + 18, 48 + (dnum / 10))
+        store8(sa + 19, 48 + (dnum % 10))
+        store8(sa + 20, 0)
+    } else {
+        store8(sa + 18, 48 + dnum)
+        store8(sa + 19, 0)
+    }
+
+    if xw_sys_connect(fd, sa, 22) < 0 {
+        xw_sys_close(fd)
+        return 0 - 2
+    }
+    store64(xw + 0x00, fd)
+
+    // X11 Connection Setup packet (little-endian 'l' = 0x6C)
+    u64 tx = xw + 0x0100
+    u64 z2 = 0
+    while z2 < 256 { store8(tx + z2, 0); z2 = z2 + 1 }
+    u64 auth_lens = xw_load_xauth(xw, xauth_path, tx + 12, tx + 128)
+    u64 nlen = auth_lens >> 32
+    u64 dlen = auth_lens & 0xFFFFFFFF
+    u64 npad = xw_pad4(nlen)
+    u64 dpad = xw_pad4(dlen)
+
+    store8(tx + 0, 0x6C) // 'l' little-endian
+    store16(tx + 2, 11)  // major 11
+    store16(tx + 4, 0)   // minor 0
+    store16(tx + 6, nlen)
+    store16(tx + 8, dlen)
+    // Move auth data right after padded auth name
+    u64 k = 0
+    while k < dlen { store8(tx + 12 + npad + k, load8(tx + 128 + k)); k = k + 1 }
+    if xw_write_exact(fd, tx, 12 + npad + dpad) < 0 { return 0 - 3 }
+
+    // Read 8-byte setup reply header
+    u64 rx = xw + 0x1100
+    if xw_read_exact(fd, rx, 8) < 0 { return 0 - 4 }
+    if load8(rx) != 1 { return 0 - 5 } // Auth failed / refused
+
+    u64 add_bytes = load16(rx + 6) * 4
+    u64 to_read = add_bytes
+    if to_read > 3800 { to_read = 3800 }
+    if xw_read_exact(fd, rx + 8, to_read) < 0 { return 0 - 6 }
+    // Drain any remainder
+    u64 rem = add_bytes - to_read
+    while rem > 0 {
+        u64 c = rem; if c > 512 { c = 512 }
+        if xw_read_exact(fd, tx, c) < 0 { return 0 - 6 }
+        rem = rem - c
+    }
+
+    // Parse Setup Success fields (offsets relative to rx + 8):
+    // +4: rid_base, +16: vendor_len(u16), +21: num_formats(u8), +26: min_kc(u8), +27: max_kc(u8)
+    u64 rid_base = load32(rx + 8 + 4)
+    u64 vlen     = load16(rx + 8 + 16)
+    u64 nfmts    = load8(rx + 8 + 21)
+    u64 minkc    = load8(rx + 8 + 26)
+    u64 maxkc    = load8(rx + 8 + 27)
+    store64(xw + 0x20, rid_base)
+    store64(xw + 0x48, minkc)
+    store64(xw + 0x50, maxkc)
+
+    // First SCREEN starts at rx + 8 + 32 + pad4(vlen) + nfmts * 8
+    u64 scr = rx + 8 + 32 + xw_pad4(vlen) + nfmts * 8
+    u64 root_win    = load32(scr + 0)
+    u64 root_visual = load32(scr + 32)
+    u64 root_depth  = load8(scr + 38)
+    store64(xw + 0x08, root_win)
+    store64(xw + 0x10, root_visual)
+    store64(xw + 0x18, root_depth)
+
+    u64 win_id = rid_base + 1
+    u64 gc_id  = rid_base + 2
+    store64(xw + 0x28, win_id)
+    store64(xw + 0x30, gc_id)
+    store64(xw + 0x58, 0)
+    store64(xw + 0x60, 0)
+    store64(xw + 0x68, 0)
+
+    // CreateWindow (opcode 1): BackPixmap=None (0) prevents black flash on resize!
+    store8(tx + 0, 1) // CreateWindow
+    store8(tx + 1, root_depth)
+    store16(tx + 2, 10) // 40 bytes = 10 dwords
+    store32(tx + 4, win_id)
+    store32(tx + 8, root_win)
+    store16(tx + 12, 0); store16(tx + 14, 0)
+    store16(tx + 16, win_w); store16(tx + 18, win_h)
+    store16(tx + 20, 0) // border_width
+    store16(tx + 22, 1) // InputOutput
+    store32(tx + 24, root_visual)
+    store32(tx + 28, 0x00000801) // CWBackPixmap (0x1) | CWEventMask (0x800)
+    store32(tx + 32, 0)          // None (no auto-clear flash on resize!)
+    // KeyPress(1) | ButtonPress(4) | ButtonRelease(8) | Button1Motion(0x100) | Exposure(0x8000) | StructureNotify(0x20000)
+    store32(tx + 36, 0x0002810D)
+    if xw_write_exact(fd, tx, 40) < 0 { return 0 - 7 }
+
+    // CreateGC (opcode 55): 20 bytes, GCGraphicsExposures (0x10000) = 0 (no NoExpose spam on CopyArea)
+    store8(tx + 0, 55)
+    store8(tx + 1, 0)
+    store16(tx + 2, 5)
+    store32(tx + 4, gc_id)
+    store32(tx + 8, win_id)
+    store32(tx + 12, 0x00010000)
+    store32(tx + 16, 0)
+    if xw_write_exact(fd, tx, 20) < 0 { return 0 - 8 }
+
+    // Set WM_NAME (atom 39, STRING=31) and WM_CLASS (atom 67, STRING=31)
+    xw_change_prop(xw, 39, 31, 8, "Kyrbis", 6)
+    xw_change_prop(xw, 67, 31, 8, "kyrbis\x00Kyrbis\x00", 14)
+
+    // Set _NET_WM_ICON (32x32 ARGB CARDINAL, zero-copy direct write)
+    u64 a_icon = xw_intern_atom(xw, "_NET_WM_ICON", 12)
+    if a_icon != 0 {
+        store8(tx + 0, 18)     // ChangeProperty
+        store8(tx + 1, 0)      // Replace
+        store16(tx + 2, 1032)  // (24 + 4104) / 4 dwords
+        store32(tx + 4, win_id)
+        store32(tx + 8, a_icon)
+        store32(tx + 12, 6)    // CARDINAL
+        store8(tx + 16, 32)    // 32-bit format
+        store8(tx + 17, 0); store8(tx + 18, 0); store8(tx + 19, 0)
+        store32(tx + 20, 1026) // 2 + 32*32 CARDINALs
+        store32(tx + 24, 32)   // width
+        store32(tx + 28, 32)   // height
+        xw_write_exact(fd, tx, 32)
+        xw_write_exact(fd, kr_icon_32x32_bgra(), 4096)
+    }
+
+    // Intern WM_PROTOCOLS, WM_DELETE_WINDOW, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN
+    u64 a_prot = xw_intern_atom(xw, "WM_PROTOCOLS", 12)
+    u64 a_del  = xw_intern_atom(xw, "WM_DELETE_WINDOW", 16)
+    u64 a_wms  = xw_intern_atom(xw, "_NET_WM_STATE", 13)
+    u64 a_fs   = xw_intern_atom(xw, "_NET_WM_STATE_FULLSCREEN", 24)
+    store64(xw + 0x38, a_prot)
+    store64(xw + 0x40, a_del)
+    store64(xw + 0x70, a_wms)
+    store64(xw + 0x78, a_fs)
+    if a_prot != 0 && a_del != 0 {
+        store32(tx + 512, a_del)
+        xw_change_prop(xw, a_prot, 4, 32, tx + 512, 1) // ATOM = 4
+    }
+
+    // Intern Xdnd v5 atoms for drag-and-drop
+    u64 a_xa = xw_intern_atom(xw, "XdndAware", 9)
+    store64(xw + 0x2510, a_xa)
+    store64(xw + 0x2518, xw_intern_atom(xw, "XdndEnter", 9))
+    store64(xw + 0x2520, xw_intern_atom(xw, "XdndPosition", 12))
+    store64(xw + 0x2528, xw_intern_atom(xw, "XdndStatus", 10))
+    store64(xw + 0x2530, xw_intern_atom(xw, "XdndDrop", 8))
+    store64(xw + 0x2538, xw_intern_atom(xw, "XdndFinished", 12))
+    store64(xw + 0x2540, xw_intern_atom(xw, "XdndSelection", 13))
+    store64(xw + 0x2548, xw_intern_atom(xw, "text/uri-list", 13))
+    store64(xw + 0x2550, xw_intern_atom(xw, "XdndActionCopy", 14))
+    store64(xw + 0x2558, xw_intern_atom(xw, "SPICY_DROP", 10))
+    store64(xw + 0x2560, 0)
+    store64(xw + 0x2600, 0)
+    if a_xa != 0 {
+        store32(tx + 512, 5) // Xdnd version 5
+        xw_change_prop(xw, a_xa, 4, 32, tx + 512, 1) // XA_ATOM = 4
+    }
+
+    // Fetch keyboard mapping for keycode -> keysym lookup
+    xw_fetch_keymap(xw)
+
+    // MapWindow (opcode 8)
+    store8(tx + 0, 8)
+    store8(tx + 1, 0)
+    store16(tx + 2, 2)
+    store32(tx + 4, win_id)
+    if xw_write_exact(fd, tx, 8) < 0 { return 0 - 9 }
+
+    return 0
+}
+
+// Double-buffered Present: upload ZPixmap PutImage strips into offscreen Pixmap,
+// then ONE atomic CopyArea (opcode 62) from Pixmap -> Window (zero tearing/flicker!).
+fn kr_x11_present(u64 xw, u64 fb_ptr, u64 w, u64 h) -> i64 {
+    i64 fd = load64(xw + 0x00)
+    if fd < 0 || w == 0 || h == 0 { return 0 - 1 }
+    u64 win   = load64(xw + 0x28)
+    u64 gc    = load64(xw + 0x30)
+    u64 depth = load64(xw + 0x18)
+    u64 tx    = xw + 0x0100
+
+    // Ensure offscreen back-buffer Pixmap matches current (w, h)
+    u64 pix = load64(xw + 0x58)
+    if pix == 0 || load64(xw + 0x60) != w || load64(xw + 0x68) != h {
+        if pix != 0 {
+            // FreePixmap (opcode 54)
+            store8(tx + 0, 54); store8(tx + 1, 0); store16(tx + 2, 2); store32(tx + 4, pix)
+            xw_write_exact(fd, tx, 8)
+        }
+        pix = load64(xw + 0x20) + 3
+        // CreatePixmap (opcode 53): 16 bytes
+        store8(tx + 0, 53)
+        store8(tx + 1, depth)
+        store16(tx + 2, 4)
+        store32(tx + 4, pix)
+        store32(tx + 8, win)
+        store16(tx + 12, w)
+        store16(tx + 14, h)
+        if xw_write_exact(fd, tx, 16) < 0 { return 0 - 1 }
+        store64(xw + 0x58, pix)
+        store64(xw + 0x60, w)
+        store64(xw + 0x68, h)
+    }
+
+    // Upload strips to offscreen Pixmap (invisible while transferring)
+    u64 row_bytes = w * 4
+    u64 max_rows = 60000 / row_bytes
+    if max_rows == 0 { max_rows = 1 }
+
+    u64 y = 0
+    while y < h {
+        u64 sh = h - y
+        if sh > max_rows { sh = max_rows }
+        u64 data_bytes = sh * row_bytes
+        u64 req_dwords = (24 + data_bytes) >> 2
+
+        store8(tx + 0, 72) // PutImage
+        store8(tx + 1, 2)  // ZPixmap
+        store16(tx + 2, req_dwords)
+        store32(tx + 4, pix) // offscreen back-buffer!
+        store32(tx + 8, gc)
+        store16(tx + 12, w)
+        store16(tx + 14, sh)
+        store16(tx + 16, 0)
+        store16(tx + 18, y)
+        store8(tx + 20, 0)
+        store8(tx + 21, depth)
+        store16(tx + 22, 0)
+
+        if xw_write_exact(fd, tx, 24) < 0 { return 0 - 1 }
+        if xw_write_exact(fd, fb_ptr + y * row_bytes, data_bytes) < 0 { return 0 - 1 }
+        y = y + sh
+    }
+
+    // Atomic CopyArea (opcode 62): Pixmap -> Window in one single X11 command!
+    store8(tx + 0, 62)
+    store8(tx + 1, 0)
+    store16(tx + 2, 7) // 28 bytes
+    store32(tx + 4, pix)
+    store32(tx + 8, win)
+    store32(tx + 12, gc)
+    store16(tx + 16, 0); store16(tx + 18, 0) // src x, y
+    store16(tx + 20, 0); store16(tx + 22, 0) // dst x, y
+    store16(tx + 24, w); store16(tx + 26, h) // w, h
+    if xw_write_exact(fd, tx, 28) < 0 { return 0 - 1 }
+    return 0
+}
+
+fn xw_hex_val(u64 c) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return 0 - 1
+}
+
+fn xw_parse_uri_list(u64 xw, u64 data, u64 len) -> u64 {
+    u64 cnt = 0
+    u64 p = 0
+    while p < len && cnt < 16 {
+        while p < len && (load8(data + p) == 13 || load8(data + p) == 10 || load8(data + p) == 32) { p = p + 1 }
+        if p >= len { break }
+        u64 ls = p
+        while p < len && load8(data + p) != 13 && load8(data + p) != 10 { p = p + 1 }
+        u64 le = p
+        if le - ls > 7 && load8(data + ls) == 102 && load8(data + ls + 1) == 105 && load8(data + ls + 2) == 108 && load8(data + ls + 3) == 101 && load8(data + ls + 4) == 58 && load8(data + ls + 5) == 47 && load8(data + ls + 6) == 47 {
+            u64 s = ls + 7
+            // Skip optional host (e.g., "localhost") until '/'
+            while s < le && load8(data + s) != 47 { s = s + 1 }
+            u64 dst = xw + 0x2608 + cnt * 256
+            u64 d = 0
+            while s < le && d < 254 {
+                u64 ch = load8(data + s)
+                if ch == 37 && s + 2 < le {
+                    i64 hi = xw_hex_val(load8(data + s + 1))
+                    i64 lo = xw_hex_val(load8(data + s + 2))
+                    if hi >= 0 && lo >= 0 {
+                        store8(dst + d, (hi << 4) | lo)
+                        d = d + 1
+                        s = s + 3
+                        continue
+                    }
+                }
+                store8(dst + d, ch)
+                d = d + 1
+                s = s + 1
+            }
+            store8(dst + d, 0)
+            if d > 1 { cnt = cnt + 1 }
+        }
+    }
+    store64(xw + 0x2600, cnt)
+    return cnt
+}
+
+fn xw_xdnd_send_cm(u64 xw, u64 dst_win, u64 msg_type, u64 d0, u64 d1, u64 d2, u64 d3, u64 d4) {
+    i64 fd = load64(xw + 0x00)
+    if fd < 0 || dst_win == 0 || msg_type == 0 { return }
+    u64 tx = xw + 0x100
+    u64 i = 0
+    while i < 44 { store8(tx + i, 0); i = i + 1 }
+    store8(tx + 0, 25)         // SendEvent
+    store8(tx + 1, 0)          // propagate = False
+    store16(tx + 2, 11)        // 44 / 4
+    store32(tx + 4, dst_win)
+    store32(tx + 8, 0)         // event_mask = 0
+    store8(tx + 12, 33)        // ClientMessage
+    store8(tx + 13, 32)        // format = 32
+    store32(tx + 16, dst_win)
+    store32(tx + 20, msg_type)
+    store32(tx + 24, d0)
+    store32(tx + 28, d1)
+    store32(tx + 32, d2)
+    store32(tx + 36, d3)
+    store32(tx + 40, d4)
+    xw_write_exact(fd, tx, 44)
+}
+
+fn xw_xdnd_read_prop(u64 xw, u64 prop_atom) -> u64 {
+    i64 fd = load64(xw + 0x00)
+    u64 win = load64(xw + 0x28)
+    if fd < 0 || prop_atom == 0 { return 0 }
+    u64 tx = xw + 0x100
+    store8(tx + 0, 20)         // GetProperty
+    store8(tx + 1, 1)          // delete = True
+    store16(tx + 2, 6)         // 24 / 4
+    store32(tx + 4, win)
+    store32(tx + 8, prop_atom)
+    store32(tx + 12, 0)        // AnyPropertyType
+    store32(tx + 16, 0)        // long_offset
+    store32(tx + 20, 950)      // long_length (3800 bytes)
+    if xw_write_exact(fd, tx, 24) < 0 { return 0 }
+
+    u64 rx = xw + 0x1100
+    u64 tries = 0
+    while tries < 32 {
+        if xw_read_exact(fd, rx, 32) < 0 { return 0 }
+        if load8(rx) == 1 {
+            u64 extra = load32(rx + 4) * 4
+            u64 vlen  = load32(rx + 16)
+            u64 to_rd = extra
+            if to_rd > 3800 { to_rd = 3800 }
+            if to_rd > 0 {
+                if xw_read_exact(fd, rx + 32, to_rd) < 0 { return 0 }
+            }
+            u64 rem = extra - to_rd
+            while rem > 0 {
+                u64 c = rem; if c > 256 { c = 256 }
+                if xw_read_exact(fd, tx, c) < 0 { break }
+                rem = rem - c
+            }
+            if vlen > to_rd { vlen = to_rd }
+            return xw_parse_uri_list(xw, rx + 32, vlen)
+        }
+        tries = tries + 1
+    }
+    return 0
+}
+
+fn kr_x11_drop_count(u64 xw) -> u64 { return load64(xw + 0x2600) }
+fn kr_x11_drop_path(u64 xw, u64 idx) -> u64 { return xw + 0x2608 + idx * 256 }
+fn kr_x11_drop_clear(u64 xw) { store64(xw + 0x2600, 0) }
+
+// Non-blocking poll for one X11 event.
+// Writes to out_ev (4 * u64): [type, a, b, c]
+//   type 0 = none
+//   type 1 = KeyPress (a = keysym)
+//   type 2 = ButtonPress (a = button, b = x, c = y)
+//   type 3 = Resize (a = width, b = height)
+//   type 4 = Close (WM_DELETE_WINDOW)
+//   type 5 = ButtonRelease (a = button)
+//   type 6 = MotionNotify (a = 1, b = x, c = y)
+//   type 7 = Wheel (a = 1 up / 0 down, b = x, c = y)
+//   type 8 = DropFiles (read via kr_x11_drop_count / kr_x11_drop_path)
+fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
+    store64(out_ev + 0, 0)
+    i64 fd = load64(xw + 0x00)
+    if fd < 0 { return 0 }
+
+    u64 pfd = xw + 0x2500
+    u64 rx  = xw + 0x1100
+    u64 guard = 0
+    while guard < 128 {
+        guard = guard + 1
+        store32(pfd + 0, fd)
+        store16(pfd + 4, 1) // POLLIN
+        store16(pfd + 6, 0)
+        i64 pr = xw_sys_poll0(pfd)
+        if pr <= 0 { return 0 }
+
+        if xw_read_exact(fd, rx, 32) < 0 {
+            store64(out_ev + 0, 4)
+            return 4
+        }
+        u64 code = load8(rx) & 0x7F
+        if code == 2 {
+            // KeyPress: detail = keycode at rx+1, state = u16 at rx+28
+            u64 kc = load8(rx + 1)
+            u64 st = load16(rx + 28)
+            u64 ks = load32(xw + 0x2100 + kc * 4)
+            store64(out_ev + 0, 1)
+            store64(out_ev + 8, ks)
+            store64(out_ev + 16, st)
+            return 1
+        } else if code == 4 {
+            // ButtonPress: detail = button at rx+1, event_x at rx+24, event_y at rx+26
+            u64 btn = load8(rx + 1)
+            u64 ex  = load16(rx + 24)
+            u64 ey  = load16(rx + 26)
+            if btn == 4 || btn == 5 {
+                store64(out_ev + 0, 7)
+                if btn == 4 { store64(out_ev + 8, 1) } else { store64(out_ev + 8, 0) }
+                store64(out_ev + 16, ex)
+                store64(out_ev + 24, ey)
+                return 7
+            }
+            store64(out_ev + 0, 2)
+            store64(out_ev + 8, btn)
+            store64(out_ev + 16, ex)
+            store64(out_ev + 24, ey)
+            return 2
+        } else if code == 5 {
+            // ButtonRelease
+            u64 btn = load8(rx + 1)
+            if btn == 4 || btn == 5 { continue }
+            store64(out_ev + 0, 5)
+            store64(out_ev + 8, btn)
+            return 5
+        } else if code == 6 {
+            // MotionNotify (only delivered while Button1 held via Button1MotionMask)
+            i64 ex = load16(rx + 24)
+            i64 ey = load16(rx + 26)
+            if (ex & 0x8000) != 0 { ex = ex | 0xFFFFFFFFFFFF0000 }
+            if (ey & 0x8000) != 0 { ey = ey | 0xFFFFFFFFFFFF0000 }
+            store64(out_ev + 0, 6)
+            store64(out_ev + 8, 1)
+            store64(out_ev + 16, ex)
+            store64(out_ev + 24, ey)
+            return 6
+        } else if code == 22 {
+            // ConfigureNotify: width at rx+20, height at rx+22
+            u64 nw = load16(rx + 20)
+            u64 nh = load16(rx + 22)
+            store64(out_ev + 0, 3)
+            store64(out_ev + 8, nw)
+            store64(out_ev + 16, nh)
+            return 3
+        } else if code == 31 {
+            // SelectionNotify: property at rx+20
+            u64 prop = load32(rx + 20)
+            u64 cnt = 0
+            if prop != 0 { cnt = xw_xdnd_read_prop(xw, prop) }
+            u64 src_w = load64(xw + 0x2560)
+            if src_w != 0 {
+                u64 acc = 0
+                if cnt > 0 { acc = 1 }
+                xw_xdnd_send_cm(xw, src_w, load64(xw + 0x2538), load64(xw + 0x28), acc, load64(xw + 0x2550), 0, 0)
+            }
+            if cnt > 0 {
+                store64(out_ev + 0, 8)
+                store64(out_ev + 8, cnt)
+                return 8
+            }
+        } else if code == 33 {
+            // ClientMessage: type at rx+8, data[0..4] at rx+12..rx+31
+            u64 mtype = load32(rx + 8)
+            u64 d0    = load32(rx + 12)
+            if d0 == load64(xw + 0x40) {
+                store64(out_ev + 0, 4)
+                return 4
+            } else if mtype != 0 && mtype == load64(xw + 0x2518) {
+                // XdndEnter
+                store64(xw + 0x2560, d0)
+            } else if mtype != 0 && mtype == load64(xw + 0x2520) {
+                // XdndPosition -> accept with XdndStatus
+                store64(xw + 0x2560, d0)
+                xw_xdnd_send_cm(xw, d0, load64(xw + 0x2528), load64(xw + 0x28), 1, 0, 0, load64(xw + 0x2550))
+            } else if mtype != 0 && mtype == load64(xw + 0x2530) {
+                // XdndDrop -> ConvertSelection(XdndSelection, text/uri-list, SPICY_DROP)
+                store64(xw + 0x2560, d0)
+                u64 ts = load32(rx + 20)
+                u64 tx = xw + 0x100
+                store8(tx + 0, 24)
+                store8(tx + 1, 0)
+                store16(tx + 2, 6)
+                store32(tx + 4, load64(xw + 0x28))
+                store32(tx + 8, load64(xw + 0x2540))
+                store32(tx + 12, load64(xw + 0x2548))
+                store32(tx + 16, load64(xw + 0x2558))
+                store32(tx + 20, ts)
+                xw_write_exact(fd, tx, 24)
+            }
+        }
+        // Ignore Expose / MapNotify / ReparentNotify / etc. and continue draining immediately
+    }
+    return 0
+}
+
+fn kr_x11_toggle_fullscreen(u64 xw) {
+    i64 fd = load64(xw + 0x00)
+    u64 root = load64(xw + 0x08)
+    u64 win  = load64(xw + 0x28)
+    u64 a_wms = load64(xw + 0x70)
+    u64 a_fs  = load64(xw + 0x78)
+    if fd < 0 || a_wms == 0 || a_fs == 0 { return }
+    u64 tx = xw + 0x100
+    u64 i = 0
+    while i < 44 { store8(tx + i, 0); i = i + 1 }
+    // SendEvent (opcode 25): 44 bytes = 11 dwords
+    store8(tx + 0, 25)
+    store8(tx + 1, 0)          // propagate = False
+    store16(tx + 2, 11)        // 44 / 4
+    store32(tx + 4, root)      // destination = root window
+    store32(tx + 8, 0x00180000) // SubstructureRedirectMask | SubstructureNotifyMask
+    // Embedded 32-byte ClientMessage event at tx+12
+    store8(tx + 12, 33)        // ClientMessage
+    store8(tx + 13, 32)        // format = 32
+    store32(tx + 16, win)      // window
+    store32(tx + 20, a_wms)    // type = _NET_WM_STATE
+    store32(tx + 24, 2)        // _NET_WM_STATE_TOGGLE
+    store32(tx + 28, a_fs)     // _NET_WM_STATE_FULLSCREEN
+    store32(tx + 32, 0)
+    store32(tx + 36, 1)        // source = normal application
+    xw_write_exact(fd, tx, 44)
+}
+
+fn kr_x11_close(u64 xw) {
+    i64 fd = load64(xw + 0x00)
+    if fd >= 0 {
+        xw_sys_close(fd)
+        store64(xw + 0x00, 0 - 1)
+    }
+}

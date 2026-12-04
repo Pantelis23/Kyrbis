@@ -1,0 +1,209 @@
+// src/jni_keyboard.kr -- Zero-Java Android Soft Keyboard (JNI InputMethodManager)
+// & AKeyEvent -> ASCII mapper for both soft keyboard and hardware keyboards.
+
+// Called on the Android Main UI thread inside ANativeActivity_onCreate!
+// Makes NativeActivity$NativeContentView focusable in touch mode so
+// InputMethodManager serves it and ANativeActivity_showSoftInput() works on Android 11-17.
+fn jni_enable_focus_ui_thread(u64 activity) {
+    if activity == 0 { return }
+    u64 env   = load64(activity + 16) // main thread JNIEnv*
+    u64 clazz = load64(activity + 24) // NativeActivity jobject
+    if env == 0 || clazz == 0 { return }
+
+    u64 t = load64(env)
+    u64 fn_exc_clear  = load64(t + 17 * 8) // ExceptionClear
+    u64 fn_get_cls    = load64(t + 31 * 8) // GetObjectClass
+    u64 fn_get_mid    = load64(t + 33 * 8) // GetMethodID
+    u64 fn_call_obj_a = load64(t + 36 * 8) // CallObjectMethodA
+    u64 fn_call_boo_a = load64(t + 39 * 8) // CallBooleanMethodA
+    u64 fn_call_voi_a = load64(t + 63 * 8) // CallVoidMethodA
+
+    u64[2] jargs
+    u64 act_cls = call_ptr(fn_get_cls, env, clazz)
+    if act_cls != 0 {
+        u64 m_find = call_ptr(fn_get_mid, env, act_cls, "findViewById", "(I)Landroid/view/View;")
+        if m_find != 0 {
+            store64(jargs + 0, 0x01020002) // android.R.id.content
+            u64 content = call_ptr(fn_call_obj_a, env, clazz, m_find, jargs)
+            if content != 0 {
+                u64 vg_cls = call_ptr(fn_get_cls, env, content)
+                if vg_cls != 0 {
+                    u64 m_child = call_ptr(fn_get_mid, env, vg_cls, "getChildAt", "(I)Landroid/view/View;")
+                    if m_child != 0 {
+                        store64(jargs + 0, 0)
+                        u64 ncv = call_ptr(fn_call_obj_a, env, content, m_child, jargs)
+                        if ncv != 0 {
+                            u64 v_cls = call_ptr(fn_get_cls, env, ncv)
+                            if v_cls != 0 {
+                                u64 m_sf  = call_ptr(fn_get_mid, env, v_cls, "setFocusable", "(Z)V")
+                                u64 m_sft = call_ptr(fn_get_mid, env, v_cls, "setFocusableInTouchMode", "(Z)V")
+                                u64 m_rf  = call_ptr(fn_get_mid, env, v_cls, "requestFocus", "()Z")
+                                store64(jargs + 0, 1)
+                                if m_sf  != 0 { call_ptr(fn_call_voi_a, env, ncv, m_sf,  jargs) }
+                                if m_sft != 0 { call_ptr(fn_call_voi_a, env, ncv, m_sft, jargs) }
+                                if m_rf  != 0 { call_ptr(fn_call_boo_a, env, ncv, m_rf,  0) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    call_ptr(fn_exc_clear, env)
+}
+
+// Call Android's built-in InputMethodManager via ANativeActivity->vm (zero Java code).
+// show = 1 -> show soft keyboard; show = 0 -> hide soft keyboard.
+fn jni_soft_keyboard(u64 activity, u64 show) {
+    if activity == 0 { return }
+    u64 vm    = load64(activity + 8)
+    u64 clazz = load64(activity + 24)
+    if vm == 0 || clazz == 0 { return }
+
+    u64 vm_tbl = load64(vm)
+    u64 fn_attach = load64(vm_tbl + 4 * 8) // AttachCurrentThread
+    u64 fn_detach = load64(vm_tbl + 5 * 8) // DetachCurrentThread
+
+    u64[1] env_box
+    store64(env_box, 0)
+    i64 rc = call_ptr(fn_attach, vm, env_box, 0)
+    u64 env = load64(env_box)
+    if rc != 0 || env == 0 { return }
+
+    u64 t = load64(env)
+    u64 fn_exc_clear  = load64(t + 17 * 8)  // ExceptionClear
+    u64 fn_get_cls    = load64(t + 31 * 8)  // GetObjectClass
+    u64 fn_get_mid    = load64(t + 33 * 8)  // GetMethodID
+    u64 fn_call_obj_a = load64(t + 36 * 8)  // CallObjectMethodA
+    u64 fn_call_boo_a = load64(t + 39 * 8)  // CallBooleanMethodA
+    u64 fn_call_voi_a = load64(t + 63 * 8)  // CallVoidMethodA
+    u64 fn_new_str    = load64(t + 167 * 8) // NewStringUTF
+
+    u64[2] jargs
+
+    u64 act_cls = call_ptr(fn_get_cls, env, clazz)
+    if act_cls != 0 {
+        u64 m_get_svc = call_ptr(fn_get_mid, env, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;")
+        u64 s_im      = call_ptr(fn_new_str, env, "input_method")
+        if m_get_svc != 0 && s_im != 0 {
+            store64(jargs + 0, s_im)
+            u64 imm = call_ptr(fn_call_obj_a, env, clazz, m_get_svc, jargs)
+            if imm != 0 {
+                u64 imm_cls = call_ptr(fn_get_cls, env, imm)
+                u64 m_get_win = call_ptr(fn_get_mid, env, act_cls, "getWindow", "()Landroid/view/Window;")
+                u64 win = 0
+                if m_get_win != 0 {
+                    win = call_ptr(fn_call_obj_a, env, clazz, m_get_win, 0)
+                }
+                u64 decor = 0
+                if win != 0 {
+                    u64 win_cls = call_ptr(fn_get_cls, env, win)
+                    if win_cls != 0 {
+                        u64 m_decor = call_ptr(fn_get_mid, env, win_cls, "getDecorView", "()Landroid/view/View;")
+                        if m_decor != 0 {
+                            decor = call_ptr(fn_call_obj_a, env, win, m_decor, 0)
+                        }
+                    }
+                }
+                if show != 0 {
+                    u64 shown = 0
+                    if decor != 0 && imm_cls != 0 {
+                        u64 m_show = call_ptr(fn_get_mid, env, imm_cls, "showSoftInput", "(Landroid/view/View;I)Z")
+                        if m_show != 0 {
+                            store64(jargs + 0, decor)
+                            store64(jargs + 8, 2) // SHOW_FORCED
+                            shown = call_ptr(fn_call_boo_a, env, imm, m_show, jargs)
+                        }
+                    }
+                    if shown == 0 && imm_cls != 0 {
+                        u64 m_tog = call_ptr(fn_get_mid, env, imm_cls, "toggleSoftInput", "(II)V")
+                        if m_tog != 0 {
+                            store64(jargs + 0, 2) // SHOW_FORCED
+                            store64(jargs + 8, 0)
+                            call_ptr(fn_call_voi_a, env, imm, m_tog, jargs)
+                        }
+                    }
+                } else {
+                    if decor != 0 && imm_cls != 0 {
+                        u64 view_cls = call_ptr(fn_get_cls, env, decor)
+                        if view_cls != 0 {
+                            u64 m_tok = call_ptr(fn_get_mid, env, view_cls, "getWindowToken", "()Landroid/os/IBinder;")
+                            if m_tok != 0 {
+                                u64 tok = call_ptr(fn_call_obj_a, env, decor, m_tok, 0)
+                                if tok != 0 {
+                                    u64 m_hide = call_ptr(fn_get_mid, env, imm_cls, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z")
+                                    if m_hide != 0 {
+                                        store64(jargs + 0, tok)
+                                        store64(jargs + 8, 0)
+                                        call_ptr(fn_call_boo_a, env, imm, m_hide, jargs)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    call_ptr(fn_exc_clear, env)
+    call_ptr(fn_detach, vm)
+}
+
+// Map Android AKEYCODE_* + metastate to ASCII (or special codes: 256=UP, 257=DOWN, 258=LEFT, 259=RIGHT)
+fn jni_keycode_to_char(u64 kc, u64 meta) -> u64 {
+    u64 shift = 0
+    if (meta & 1) != 0 || (meta & 64) != 0 || (meta & 128) != 0 { shift = 1 } // SHIFT_ON / LEFT / RIGHT
+    u64 caps = 0
+    if (meta & 0x100000) != 0 { caps = 1 } // CAPS_LOCK_ON
+
+    // Letters A (29) .. Z (54)
+    if kc >= 29 && kc <= 54 {
+        u64 base = 97 + (kc - 29)
+        if (shift ^ caps) != 0 { base = base - 32 }
+        return base
+    }
+    // Digits 0 (7) .. 9 (16)
+    if kc >= 7 && kc <= 16 {
+        if shift == 0 { return 48 + (kc - 7) }
+        if kc == 7  { return 41 } // ')'
+        if kc == 8  { return 33 } // '!'
+        if kc == 9  { return 64 } // '@'
+        if kc == 10 { return 35 } // '#'
+        if kc == 11 { return 36 } // '$'
+        if kc == 12 { return 37 } // '%'
+        if kc == 13 { return 94 } // '^'
+        if kc == 14 { return 38 } // '&'
+        if kc == 15 { return 42 } // '*'
+        if kc == 16 { return 40 } // '('
+    }
+    // Whitespace / editing / arrows
+    if kc == 62 { return 32 }  // SPACE
+    if kc == 66 || kc == 160 { return 10 } // ENTER / NUMPAD_ENTER
+    if kc == 67 { return 8 }   // DEL (Backspace)
+    if kc == 61 { return 9 }   // TAB
+    if kc == 19 { return 256 } // DPAD_UP
+    if kc == 20 { return 257 } // DPAD_DOWN
+    if kc == 21 { return 258 } // DPAD_LEFT
+    if kc == 22 { return 259 } // DPAD_RIGHT
+
+    // Punctuation
+    if kc == 55 { if shift != 0 { return 60 } return 44 } // ',' / '<'
+    if kc == 56 { if shift != 0 { return 62 } return 46 } // '.' / '>'
+    if kc == 68 { if shift != 0 { return 126 } return 96 } // '`' / '~'
+    if kc == 69 { if shift != 0 { return 95 } return 45 } // '-' / '_'
+    if kc == 70 { if shift != 0 { return 43 } return 61 } // '=' / '+'
+    if kc == 71 { if shift != 0 { return 123 } return 91 } // '[' / '{'
+    if kc == 72 { if shift != 0 { return 125 } return 93 } // ']' / '}'
+    if kc == 73 { if shift != 0 { return 124 } return 92 } // '\' / '|'
+    if kc == 74 { if shift != 0 { return 58 } return 59 } // ';' / ':'
+    if kc == 75 { if shift != 0 { return 34 } return 39 } // ''' / '"'
+    if kc == 76 { if shift != 0 { return 63 } return 47 } // '/' / '?'
+    if kc == 77 { return 64 }  // AT '@'
+    if kc == 18 { return 35 }  // POUND '#'
+    if kc == 17 { return 42 }  // STAR '*'
+    if kc == 81 { return 43 }  // PLUS '+'
+    if kc == 162 { return 40 } // NUMPAD_LEFT_PAREN '('
+    if kc == 163 { return 41 } // NUMPAD_RIGHT_PAREN ')'
+    return 0
+}
