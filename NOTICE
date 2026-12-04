@@ -3,6 +3,10 @@ Copyright (c) 2026 Panteleimon-Panagiotis ("Pantelis") Christou
 
 This product includes software developed by Panteleimon-Panagiotis Christou.
 
+The embedded ApexSans bitmap font tables (src/font_data_16.kr,
+src/font_data_24.kr) are original works by Panteleimon-Panagiotis Christou,
+licensed in this distribution under the Apache License, Version 2.0.
+
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
