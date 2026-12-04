@@ -16,6 +16,7 @@ static i64 g_safe_bot  = 0
 static u64 g_is_mobile = 0
 static u64 g_kb_open   = 0
 static u64 g_files_ui  = 0
+static u64 g_sel_mode  = 0 // mobile touch-selection mode (1 = tap/drag selects instead of scrolling)
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
 static i64 g_side_w_user = 224 // draggable sidebar width (140..420)
 static i64 g_ed_pct      = 65  // draggable editor height % (25..85)
@@ -1889,7 +1890,7 @@ fn ic_bar_h() -> i64  { if g_is_mobile != 0 { return 58 } return 48 }
 fn ic_tabs_y() -> i64 { return ic_bar_y() + ic_bar_h() }
 fn ic_tabs_h() -> i64 { return 36 }
 fn ic_ed_y() -> i64   { return ic_tabs_y() + ic_tabs_h() }
-fn ic_sym_h() -> i64  { if g_is_mobile != 0 { return 48 } return 0 }
+fn ic_sym_h() -> i64  { if g_is_mobile != 0 { return 92 } return 0 }
 fn ic_stat_h() -> i64 { return 26 }
 fn ic_ed_h() -> i64 {
     i64 usable = g_ch - ic_ed_y() - g_safe_bot - ic_sym_h() - ic_stat_h()
@@ -2676,11 +2677,39 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         gln = gln + 1
     }
 
-    // 5. Mobile Quick-Symbol Bar
+    // 5. Mobile Edit Action Bar (SEL/ALL/CPY/CUT/PST/UND/RDO/FND/Z-/Z+) + Quick-Symbol Bar
     if g_is_mobile != 0 {
         i64 sy = ic_sym_y()
-        ic_rect(0, sy, g_cw, 48, 0x161B22, 255)
+        ic_rect(0, sy, g_cw, 92, 0x161B22, 255)
         ic_rect(0, sy, g_cw, 1, 0x30363D, 255)
+
+        // Row 1 (44px): Edit Actions
+        u64[10] acts
+        store64(acts + 0,  "SEL"); store64(acts + 8,  "ALL"); store64(acts + 16, "CPY")
+        store64(acts + 24, "CUT"); store64(acts + 32, "PST"); store64(acts + 40, "UND")
+        store64(acts + 48, "RDO"); store64(acts + 56, "FND"); store64(acts + 64, "Z-")
+        store64(acts + 72, "Z+")
+        i64 acw = g_cw / 10
+        u64 has_sel = 0
+        if tab_sel(g_tab_cur) >= 0 && tab_sel(g_tab_cur) != tab_cur(g_tab_cur) { has_sel = 1 }
+        u64 ai = 0
+        while ai < 10 {
+            i64 ax = ai * acw + 3
+            i64 aw = acw - 6
+            u64 bdr = 0x30363D; u64 bg = 0x21262D; u64 fg = 0xC9D1D9
+            if ai == 0 && g_sel_mode != 0 { bdr = 0x58A6FF; bg = 0x1F6FEB; fg = 0xFFFFFF }
+            else if (ai == 2 || ai == 3) && has_sel != 0 { bdr = 0x3FB950; bg = 0x1B3B28; fg = 0xFFFFFF }
+            ic_rect(ax, sy + 4, aw, 36, bdr, 255)
+            ic_rect(ax + 1, sy + 5, aw - 2, 34, bg, 255)
+            u64 albl = load64(acts + ai * 8)
+            u64 altw = kr_fb_measure_text(fn16, albl, 256)
+            ic_text(ax + (aw - altw) / 2, sy + 27, albl, fn16, 256, fg)
+            ai = ai + 1
+        }
+
+        // Row 2 (48px): Quick-Symbol Bar
+        i64 sy2 = sy + 44
+        ic_rect(0, sy2, g_cw, 1, 0x21262D, 255)
         u64[12] syms
         store64(syms + 0,  "TAB"); store64(syms + 8,  "{");   store64(syms + 16, "}")
         store64(syms + 24, "(");   store64(syms + 32, ")");   store64(syms + 40, "[")
@@ -2691,11 +2720,11 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         while si < 12 {
             i64 sx = si * cell_w + 3
             i64 bw = cell_w - 6
-            ic_rect(sx, sy + 6, bw, 36, 0x30363D, 255)
-            ic_rect(sx + 1, sy + 7, bw - 2, 34, 0x21262D, 255)
+            ic_rect(sx, sy2 + 6, bw, 36, 0x30363D, 255)
+            ic_rect(sx + 1, sy2 + 7, bw - 2, 34, 0x21262D, 255)
             u64 lbl = load64(syms + si * 8)
             u64 ltw = kr_fb_measure_text(fn16, lbl, 256)
-            ic_text(sx + (bw - ltw) / 2, sy + 30, lbl, fn16, 256, 0xE6EDF3)
+            ic_text(sx + (bw - ltw) / 2, sy2 + 30, lbl, fn16, 256, 0xE6EDF3)
             si = si + 1
         }
     }
@@ -3009,6 +3038,11 @@ fn ic_editor_click(i64 x, i64 y) {
         tab_set_cur(g_tab_cur, le)
         return
     }
+    if g_sel_mode != 0 {
+        if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
+        tab_set_cur(g_tab_cur, pos)
+        return
+    }
     tab_set_sel(g_tab_cur, 0 - 1)
     tab_set_cur(g_tab_cur, pos)
 }
@@ -3173,14 +3207,46 @@ fn ide_core_click(i64 x, i64 y) {
             tx = tx + tw
             ti = ti + 1
         }
-        if g_tab_cnt < 8 && x >= tx && x <= tx + 36 { ide_core_key(110, 1) }
+        if g_tab_cnt < 12 && x >= tx && x <= tx + 36 { ide_core_key(110, 1) }
         return
     }
 
-    // Mobile symbol bar clicks
+    // Mobile Edit Action Bar + Quick-Symbol Bar clicks
     if g_is_mobile != 0 {
         i64 sy = ic_sym_y()
-        if y >= sy && y < sy + 48 {
+        if y >= sy && y < sy + 44 {
+            i64 acw = g_cw / 10
+            i64 aidx = x / acw
+            if aidx == 0 {
+                g_sel_mode = 1 - g_sel_mode
+                if g_sel_mode != 0 {
+                    if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
+                    ic_strcpy(g_status_msg, "SELECT MODE: TAP OR DRAG", 150)
+                } else {
+                    ic_strcpy(g_status_msg, "SCROLL MODE", 150)
+                }
+            } else if aidx == 1 {
+                g_sel_mode = 0
+                tab_set_sel(g_tab_cur, 0)
+                tab_set_cur(g_tab_cur, tab_len(g_tab_cur))
+                ic_strcpy(g_status_msg, "SELECTED ALL", 150)
+            } else if aidx == 2 {
+                ic_copy_selection(0)
+                g_sel_mode = 0
+            } else if aidx == 3 {
+                ic_copy_selection(1)
+                g_sel_mode = 0
+            } else if aidx == 4 {
+                g_sel_mode = 0
+                g_act_flags = g_act_flags | 512
+            } else if aidx == 5 { ic_undo() }
+            else if aidx == 6 { ic_redo() }
+            else if aidx == 7 { ic_prompt_open(3, "") }
+            else if aidx == 8 { ide_core_zoom_step(0 - 1) }
+            else if aidx == 9 { ide_core_zoom_step(1) }
+            return
+        }
+        if y >= sy + 44 && y < sy + 92 {
             i64 cell_w = g_cw / 12
             i64 idx = x / cell_w
             if idx == 0  { ic_insert_str("    ") }
@@ -3343,6 +3409,12 @@ fn ide_core_pointer(u64 kind, i64 x, i64 y) {
                 tab_set_cur(g_tab_cur, ic_editor_pos_at(x, y))
             }
         } else {
+            if g_sel_mode != 0 && g_ptr_pane == 1 && g_prompt_mode == 0 && g_pal_mode == 0 {
+                g_ptr_drag = 1
+                if tab_sel(g_tab_cur) < 0 { tab_set_sel(g_tab_cur, tab_cur(g_tab_cur)) }
+                tab_set_cur(g_tab_cur, ic_editor_pos_at(x, y))
+                return
+            }
             i64 dy = y - g_ptr_ly
             i64 ady = y - g_ptr_y0
             if ady < 0 { ady = 0 - ady }

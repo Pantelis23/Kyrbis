@@ -467,7 +467,7 @@ fn apk_os_clip_copy() {
             u64 m_npt = call_ptr(fn_get_smid, env, cd_cls, "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;")
             if m_npt != 0 {
                 store8(g_clip_buf + g_clip_len, 0)
-                store64(args + 0, call_ptr(fn_new_str, env, "KernRift"))
+                store64(args + 0, call_ptr(fn_new_str, env, "Kyrbis"))
                 store64(args + 8, call_ptr(fn_new_str, env, g_clip_buf))
                 u64 cd = call_ptr(fn_call_so_a, env, cd_cls, m_npt, args)
                 if cd != 0 {
@@ -538,7 +538,7 @@ fn apk_os_clip_paste() {
                                                                 u64 utf = call_ptr(fn_get_utf, env, js, 0)
                                                                 if utf != 0 {
                                                                     u64 ul = ic_strlen(utf)
-                                                                    if ul > 32000 { ul = 32000 }
+                                                                    if ul > 500000 { ul = 500000 }
                                                                     ic_memcpy(g_clip_buf, utf, ul)
                                                                     store8(g_clip_buf + ul, 0)
                                                                     g_clip_len = ul
