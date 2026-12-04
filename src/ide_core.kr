@@ -500,7 +500,6 @@ fn ide_load_template(u64 which) {
 
         u64 t0 = ide_tab_alloc_slot("main.kr")
         ide_tab_add_line(t0, "// Multi-File KernRift Project")
-        ide_tab_add_line(t0, "// static u64 app_name = \"MyApp\"")
         ide_tab_add_line(t0, "import \"math_utils.kr\"")
         ide_tab_add_line(t0, "")
         ide_tab_add_line(t0, "fn read_uint() -> u64 {")
@@ -523,6 +522,7 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t0, "}")
         ide_tab_add_line(t0, "")
         ide_tab_add_line(t0, "fn main() -> u64 {")
+        ide_tab_add_line(t0, "    // u64 app_name = \"MyApp\"")
         ide_tab_add_line(t0, "    println_str(\"Hello from Multi-File KernRift!\")")
         ide_tab_add_line(t0, "    u64 runs = 0")
         ide_tab_add_line(t0, "    while 1 {")
