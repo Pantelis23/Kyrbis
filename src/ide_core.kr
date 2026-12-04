@@ -16,6 +16,10 @@ static i64 g_safe_bot  = 0
 static u64 g_is_mobile = 0
 static u64 g_kb_open   = 0
 static u64 g_files_ui  = 0
+static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
+
+fn ic_line_h() -> i64 { return (30 * g_zoom_q8) / 256 }
+fn ic_base_off() -> i64 { return (22 * g_zoom_q8) / 256 }
 
 // Multi-file tabs (up to 8 open tabs, 64 bytes each):
 //   +0: buf(64KiB), +8: len, +16: cur, +24: scroll_y, +32: dirty, +40: fname(128B), +48: sel_anchor(i64, -1=none), +56: scroll_x(i64 px)
@@ -781,7 +785,7 @@ fn ic_ensure_visible(i64 vis_lines) {
     u8[256] pfx
     if col > 0 { ic_memcpy(pfx, buf + ls, col) }
     store8(pfx + col, 0)
-    i64 cur_px = kr_fb_measure_text(fd24_blob(), pfx, 256)
+    i64 cur_px = kr_fb_measure_text(fd24_blob(), pfx, g_zoom_q8)
     i64 ed_w = g_cw - ic_side_w() - 76
     if ed_w < 120 { ed_w = 120 }
     i64 sx = tab_scr_x(idx)
@@ -845,7 +849,7 @@ fn ic_prompt_submit() {
                 if ok != 0 {
                     tab_set_sel(g_tab_cur, p)
                     tab_set_cur(g_tab_cur, p + g_prompt_len)
-                    ic_ensure_visible((ic_ed_h() - 12) / 30)
+                    ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
                     ic_strcpy(g_status_msg, "MATCH FOUND", 150)
                     return
                 }
@@ -1100,6 +1104,20 @@ fn ic_con_y() -> i64  { return ic_sym_y() + ic_sym_h() }
 fn ic_con_h() -> i64  { return g_ch - g_safe_bot - ic_stat_h() - ic_con_y() }
 fn ic_stat_y() -> i64 { return g_ch - g_safe_bot - ic_stat_h() }
 
+fn ide_core_zoom_step(i64 dir) {
+    if dir == 0 {
+        g_zoom_q8 = 256
+    } else if dir > 0 {
+        if g_zoom_q8 < 448 { g_zoom_q8 = g_zoom_q8 + 32 }
+    } else {
+        if g_zoom_q8 > 160 { g_zoom_q8 = g_zoom_q8 - 32 }
+    }
+    u64 sp = ic_strcpy(g_status_msg, "ZOOM ", 150)
+    sp = ic_append_u64(g_status_msg, sp, (g_zoom_q8 * 100) / 256, 150)
+    ic_strcat(g_status_msg, sp, "%", 150)
+    ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+}
+
 // ---- Keyboard Input Entrypoint (All Platforms) ----
 // Special codes: 8=BS, 9=TAB, 10=ENTER, 27=ESC, 127=DEL, 256=UP, 257=DOWN, 258=LEFT, 259=RIGHT, 260=HOME, 261=END, 262=F2
 fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
@@ -1167,6 +1185,9 @@ fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
         if ch == 118 || ch == 86 { g_act_flags = g_act_flags | 512; return } // Ctrl+V (OS clipboard on all platforms!)
         if ch == 122 || ch == 90 { ic_undo(); return }                     // Ctrl+Z
         if ch == 121 || ch == 89 { ic_redo(); return }                     // Ctrl+Y
+        if ch == 61  || ch == 43 { ide_core_zoom_step(1); return }         // Ctrl+= / Ctrl++ Zoom In
+        if ch == 45  || ch == 95 { ide_core_zoom_step(0 - 1); return }     // Ctrl+- Zoom Out
+        if ch == 48              { ide_core_zoom_step(0); return }         // Ctrl+0 Reset Zoom
         return
     }
 
@@ -1184,7 +1205,7 @@ fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
         else if ch == 260 { tab_set_cur(g_tab_cur, ic_line_start(tab_buf(g_tab_cur), tab_cur(g_tab_cur))) }
         else if ch == 261 { tab_set_cur(g_tab_cur, ic_line_end(tab_buf(g_tab_cur), tab_len(g_tab_cur), tab_cur(g_tab_cur))) }
         if shift != 0 { tab_set_sel(g_tab_cur, saved_sel) }
-        ic_ensure_visible((ic_ed_h() - 12) / 30)
+        ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
         return
     }
 
@@ -1193,7 +1214,7 @@ fn ide_core_key_ex(u64 ch, u64 ctrl, u64 shift) {
     else if ch == 10  { ic_insert_newline() }
     else if ch == 9   { ic_insert_str("    ") }
     else if ch >= 32 && ch <= 126 { ic_insert_char(ch) }
-    ic_ensure_visible((ic_ed_h() - 12) / 30)
+    ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
 }
 
 fn ide_core_key(u64 ch, u64 ctrl) {
@@ -1328,17 +1349,17 @@ fn ic_draw_code_line(i64 x0, i64 base_y, u64 s, u64 len, i64 cur_col, u64 show_c
             u8[256] pfx
             ic_memcpy(pfx, s + t0, sub)
             store8(pfx + sub, 0)
-            cur_px = px + kr_fb_measure_text(blob, pfx, 256)
+            cur_px = px + kr_fb_measure_text(blob, pfx, g_zoom_q8)
         }
         if px < g_cw - 10 {
-            ic_text_clip(px, base_y, g_cw - 10, tok, blob, 256, col)
+            ic_text_clip(px, base_y, g_cw - 10, tok, blob, g_zoom_q8, col)
         }
-        px = px + kr_fb_measure_text(blob, tok, 256)
+        px = px + kr_fb_measure_text(blob, tok, g_zoom_q8)
     }
 
     if cur_col >= len && cur_px < 0 { cur_px = px }
     if show_cur != 0 && cur_px >= x0 && cur_px < g_cw - 8 {
-        ic_rect(cur_px, base_y - 19, 3, 24, 0xF0B429, 255)
+        ic_rect(cur_px, base_y - (19 * g_zoom_q8) / 256, 3, (24 * g_zoom_q8) / 256, 0xF0B429, 255)
     }
 }
 
@@ -1508,7 +1529,8 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
 
     // 4. Code Editor Pane (exact char-range selection + horizontal scroll_x)
     i64 gx0 = sidew
-    i64 line_h = 30
+    i64 line_h = ic_line_h()
+    i64 base_o = ic_base_off()
     i64 vis_lines = (eh - 12) / line_h
     u64 blink = ((ide_now_ms() / 500) & 1) == 0
 
@@ -1537,7 +1559,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         }
         if ln >= ascr && ln < ascr + vis_lines {
             i64 row_top = ey + 8 + (ln - ascr) * line_h
-            i64 base_y  = row_top + 22
+            i64 base_y  = row_top + base_o
             i64 cur_col = 0 - 1
             if acur >= ls && acur <= ls + llen {
                 cur_col = acur - ls
@@ -1559,9 +1581,9 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
                     if c0 > 250 { c0 = 250 }
                     if c1 > 250 { c1 = 250 }
                     ic_memcpy(spfx, abuf + ls, c0); store8(spfx + c0, 0)
-                    i64 sx0 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, spfx, 256)
+                    i64 sx0 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, spfx, g_zoom_q8)
                     ic_memcpy(spfx, abuf + ls, c1); store8(spfx + c1, 0)
-                    i64 sx1 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, spfx, 256)
+                    i64 sx1 = gx0 + 60 - ascr_x + kr_fb_measure_text(f24, spfx, g_zoom_q8)
                     if sb > ls + llen { sx1 = sx1 + 12 }
                     if sx0 < gx0 + 53 { sx0 = gx0 + 53 }
                     if sx1 > sx0 { ic_rect(sx0, row_top, sx1 - sx0, line_h, 0x264F78, 180) }
@@ -1583,14 +1605,16 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
     i64 gln = 0
     while gln < vis_lines && (ascr + gln) < tot_lines {
         i64 row_top = ey + 8 + gln * line_h
-        i64 base_y  = row_top + 22
+        i64 base_y  = row_top + base_o
         u8[12] lnum
         ic_append_u64(lnum, 0, ascr + gln + 1, 10)
         u64 lcol = 0x484F58
         if (ascr + gln + 1) == cur_ln_1 { lcol = 0xE6EDF3 }
         if err_on_this_tab != 0 && (ascr + gln + 1) == g_err_line { lcol = 0xF85149 }
-        u64 lnw = kr_fb_measure_text(fn16, lnum, 256)
-        ic_text(gx0 + 44 - lnw, base_y - 2, lnum, fn16, 256, lcol)
+        u64 gscale = (g_zoom_q8 * 3 + 256) / 4
+        if gscale > 320 { gscale = 320 }
+        u64 lnw = kr_fb_measure_text(fn16, lnum, gscale)
+        ic_text(gx0 + 44 - lnw, base_y - 2, lnum, fn16, gscale, lcol)
         gln = gln + 1
     }
 
@@ -1773,7 +1797,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
 fn ic_editor_pos_at(i64 x, i64 y) -> u64 {
     i64 ey = ic_ed_y()
     i64 gx = ic_side_w() + 60
-    i64 target_ln = tab_scr(g_tab_cur) + (y - ey - 8) / 30
+    i64 target_ln = tab_scr(g_tab_cur) + (y - ey - 8) / ic_line_h()
     if target_ln < 0 { target_ln = 0 }
 
     u64 buf = tab_buf(g_tab_cur)
@@ -1797,7 +1821,7 @@ fn ic_editor_pos_at(i64 x, i64 y) -> u64 {
     while col <= llen && col < 250 {
         ic_memcpy(pfx, buf + ls, col)
         store8(pfx + col, 0)
-        if kr_fb_measure_text(f24, pfx, 256) >= rel_x { best = col; break }
+        if kr_fb_measure_text(f24, pfx, g_zoom_q8) >= rel_x { best = col; break }
         col = col + 1
     }
     return ls + best

@@ -22,7 +22,7 @@ No Electron, no Qt, no GTK, no `libX11`, no MSVC/MinGW, no Gradle, no Java, no A
 
 - Multi-file tabs (up to 8 open tabs, 64 KiB each) + recursive project explorer sidebar / mobile drawer
 - File management: create named file (`Ctrl+N`), rename (`F2`), delete, open project directory (`Ctrl+O`), save all (`Ctrl+S`)
-- Editing: syntax highlighting, undo/redo (`Ctrl+Z`/`Ctrl+Y`), selection + OS clipboard (`Ctrl+A`/`C`/`X`/`V` on X11, Win32, macOS `NSPasteboard`, Android `ClipboardManager`)
+- Editing: syntax highlighting, editor zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel`), undo/redo (`Ctrl+Z`/`Ctrl+Y`), selection + OS clipboard (`Ctrl+A`/`C`/`X`/`V` on X11, Win32, macOS `NSPasteboard`, Android `ClipboardManager`)
 - Navigation & Search: Find (`Ctrl+F`), Find & Replace All (`Ctrl+H`, `old->new`), Project-wide Search (`Ctrl+Shift+F`), Go-to-Line (`Ctrl+G`), Go-to-Definition (`F12` / `Ctrl+D`), clickable `<file>:<line>:` console rows
 - One-click compile & run (`Ctrl+R`) and standalone APK export (`Ctrl+B` / `[APK]`)
 

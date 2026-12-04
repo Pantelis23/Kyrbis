@@ -97,6 +97,8 @@ static u64 p_GetModuleHandleA   = 0
 
 // comdlg32.dll (native Windows file picker)
 static u64 p_GetOpenFileNameA   = 0
+static u64 g_win_ctrl           = 0
+static u64 g_win_shift          = 0
 
 // ---------------------------------------------------------------------------
 // Win64 Call Helpers (invoke dynamic Win32 APIs via W^X SysV->Win64 trampoline)
@@ -543,19 +545,35 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
         win_push_ev(xw, 9, wp & 0xFFFF, 0, 0)
         return 0
     }
-    // WM_KEYDOWN = 0x0100 (arrows, Home, End, Delete, F2)
+    // WM_KEYUP = 0x0101 -> track Ctrl / Shift release
+    if msg == 0x0101 {
+        u64 vk = wp & 0xFFFF
+        if vk == 0x11 { g_win_ctrl = 0 }
+        if vk == 0x10 { g_win_shift = 0 }
+        return 0
+    }
+    // WM_KEYDOWN = 0x0100 (modifiers, arrows, Home, End, Delete, F2, F12, Ctrl+Zoom)
     if msg == 0x0100 {
         u64 vk = wp & 0xFFFF
+        if vk == 0x11 { g_win_ctrl = 1; return 0 }
+        if vk == 0x10 { g_win_shift = 1; return 0 }
+        u64 mod = (g_win_ctrl << 2) | g_win_shift
         if vk >= 0x25 && vk <= 0x28 {
-            win_push_ev(xw, 1, win_vk_to_keysym(vk), 0, 0)
+            win_push_ev(xw, 1, win_vk_to_keysym(vk), mod, 0)
         } else if vk == 0x24 {
-            win_push_ev(xw, 1, 0xFF50, 0, 0) // Home
+            win_push_ev(xw, 1, 0xFF50, mod, 0) // Home
         } else if vk == 0x23 {
-            win_push_ev(xw, 1, 0xFF57, 0, 0) // End
+            win_push_ev(xw, 1, 0xFF57, mod, 0) // End
         } else if vk == 0x2E {
-            win_push_ev(xw, 1, 0xFFFF, 0, 0) // Delete
+            win_push_ev(xw, 1, 0xFFFF, mod, 0) // Delete
         } else if vk == 0x71 {
-            win_push_ev(xw, 1, 0xFFBF, 0, 0) // F2
+            win_push_ev(xw, 1, 0xFFBF, mod, 0) // F2
+        } else if vk == 0x7B {
+            win_push_ev(xw, 1, 0xFFC9, mod, 0) // F12
+        } else if g_win_ctrl != 0 {
+            if vk == 0xBB || vk == 0x6B { win_push_ev(xw, 1, 61, mod, 0) }      // Ctrl+= / Ctrl+Num+
+            else if vk == 0xBD || vk == 0x6D { win_push_ev(xw, 1, 45, mod, 0) } // Ctrl+- / Ctrl+Num-
+            else if vk == 0x30 || vk == 0x60 { win_push_ev(xw, 1, 48, mod, 0) } // Ctrl+0 / Ctrl+Num0
         }
         return 0
     }
@@ -598,6 +616,7 @@ fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
         if cy < 0 { cy = 0 }
         u64 up = 0
         if delta > 0 { up = 1 }
+        if (wp & 8) != 0 { up = up | 2 } // MK_CONTROL
         win_push_ev(xw, 7, up, cx, cy)
         return 0
     }

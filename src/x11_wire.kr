@@ -675,6 +675,7 @@ fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
                 if btn == 4 { store64(out_ev + 8, 1) } else { store64(out_ev + 8, 0) }
                 store64(out_ev + 16, ex)
                 store64(out_ev + 24, ey)
+                store64(out_ev + 32, load16(rx + 28))
                 return 7
             }
             store64(out_ev + 0, 2)

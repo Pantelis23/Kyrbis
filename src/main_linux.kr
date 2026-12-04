@@ -486,6 +486,9 @@ fn lx_x11_key(u64 ks, u64 st) {
     if ks == 0xFF54 { ide_core_key_ex(257, 0, shift); return } // Down
     if ks == 0xFF51 { ide_core_key_ex(258, 0, shift); return } // Left
     if ks == 0xFF53 { ide_core_key_ex(259, 0, shift); return } // Right
+    if ks == 0xFFAB { ide_core_key_ex(43, ctrl, shift); return } // KP_Add
+    if ks == 0xFFAD { ide_core_key_ex(45, ctrl, shift); return } // KP_Subtract
+    if ks == 0xFFB0 { ide_core_key_ex(48, ctrl, shift); return } // KP_0
     if ks < 32 || ks > 126 { return }
 
     u64 ch = ks
@@ -645,7 +648,8 @@ fn main() -> u64 {
             else if et == 7 {
                 i64 d = 0 - 3
                 if load64(ev + 8) != 0 { d = 3 }
-                ide_core_wheel(load64(ev + 16), load64(ev + 24), d)
+                if (load64(ev + 32) & 4) != 0 { ide_core_zoom_step(d) }
+                else { ide_core_wheel(load64(ev + 16), load64(ev + 24), d) }
             } else if et == 3 {
                 u64 nw = load64(ev + 8)
                 u64 nh = load64(ev + 16)

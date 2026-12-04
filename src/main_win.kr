@@ -445,11 +445,16 @@ fn main() -> u64 {
                 // WM_CHAR
                 u64 ch = load64(ev + 8)
                 if ch == 13 { ide_core_key(10, 0) }
+                else if ch == 8 && g_win_ctrl != 0 { ide_core_key(104, 1) } // Ctrl+H
                 else if ch == 8 || ch == 9 || ch == 27 { ide_core_key(ch, 0) }
                 else if ch == 1  { ide_core_key(97,  1) } // Ctrl+A
+                else if ch == 2  { ide_core_key(98,  1) } // Ctrl+B
                 else if ch == 3  { ide_core_key(99,  1) } // Ctrl+C
-                else if ch == 6  { ide_core_key(102, 1) } // Ctrl+F
+                else if ch == 4  { ide_core_key(100, 1) } // Ctrl+D
+                else if ch == 6  { ide_core_key_ex(102, 1, g_win_shift) } // Ctrl+F / Ctrl+Shift+F
+                else if ch == 7  { ide_core_key(103, 1) } // Ctrl+G
                 else if ch == 14 { ide_core_key(110, 1) } // Ctrl+N
+                else if ch == 15 { ide_core_key(111, 1) } // Ctrl+O
                 else if ch == 18 { ide_core_key(114, 1) } // Ctrl+R
                 else if ch == 19 { ide_core_key(115, 1) } // Ctrl+S
                 else if ch == 22 { ide_core_key(118, 1) } // Ctrl+V
@@ -460,22 +465,28 @@ fn main() -> u64 {
                 else if ch >= 32 && ch <= 126 { ide_core_key(ch, 0) }
             } else if et == 1 {
                 u64 ks = load64(ev + 8)
-                if ks == 0xFF52 { ide_core_key(256, 0) }
-                else if ks == 0xFF54 { ide_core_key(257, 0) }
-                else if ks == 0xFF51 { ide_core_key(258, 0) }
-                else if ks == 0xFF53 { ide_core_key(259, 0) }
-                else if ks == 0xFF50 { ide_core_key(260, 0) }
-                else if ks == 0xFF57 { ide_core_key(261, 0) }
+                u64 md = load64(ev + 16)
+                u64 sh = md & 1
+                u64 ct = (md >> 2) & 1
+                if ks == 0xFF52 { ide_core_key_ex(256, 0, sh) }
+                else if ks == 0xFF54 { ide_core_key_ex(257, 0, sh) }
+                else if ks == 0xFF51 { ide_core_key_ex(258, 0, sh) }
+                else if ks == 0xFF53 { ide_core_key_ex(259, 0, sh) }
+                else if ks == 0xFF50 { ide_core_key_ex(260, 0, sh) }
+                else if ks == 0xFF57 { ide_core_key_ex(261, 0, sh) }
                 else if ks == 0xFFFF { ide_core_key(127, 0) }
                 else if ks == 0xFFBF { ide_core_key(262, 0) }
                 else if ks == 0xFFC9 { ide_core_key(263, 0) }
+                else if ct != 0 && (ks == 61 || ks == 45 || ks == 48) { ide_core_key_ex(ks, 1, sh) }
             } else if et == 2 { ide_core_pointer(0, load64(ev + 16), load64(ev + 24)) }
             else if et == 6 { ide_core_pointer(1, load64(ev + 16), load64(ev + 24)) }
             else if et == 5 { ide_core_pointer(2, 0, 0) }
             else if et == 7 {
+                u64 fl = load64(ev + 8)
                 i64 d = 0 - 3
-                if load64(ev + 8) != 0 { d = 3 }
-                ide_core_wheel(load64(ev + 16), load64(ev + 24), d)
+                if (fl & 1) != 0 { d = 3 }
+                if (fl & 2) != 0 { ide_core_zoom_step(d) }
+                else { ide_core_wheel(load64(ev + 16), load64(ev + 24), d) }
             } else if et == 3 {
                 u64 nw = load64(ev + 8)
                 u64 nh = load64(ev + 16)
