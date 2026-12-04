@@ -597,6 +597,10 @@ fn lx_open_project_dir(u64 dir) {
     lx_mkdir(g_proj_dir, 0x1ED)
     lx_scan_project()
     if g_proj_cnt > 0 {
+        // Clear default template tabs and pending save flag so we never pollute an existing repo
+        g_tab_cnt = 0
+        g_tab_cur = 0
+        g_act_flags = 0
         // Open main.kr if present, else first .kr file
         u64 pick = g_proj_pool
         u64 i = 0
