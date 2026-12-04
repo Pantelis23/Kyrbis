@@ -266,10 +266,8 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
             p = ic_strcat(src_path, p, "/", 405)
             ic_strcat(src_path, p, tab_fname(atab), 500)
 
-            u64 out_dir = g_ext_dir
-            if out_dir == 0 || load8(out_dir) == 0 { out_dir = g_data_dir }
-            mkdir(out_dir, 0x1ED)
-            p = ic_strcpy(elf_path, out_dir, 420)
+            // Build into app internal dir, then publish to public Downloads/Kyrbis/ via MediaStore!
+            p = ic_strcpy(elf_path, g_data_dir, 420)
             ic_strcat(elf_path, p, "/MyApp.apk", 500)
 
             u64[12] argv_apk
@@ -298,9 +296,15 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
                 ide_parse_console_error()
                 apk_log("On-device APK build failed")
             } else {
-                u64 cp = ic_strcpy(g_con_buf, "SIGNED ANDROID APK BUILT ON DEVICE!\nOutput: ", 32760)
-                cp = ic_strcat(g_con_buf, cp, elf_path, 32760)
-                cp = ic_strcat(g_con_buf, cp, "\n", 32760)
+                u64 pub_ok = apk_export_to_downloads(elf_path, "MyApp.apk")
+                u64 cp = ic_strcpy(g_con_buf, "SIGNED ANDROID APK BUILT ON DEVICE!\n", 32760)
+                if pub_ok != 0 {
+                    cp = ic_strcat(g_con_buf, cp, "Saved to: Downloads/Kyrbis/MyApp.apk\n(Open My Files -> Downloads -> Kyrbis to install!)\n", 32760)
+                } else {
+                    cp = ic_strcat(g_con_buf, cp, "Output: ", 32760)
+                    cp = ic_strcat(g_con_buf, cp, elf_path, 32760)
+                    cp = ic_strcat(g_con_buf, cp, "\n", 32760)
+                }
                 if alen > 0 { cp = ic_strcat(g_con_buf, cp, comp_out, 32760) }
                 g_con_len = cp
                 g_run_state = 2
@@ -411,6 +415,115 @@ fn apk_poll_input() {
         }
         AInputQueue_finishEvent(iq, ev, handled)
     }
+}
+
+// ---- Publish built APK to public Downloads/Kyrbis/ via Android MediaStore (no Android/data block!) ----
+
+fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
+    if g_activity == 0 { return 0 }
+    i64 fd = open(src_path, 0, 0)
+    if fd < 0 { return 0 }
+    i64 fsz = lseek(fd, 0, 2)
+    lseek(fd, 0, 0)
+    if fsz <= 0 || fsz > 16777216 { close(fd); return 0 }
+    u64 fbuf = malloc(fsz)
+    if fbuf == 0 { close(fd); return 0 }
+    u64 got = 0
+    while got < fsz {
+        i64 n = read(fd, fbuf + got, fsz - got)
+        if n <= 0 { break }
+        got = got + n
+    }
+    close(fd)
+    if got == 0 { free(fbuf); return 0 }
+
+    u64 ok = 0
+    u64 vm = load64(g_activity + 8)
+    u64 clazz = load64(g_activity + 24)
+    if vm != 0 && clazz != 0 {
+        u64 vt = load64(vm)
+        u64[1] ebox
+        if call_ptr(load64(vt + 4 * 8), vm, ebox, 0) == 0 {
+            u64 env = load64(ebox)
+            if env != 0 {
+                u64 t = load64(env)
+                u64 fn_find_cls   = load64(t + 6 * 8)
+                u64 fn_exc_clear  = load64(t + 17 * 8)
+                u64 fn_new_obj_a  = load64(t + 30 * 8)
+                u64 fn_get_cls    = load64(t + 31 * 8)
+                u64 fn_get_mid    = load64(t + 33 * 8)
+                u64 fn_call_obj_a = load64(t + 36 * 8)
+                u64 fn_call_voi_a = load64(t + 63 * 8)
+                u64 fn_get_smid   = load64(t + 113 * 8)
+                u64 fn_call_so_a  = load64(t + 116 * 8)
+                u64 fn_new_str    = load64(t + 167 * 8)
+                u64 fn_new_barr   = load64(t + 176 * 8)
+                u64 fn_set_breg   = load64(t + 208 * 8)
+
+                u64[3] args
+                u64 acls   = call_ptr(fn_get_cls, env, clazz)
+                u64 m_gcr  = call_ptr(fn_get_mid, env, acls, "getContentResolver", "()Landroid/content/ContentResolver;")
+                u64 uri_c  = call_ptr(fn_find_cls, env, "android/net/Uri")
+                u64 cv_c   = call_ptr(fn_find_cls, env, "android/content/ContentValues")
+                if m_gcr != 0 && uri_c != 0 && cv_c != 0 {
+                    u64 cr = call_ptr(fn_call_obj_a, env, clazz, m_gcr, 0)
+                    u64 m_parse = call_ptr(fn_get_smid, env, uri_c, "parse", "(Ljava/lang/String;)Landroid/net/Uri;")
+                    u64 m_cv_init = call_ptr(fn_get_mid, env, cv_c, "<init>", "()V")
+                    u64 m_cv_put  = call_ptr(fn_get_mid, env, cv_c, "put", "(Ljava/lang/String;Ljava/lang/String;)V")
+                    if cr != 0 && m_parse != 0 && m_cv_init != 0 && m_cv_put != 0 {
+                        store64(args + 0, call_ptr(fn_new_str, env, "content://media/external/downloads"))
+                        u64 dl_uri = call_ptr(fn_call_so_a, env, uri_c, m_parse, args)
+                        u64 cv = call_ptr(fn_new_obj_a, env, cv_c, m_cv_init, 0)
+                        if dl_uri != 0 && cv != 0 {
+                            store64(args + 0, call_ptr(fn_new_str, env, "_display_name"))
+                            store64(args + 8, call_ptr(fn_new_str, env, disp_name))
+                            call_ptr(fn_call_voi_a, env, cv, m_cv_put, args)
+
+                            store64(args + 0, call_ptr(fn_new_str, env, "mime_type"))
+                            store64(args + 8, call_ptr(fn_new_str, env, "application/vnd.android.package-archive"))
+                            call_ptr(fn_call_voi_a, env, cv, m_cv_put, args)
+
+                            store64(args + 0, call_ptr(fn_new_str, env, "relative_path"))
+                            store64(args + 8, call_ptr(fn_new_str, env, "Download/Kyrbis"))
+                            call_ptr(fn_call_voi_a, env, cv, m_cv_put, args)
+
+                            u64 cr_c = call_ptr(fn_get_cls, env, cr)
+                            u64 m_ins = call_ptr(fn_get_mid, env, cr_c, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;")
+                            u64 m_oos = call_ptr(fn_get_mid, env, cr_c, "openOutputStream", "(Landroid/net/Uri;)Ljava/io/OutputStream;")
+                            if m_ins != 0 && m_oos != 0 {
+                                store64(args + 0, dl_uri)
+                                store64(args + 8, cv)
+                                u64 out_uri = call_ptr(fn_call_obj_a, env, cr, m_ins, args)
+                                if out_uri != 0 {
+                                    store64(args + 0, out_uri)
+                                    u64 os = call_ptr(fn_call_obj_a, env, cr, m_oos, args)
+                                    if os != 0 {
+                                        u64 os_c = call_ptr(fn_get_cls, env, os)
+                                        u64 m_wr = call_ptr(fn_get_mid, env, os_c, "write", "([B)V")
+                                        u64 m_fl = call_ptr(fn_get_mid, env, os_c, "flush", "()V")
+                                        u64 m_cl = call_ptr(fn_get_mid, env, os_c, "close", "()V")
+                                        u64 jba = call_ptr(fn_new_barr, env, got)
+                                        if m_wr != 0 && jba != 0 {
+                                            call_ptr(fn_set_breg, env, jba, 0, got, fbuf)
+                                            store64(args + 0, jba)
+                                            call_ptr(fn_call_voi_a, env, os, m_wr, args)
+                                            if m_fl != 0 { call_ptr(fn_call_voi_a, env, os, m_fl, 0) }
+                                            if m_cl != 0 { call_ptr(fn_call_voi_a, env, os, m_cl, 0) }
+                                            ok = 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                call_ptr(fn_exc_clear, env)
+            }
+            call_ptr(load64(vt + 5 * 8), vm)
+        }
+    }
+    free(fbuf)
+    return ok
 }
 
 // ---- Android OS Clipboard (ClipboardManager via JNI) & Disk Project Search ----
