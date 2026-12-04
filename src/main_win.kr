@@ -4,7 +4,6 @@
 // over shared cross-platform `ide_core.kr`.
 // Compiles multi-file projects in `.\workspace` using `krc.exe` via CreateProcessA + pipe.
 
-import "font_data_16.kr"
 import "font_data_24.kr"
 import "fb_renderer.kr"
 import "win32_platform.kr"

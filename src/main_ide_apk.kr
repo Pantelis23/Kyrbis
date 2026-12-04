@@ -6,7 +6,6 @@
 //   - Forked PIE ELF sandbox (`pie_exec.kr`) for both krc and user ARM64 binaries
 //   - Native soft keyboard (`ANativeActivity_showSoftInput` + `jni_enable_focus_ui_thread`)
 
-import "font_data_16.kr"
 import "font_data_24.kr"
 import "fb_renderer.kr"
 import "pie_exec.kr"

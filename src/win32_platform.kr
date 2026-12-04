@@ -67,26 +67,6 @@ static u64 p_StretchDIBits     = 0
 static u64 p_CreateBitmap      = 0
 static u64 p_DeleteObject      = 0
 
-// ole32.dll (COM ITaskbarList3 for taskbar hover Prev / Play-Pause / Next buttons)
-static u64 p_CoInitializeEx    = 0
-static u64 p_CoCreateInstance  = 0
-static u64 g_msg_tbc           = 0
-static u64 g_tbl3              = 0
-static u64 g_tbl3_added        = 0
-static u64 g_tbl3_playing      = 2
-static u64 g_ico_prev          = 0
-static u64 g_ico_play          = 0
-static u64 g_ico_pause         = 0
-static u64 g_ico_next          = 0
-
-// winmm.dll
-static u64 p_waveOutOpen            = 0
-static u64 p_waveOutPrepareHeader   = 0
-static u64 p_waveOutUnprepareHeader = 0
-static u64 p_waveOutWrite           = 0
-static u64 p_waveOutReset           = 0
-static u64 p_waveOutClose           = 0
-
 // kernel32.dll (dynamic)
 static u64 p_CreateThread       = 0
 static u64 p_FindFirstFileA     = 0
@@ -95,8 +75,6 @@ static u64 p_FindClose          = 0
 static u64 p_GetFileAttributesA = 0
 static u64 p_GetModuleHandleA   = 0
 
-// comdlg32.dll (native Windows file picker)
-static u64 p_GetOpenFileNameA   = 0
 static u64 g_win_ctrl           = 0
 static u64 g_win_shift          = 0
 static u64 g_win_alt            = 0
@@ -214,10 +192,9 @@ fn win_init_apis() -> i64 {
     old_prot[0] = 0
     VirtualProtect(page, 4096, 0x20, old_prot)
 
-    // Load DLLs and resolve exports
+    // Load DLLs and resolve exports (user32, gdi32, kernel32 only)
     u64 m_u32 = LoadLibraryA("user32.dll")
     u64 m_g32 = LoadLibraryA("gdi32.dll")
-    u64 m_wmm = LoadLibraryA("winmm.dll")
     u64 m_k32 = LoadLibraryA("kernel32.dll")
     if m_u32 == 0 || m_g32 == 0 || m_k32 == 0 { return 0 - 2 }
 
@@ -236,7 +213,6 @@ fn win_init_apis() -> i64 {
     p_AdjustWindowRect  = GetProcAddress(m_u32, "AdjustWindowRect")
     p_GetClientRect     = GetProcAddress(m_u32, "GetClientRect")
     p_ValidateRect      = GetProcAddress(m_u32, "ValidateRect")
-    p_RegisterWindowMessageA = GetProcAddress(m_u32, "RegisterWindowMessageA")
     p_CreateIconIndirect = GetProcAddress(m_u32, "CreateIconIndirect")
     p_GetWindowLongPtrA  = GetProcAddress(m_u32, "GetWindowLongPtrA")
     p_SetWindowLongPtrA  = GetProcAddress(m_u32, "SetWindowLongPtrA")
@@ -246,34 +222,9 @@ fn win_init_apis() -> i64 {
     p_GetMonitorInfoA    = GetProcAddress(m_u32, "GetMonitorInfoA")
     p_ScreenToClient     = GetProcAddress(m_u32, "ScreenToClient")
 
-    u64 m_sh32 = LoadLibraryA("shell32.dll")
-    if m_sh32 != 0 {
-        p_DragAcceptFiles = GetProcAddress(m_sh32, "DragAcceptFiles")
-        p_DragQueryFileA  = GetProcAddress(m_sh32, "DragQueryFileA")
-        p_DragFinish      = GetProcAddress(m_sh32, "DragFinish")
-    }
-
     p_StretchDIBits     = GetProcAddress(m_g32, "StretchDIBits")
     p_CreateBitmap      = GetProcAddress(m_g32, "CreateBitmap")
     p_DeleteObject      = GetProcAddress(m_g32, "DeleteObject")
-
-    u64 m_ole = LoadLibraryA("ole32.dll")
-    if m_ole != 0 {
-        p_CoInitializeEx   = GetProcAddress(m_ole, "CoInitializeEx")
-        p_CoCreateInstance = GetProcAddress(m_ole, "CoCreateInstance")
-    }
-    if p_RegisterWindowMessageA != 0 {
-        g_msg_tbc = w64_c1(p_RegisterWindowMessageA, "TaskbarButtonCreated") & 0xFFFFFFFF
-    }
-
-    if m_wmm != 0 {
-        p_waveOutOpen            = GetProcAddress(m_wmm, "waveOutOpen")
-        p_waveOutPrepareHeader   = GetProcAddress(m_wmm, "waveOutPrepareHeader")
-        p_waveOutUnprepareHeader = GetProcAddress(m_wmm, "waveOutUnprepareHeader")
-        p_waveOutWrite           = GetProcAddress(m_wmm, "waveOutWrite")
-        p_waveOutReset           = GetProcAddress(m_wmm, "waveOutReset")
-        p_waveOutClose           = GetProcAddress(m_wmm, "waveOutClose")
-    }
 
     p_CreateThread       = GetProcAddress(m_k32, "CreateThread")
     p_FindFirstFileA     = GetProcAddress(m_k32, "FindFirstFileA")
@@ -281,11 +232,6 @@ fn win_init_apis() -> i64 {
     p_FindClose          = GetProcAddress(m_k32, "FindClose")
     p_GetFileAttributesA = GetProcAddress(m_k32, "GetFileAttributesA")
     p_GetModuleHandleA   = GetProcAddress(m_k32, "GetModuleHandleA")
-
-    u64 m_cdlg = LoadLibraryA("comdlg32.dll")
-    if m_cdlg != 0 {
-        p_GetOpenFileNameA = GetProcAddress(m_cdlg, "GetOpenFileNameA")
-    }
 
     u64[1] freq
     freq[0] = 0
@@ -346,168 +292,8 @@ fn win_bind_ui(u64 ui, u64 fb_bytes) {
     g_active_fb_bytes = fb_bytes
 }
 
-// ---------------------------------------------------------------------------
-// Taskbar Hover Thumbnail Buttons (COM ITaskbarList3 + runtime 16x16 ARGB icons)
-// ---------------------------------------------------------------------------
-fn win_make_icon16(u64 kind) -> u64 {
-    if p_CreateBitmap == 0 || p_CreateIconIndirect == 0 { return 0 }
-    // 16x16 BGRA (1024 bytes = 128 u64) + 32-byte AND mask (4 u64)
-    u64[128] pix
-    u64[4] msk
-    u64 i = 0
-    while i < 128 { pix[i] = 0; i = i + 1 }
-    msk[0] = 0; msk[1] = 0; msk[2] = 0; msk[3] = 0
-    u64 pp = pix
-    u64 col = 0xFFFFFFFF
-
-    u64 y = 0
-    while y < 16 {
-        u64 x = 0
-        while x < 16 {
-            u64 on = 0
-            if kind == 0 {
-                // Prev: |<
-                if x >= 2 && x <= 3 && y >= 3 && y <= 12 { on = 1 }
-                if y >= 3 && y <= 12 {
-                    i64 dy = y - 7
-                    if dy < 0 { dy = 0 - dy }
-                    if x >= 6 + dy && x <= 13 { on = 1 }
-                }
-            } else if kind == 1 {
-                // Play: >
-                if y >= 2 && y <= 13 {
-                    i64 dy = y - 7
-                    if dy < 0 { dy = 0 - dy }
-                    if x >= 4 && x <= 12 - dy { on = 1 }
-                }
-            } else if kind == 2 {
-                // Pause: ||
-                if y >= 2 && y <= 13 && ((x >= 3 && x <= 6) || (x >= 9 && x <= 12)) { on = 1 }
-            } else {
-                // Next: >|
-                if x >= 12 && x <= 13 && y >= 3 && y <= 12 { on = 1 }
-                if y >= 3 && y <= 12 {
-                    i64 dy = y - 7
-                    if dy < 0 { dy = 0 - dy }
-                    if x >= 2 && x <= 9 - dy { on = 1 }
-                }
-            }
-            if on != 0 { store32(pp + (y * 16 + x) * 4, col) }
-            x = x + 1
-        }
-        y = y + 1
-    }
-
-    u64 hcol = w64_c5(p_CreateBitmap, 16, 16, 1, 32, pp)
-    u64 hmsk = w64_c5(p_CreateBitmap, 16, 16, 1, 1, msk)
-    if hcol == 0 || hmsk == 0 { return 0 }
-    u64[4] ii
-    ii[0] = 0; ii[1] = 0; ii[2] = 0; ii[3] = 0
-    store32(ii + 0, 1) // fIcon = TRUE
-    store64(ii + 16, hmsk)
-    store64(ii + 24, hcol)
-    u64 hico = w64_c1(p_CreateIconIndirect, ii)
-    if p_DeleteObject != 0 {
-        w64_c1(p_DeleteObject, hcol)
-        w64_c1(p_DeleteObject, hmsk)
-    }
-    return hico
-}
-
-fn win_fill_thumbbtn(u64 dst, u64 id, u64 hico, u64 tip_ascii) {
-    u64 i = 0
-    while i < 552 { store8(dst + i, 0); i = i + 1 }
-    store32(dst + 0, 14)      // THB_ICON(2) | THB_TOOLTIP(4) | THB_FLAGS(8)
-    store32(dst + 4, id)      // iId
-    store64(dst + 16, hico)   // hIcon
-    // ASCII -> UTF-16LE szTip[260] at +24
-    u64 k = 0
-    while k < 64 {
-        u64 ch = load8(tip_ascii + k)
-        store16(dst + 24 + k * 2, ch)
-        if ch == 0 { break }
-        k = k + 1
-    }
-    store32(dst + 544, 0)     // THBF_ENABLED
-}
-
-fn win_taskbar_attach(u64 hwnd) {
-    if hwnd == 0 || p_CoInitializeEx == 0 || p_CoCreateInstance == 0 { return }
-    if g_ico_prev == 0 {
-        g_ico_prev  = win_make_icon16(0)
-        g_ico_play  = win_make_icon16(1)
-        g_ico_pause = win_make_icon16(2)
-        g_ico_next  = win_make_icon16(3)
-    }
-    if g_tbl3 == 0 {
-        w64_c2(p_CoInitializeEx, 0, 2) // COINIT_APARTMENTTHREADED
-        // CLSID_TaskbarList {56FDF344-FD6D-11D0-958A-006097C9A090}
-        u64[2] clsid
-        store32(clsid + 0, 0x56FDF344)
-        store16(clsid + 4, 0xFD6D)
-        store16(clsid + 6, 0x11D0)
-        store8(clsid + 8,  0x95); store8(clsid + 9,  0x8A); store8(clsid + 10, 0x00); store8(clsid + 11, 0x60)
-        store8(clsid + 12, 0x97); store8(clsid + 13, 0xC9); store8(clsid + 14, 0xA0); store8(clsid + 15, 0x90)
-        // IID_ITaskbarList3 {EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}
-        u64[2] iid
-        store32(iid + 0, 0xEA1AFB91)
-        store16(iid + 4, 0x9E28)
-        store16(iid + 6, 0x4B86)
-        store8(iid + 8,  0x90); store8(iid + 9,  0xE9); store8(iid + 10, 0x9E); store8(iid + 11, 0x9F)
-        store8(iid + 12, 0x8A); store8(iid + 13, 0x5E); store8(iid + 14, 0xEF); store8(iid + 15, 0xAF)
-
-        u64[1] out_p
-        out_p[0] = 0
-        u64 hr = w64_c5(p_CoCreateInstance, clsid, 0, 1, iid, out_p)
-        if (hr & 0x80000000) != 0 || out_p[0] == 0 { return }
-        g_tbl3 = out_p[0]
-        u64 vt = load64(g_tbl3)
-        w64_c1(load64(vt + 3 * 8), g_tbl3) // HrInit()
-    }
-    u64 btns = VirtualAlloc(0, 4096, 0x3000, 0x04)
-    if btns == 0 { return }
-    win_fill_thumbbtn(btns + 0,    1001, g_ico_prev,  "Previous")
-    win_fill_thumbbtn(btns + 552,  1002, g_ico_pause, "Play / Pause")
-    win_fill_thumbbtn(btns + 1104, 1003, g_ico_next,  "Next")
-    u64 vt2 = load64(g_tbl3)
-    w64_c4(load64(vt2 + 15 * 8), g_tbl3, hwnd, 3, btns) // ThumbBarAddButtons
-    VirtualFree(btns, 0, 0x8000)
-    g_tbl3_added = 1
-    g_tbl3_playing = 1
-}
-
-fn win_taskbar_set_playing(u64 playing) {
-    if g_tbl3 == 0 || g_tbl3_added == 0 || g_active_xw == 0 { return }
-    if playing == g_tbl3_playing { return }
-    u64 hwnd = load64(g_active_xw + 0x00)
-    if hwnd == 0 { return }
-    u64 btn = VirtualAlloc(0, 4096, 0x3000, 0x04)
-    if btn == 0 { return }
-    if playing != 0 {
-        win_fill_thumbbtn(btn, 1002, g_ico_pause, "Pause")
-    } else {
-        win_fill_thumbbtn(btn, 1002, g_ico_play, "Play")
-    }
-    u64 vt = load64(g_tbl3)
-    w64_c4(load64(vt + 16 * 8), g_tbl3, hwnd, 1, btn) // ThumbBarUpdateButtons
-    VirtualFree(btn, 0, 0x8000)
-    g_tbl3_playing = playing
-}
-
 fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
     u64 xw = g_active_xw
-    if g_msg_tbc != 0 && msg == g_msg_tbc {
-        win_taskbar_attach(hwnd)
-        return 0
-    }
-    // WM_COMMAND = 0x0111 from taskbar thumbnail buttons (HIWORD(wp) == THBN_CLICKED = 0x1800)
-    if msg == 0x0111 && ((wp >> 16) & 0xFFFF) == 0x1800 {
-        u64 bid = wp & 0xFFFF
-        if bid == 1001 { win_push_ev(xw, 1, 80, 0, 0) }      // 'P' -> Prev
-        if bid == 1002 { win_push_ev(xw, 1, 0x0020, 0, 0) }  // Space -> Play/Pause
-        if bid == 1003 { win_push_ev(xw, 1, 78, 0, 0) }      // 'N' -> Next
-        return 0
-    }
     // WM_CLOSE = 0x0010, WM_DESTROY = 0x0002
     if msg == 0x0010 || msg == 0x0002 {
         win_push_ev(xw, 4, 0, 0, 0)
@@ -743,8 +529,6 @@ fn win_x11_open(u64 xw, u64 _disp, u64 _xauth, u64 w, u64 h) -> i64 {
     store64(xw + 0x00, hwnd)
     store64(xw + 0x08, hdc)
     store64(xw + 0x1000, 0)
-    if p_DragAcceptFiles != 0 { w64_c2(p_DragAcceptFiles, hwnd, 1) }
-    win_taskbar_attach(hwnd)
     return 0
 }
 
@@ -883,26 +667,6 @@ fn win_toggle_fullscreen(u64 xw) {
     }
 }
 
-fn win_pick_mp3_file(u64 xw, u64 out_path, u64 cap) -> u64 {
-    if p_GetOpenFileNameA == 0 || cap < 16 { return 0 }
-    store8(out_path, 0)
-    u64[20] ofn
-    u64 i = 0
-    while i < 20 { ofn[i] = 0; i = i + 1 }
-    u64 p = ofn
-    store32(p + 0,  152) // sizeof(OPENFILENAMEA) on x64
-    store64(p + 8,  load64(xw + 0x00)) // hwndOwner
-    store64(p + 24, "MP3 Audio (*.mp3)\x00*.mp3\x00All Files (*.*)\x00*.*\x00\x00")
-    store32(p + 44, 1)   // nFilterIndex
-    store64(p + 48, out_path)
-    store32(p + 56, cap) // nMaxFile
-    store64(p + 88, "Add MP3 Track")
-    store32(p + 96, 0x00081808) // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
-    u64 ok = w64_c1(p_GetOpenFileNameA, p) & 0xFFFFFFFF
-    if ok == 0 || load8(out_path) == 0 { return 0 }
-    return 1
-}
-
 fn win_x11_close(u64 xw) {
     u64 hwnd = load64(xw + 0x00)
     u64 hdc  = load64(xw + 0x08)
@@ -910,108 +674,4 @@ fn win_x11_close(u64 xw) {
     if hwnd != 0 { w64_c1(p_DestroyWindow, hwnd) }
     store64(xw + 0x00, 0)
     store64(xw + 0x08, 0)
-}
-
-// ---------------------------------------------------------------------------
-// Win32 Audio Output via winmm.dll waveOut (Drop-in for audio_pulse.kr)
-// krau layout (32 KiB):
-//   +0x00: hWaveOut (u64)
-//   +0x08: cur_buf  (u64, 0..3)
-//   +0x10..+0x1F: reserved
-//   +0x100: 4 x WAVEHDR (48 B each, stride 64 B -> 256 B)
-//   +0x200: 4 x 4608 B PCM ring slots (stride 5120 B -> 20480 B)
-// ---------------------------------------------------------------------------
-fn win_audio_open(u64 krau, u64 _sock, u64 rate) -> i64 {
-    if p_waveOutOpen == 0 { return 0 - 1 }
-    store64(krau + 0x00, 0)
-    store64(krau + 0x08, 0)
-
-    u64[4] wfx
-    wfx[0] = 0; wfx[1] = 0; wfx[2] = 0; wfx[3] = 0
-    u64 wp = wfx
-    store16(wp + 0,  1)          // WAVE_FORMAT_PCM
-    store16(wp + 2,  2)          // stereo
-    store32(wp + 4,  rate)       // nSamplesPerSec
-    store32(wp + 8,  rate * 4)   // nAvgBytesPerSec
-    store16(wp + 12, 4)          // nBlockAlign
-    store16(wp + 14, 16)         // wBitsPerSample
-    store16(wp + 16, 0)          // cbSize
-
-    u64[1] hwo
-    hwo[0] = 0
-    // waveOutOpen(&hwo, WAVE_MAPPER=-1, &wfx, 0, 0, CALLBACK_NULL=0)
-    u64 res = w64_c6(p_waveOutOpen, hwo, 0xFFFFFFFF, wp, 0, 0, 0)
-    if res != 0 || hwo[0] == 0 { return 0 - 1 }
-    store64(krau + 0x00, hwo[0])
-
-    // Pre-initialize 4 WAVEHDRs
-    u64 i = 0
-    while i < 4 {
-        u64 hdr = krau + 0x100 + i * 64
-        u64 j = 0
-        while j < 48 { store8(hdr + j, 0); j = j + 1 }
-        store64(hdr + 0,  krau + 0x200 + i * 5120) // lpData
-        store32(hdr + 8,  4608)                    // dwBufferLength
-        store32(hdr + 24, 0)                       // dwFlags (unused initially)
-        i = i + 1
-    }
-    return 0
-}
-
-fn win_audio_write(u64 krau, u64 pcm, u64 nbytes) -> i64 {
-    u64 hwo = load64(krau + 0x00)
-    if hwo == 0 || nbytes == 0 { return 0 - 1 }
-    if nbytes > 5120 { nbytes = 5120 }
-
-    u64 idx = load64(krau + 0x08)
-    u64 hdr = krau + 0x100 + idx * 64
-    u64 dst = krau + 0x200 + idx * 5120
-
-    // If this header was previously prepared, wait for WHDR_DONE (bit 0) then unprepare
-    u64 flags = load32(hdr + 24)
-    if (flags & 2) != 0 {
-        u64 spin = 0
-        while (load32(hdr + 24) & 1) == 0 && spin < 250 {
-            Sleep(2)
-            spin = spin + 1
-        }
-        w64_c3(p_waveOutUnprepareHeader, hwo, hdr, 48)
-    }
-
-    // Copy PCM into ring slot
-    u64 i = 0
-    while i + 8 <= nbytes {
-        store64(dst + i, load64(pcm + i))
-        i = i + 8
-    }
-    while i < nbytes {
-        store8(dst + i, load8(pcm + i))
-        i = i + 1
-    }
-
-    // Prepare & submit
-    store64(hdr + 0,  dst)
-    store32(hdr + 8,  nbytes)
-    store32(hdr + 24, 0)
-    if w64_c3(p_waveOutPrepareHeader, hwo, hdr, 48) != 0 { return 0 - 1 }
-    if w64_c3(p_waveOutWrite, hwo, hdr, 48) != 0 { return 0 - 1 }
-
-    store64(krau + 0x08, (idx + 1) & 3)
-    return nbytes
-}
-
-fn win_audio_close(u64 krau) {
-    u64 hwo = load64(krau + 0x00)
-    if hwo == 0 { return }
-    w64_c1(p_waveOutReset, hwo)
-    u64 i = 0
-    while i < 4 {
-        u64 hdr = krau + 0x100 + i * 64
-        if (load32(hdr + 24) & 2) != 0 {
-            w64_c3(p_waveOutUnprepareHeader, hwo, hdr, 48)
-        }
-        i = i + 1
-    }
-    w64_c1(p_waveOutClose, hwo)
-    store64(krau + 0x00, 0)
 }

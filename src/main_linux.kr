@@ -4,7 +4,6 @@
 // raw Linux syscalls over shared `ide_core.kr`.
 // Supports multi-file projects in `./workspace` (or argv[1]) with native `krc` + `execve`.
 
-import "font_data_16.kr"
 import "font_data_24.kr"
 import "fb_renderer.kr"
 import "x11_wire.kr"
@@ -454,79 +453,19 @@ fn lx_run_cmd(u64 exe, u64 argv_ptrs, u64 out_buf, u64 out_cap, u64 out_exit) ->
     return got
 }
 
+static u64 g_xw_handle = 0
+
 fn lx_os_clip_copy() {
     if g_clip_len == 0 { return }
-    u32[2] pfd
-    if lx_pipe2(pfd) != 0 { return }
-    i64 pr = load32(pfd + 0)
-    i64 pw = load32(pfd + 4)
-    i64 pid = lx_fork()
-    if pid < 0 { lx_close(pr); lx_close(pw); return }
-    if pid == 0 {
-        lx_dup2(pr, 0)
-        lx_close(pr); lx_close(pw)
-        u64[5] av
-        store64(av + 0, "/usr/bin/xclip")
-        store64(av + 8, "-selection")
-        store64(av + 16, "clipboard")
-        store64(av + 24, 0)
-        u64[2] ev
-        u8[80] de
-        u64 dp = ic_strcpy(de, "DISPLAY=", 20)
-        ic_strcat(de, dp, g_disp_str, 76)
-        store64(ev + 0, de); store64(ev + 8, 0)
-        lx_execve("/usr/bin/xclip", av, ev)
-        lx_exit_group(127)
-    }
-    lx_close(pr)
-    lx_write(pw, g_clip_buf, g_clip_len)
-    lx_close(pw)
+    kr_x11_clip_set(g_xw_handle, g_clip_buf, g_clip_len)
 }
 
 fn lx_os_clip_paste() {
-    u64[5] av
-    store64(av + 0, "/usr/bin/xclip")
-    store64(av + 8, "-selection")
-    store64(av + 16, "clipboard")
-    store64(av + 24, "-o")
-    store64(av + 32, 0)
-    u32[2] pfd
-    if lx_pipe2(pfd) == 0 {
-        i64 pr = load32(pfd + 0)
-        i64 pw = load32(pfd + 4)
-        i64 pid = lx_fork()
-        if pid == 0 {
-            lx_dup2(pw, 1); lx_close(pr); lx_close(pw)
-            u64[2] ev
-            u8[80] de
-            u64 dp = ic_strcpy(de, "DISPLAY=", 20)
-            ic_strcat(de, dp, g_disp_str, 76)
-            store64(ev + 0, de); store64(ev + 8, 0)
-            lx_execve("/usr/bin/xclip", av, ev)
-            lx_exit_group(127)
-        }
-        lx_close(pw)
-        if pid > 0 {
-            u64 got = 0
-            u8[512] tmp
-            while 1 == 1 {
-                i64 n = lx_read(pr, tmp, 512)
-                if n <= 0 { break }
-                if got + 1 < 524287 {
-                    u64 take = n
-                    if got + take >= 524287 { take = 524286 - got }
-                    ic_memcpy(g_clip_buf + got, tmp, take)
-                    got = got + take
-                }
-            }
-            lx_close(pr)
-            u32[2] wst; lx_wait4(pid, wst)
-            if got > 0 { store8(g_clip_buf + got, 0); g_clip_len = got }
-        } else {
-            lx_close(pr)
-        }
+    if g_xw_handle != 0 {
+        kr_x11_clip_request(g_xw_handle)
+    } else {
+        ide_paste_now()
     }
-    ide_paste_now()
 }
 
 fn lx_build_apk() {
@@ -866,6 +805,7 @@ fn main() -> u64 {
         println_str("Kyrbis: failed to connect to X11 display")
         return 1
     }
+    g_xw_handle = xw
 
     u64 fb_cap = win_w * win_h * 4
     u64 fb = alloc(fb_cap)
@@ -884,6 +824,13 @@ fn main() -> u64 {
                 if load64(ev + 8) != 0 { d = 3 }
                 if (load64(ev + 32) & 4) != 0 { ide_core_zoom_step(d) }
                 else { ide_core_wheel(load64(ev + 16), load64(ev + 24), d) }
+            } else if et == 9 {
+                u64 prop = load64(ev + 8)
+                if prop != 0 {
+                    u64 got = xw_clip_read_prop(xw, prop, g_clip_buf, 524280)
+                    if got > 0 { g_clip_len = got }
+                }
+                ide_paste_now()
             } else if et == 3 {
                 u64 nw = load64(ev + 8)
                 u64 nh = load64(ev + 16)

@@ -267,9 +267,12 @@ fn arf_sign8(u64 b) -> i64 {
     return b
 }
 
+fn fd16_blob() -> u64 { return 1 }
+
 @export
 fn kr_fb_measure_text(u64 blob, u64 txt, u64 scale_q8) -> u64 {
     if blob == 0 || txt == 0 { return 0 }
+    if blob == 1 { blob = fd24_blob(); scale_q8 = (scale_q8 * 171) / 256 }
     u64 w_q8 = 0
     u64 i = 0
     while i < 512 {
@@ -317,6 +320,7 @@ fn kr_fb_draw_text(u64 fb, u64 tx_ptr, u64 blob, u64 txt) {
     u64 rgb      = load64(tx_ptr + 56)
     u64 alpha    = load64(tx_ptr + 64)
 
+    if blob == 1 { blob = fd24_blob(); scale_q8 = (scale_q8 * 171) / 256 }
     if alpha == 0 || scale_q8 == 0 { return }
     u64 count = load16(blob + 12)
     u64 bmp_base = blob + 16 + count * 12

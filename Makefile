@@ -3,7 +3,7 @@ KERNRIFT_DIR ?= ../KernRift
 KRC_SRC ?= $(KERNRIFT_DIR)/src/main.kr
 KRC_STD ?= $(KERNRIFT_DIR)/std
 
-SHARED = src/ide_core.kr src/fb_renderer.kr src/font_data_16.kr src/font_data_24.kr
+SHARED = src/ide_core.kr src/fb_renderer.kr src/font_data_24.kr
 
 .PHONY: all linux linux-arm64 win macos apk clean install
 

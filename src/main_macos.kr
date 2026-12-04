@@ -10,7 +10,6 @@
 //   - Native macOS NSPasteboard clipboard + POSIX project file I/O
 
 import "fb_renderer.kr"
-import "font_data_16.kr"
 import "font_data_24.kr"
 import "ide_core.kr"
 

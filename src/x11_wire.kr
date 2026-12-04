@@ -420,6 +420,14 @@ fn kr_x11_open(u64 xw, u64 display_str, u64 xauth_path, u64 win_w, u64 win_h) ->
         xw_change_prop(xw, a_xa, 4, 32, tx + 512, 1) // XA_ATOM = 4
     }
 
+    // Intern native X11 CLIPBOARD atoms (zero xclip/xsel dependency!)
+    store64(xw + 0x2570, xw_intern_atom(xw, "CLIPBOARD", 9))
+    store64(xw + 0x2578, xw_intern_atom(xw, "UTF8_STRING", 11))
+    store64(xw + 0x2580, xw_intern_atom(xw, "TARGETS", 7))
+    store64(xw + 0x2588, xw_intern_atom(xw, "KYRBIS_CLIP", 11))
+    store64(xw + 0x2590, 0) // clip_ptr
+    store64(xw + 0x2598, 0) // clip_len
+
     // Fetch keyboard mapping for keycode -> keysym lookup
     xw_fetch_keymap(xw)
 
@@ -635,6 +643,136 @@ fn kr_x11_drop_clear(u64 xw) { store64(xw + 0x2600, 0) }
 //   type 6 = MotionNotify (a = 1, b = x, c = y)
 //   type 7 = Wheel (a = 1 up / 0 down, b = x, c = y)
 //   type 8 = DropFiles (read via kr_x11_drop_count / kr_x11_drop_path)
+fn kr_x11_clip_set(u64 xw, u64 ptr, u64 len) {
+    if xw == 0 { return }
+    store64(xw + 0x2590, ptr)
+    store64(xw + 0x2598, len)
+    u64 a_cb = load64(xw + 0x2570)
+    if a_cb == 0 { return }
+    u64 tx = xw + 0x100
+    // SetSelectionOwner (opcode 22, 16 bytes)
+    store8(tx + 0, 22); store8(tx + 1, 0); store16(tx + 2, 4)
+    store32(tx + 4, load64(xw + 0x28)) // owner = win_id
+    store32(tx + 8, a_cb)              // selection = CLIPBOARD
+    store32(tx + 12, 0)                // CurrentTime
+    xw_write_exact(load64(xw + 0x00), tx, 16)
+}
+
+fn kr_x11_clip_request(u64 xw) {
+    if xw == 0 { return }
+    u64 a_cb   = load64(xw + 0x2570)
+    u64 a_utf8 = load64(xw + 0x2578)
+    u64 a_prop = load64(xw + 0x2588)
+    if a_cb == 0 || a_utf8 == 0 || a_prop == 0 { return }
+    u64 tx = xw + 0x100
+    // ConvertSelection (opcode 24, 24 bytes)
+    store8(tx + 0, 24); store8(tx + 1, 0); store16(tx + 2, 6)
+    store32(tx + 4,  load64(xw + 0x28))
+    store32(tx + 8,  a_cb)
+    store32(tx + 12, a_utf8)
+    store32(tx + 16, a_prop)
+    store32(tx + 20, 0)
+    xw_write_exact(load64(xw + 0x00), tx, 24)
+}
+
+fn xw_clip_read_prop(u64 xw, u64 prop, u64 dst, u64 cap) -> u64 {
+    i64 fd = load64(xw + 0x00)
+    u64 tx = xw + 0x100
+    u64 rx = xw + 0x200
+    // GetProperty (opcode 20, delete=1, long_length=cap/4)
+    store8(tx + 0, 20); store8(tx + 1, 1); store16(tx + 2, 6)
+    store32(tx + 4,  load64(xw + 0x28))
+    store32(tx + 8,  prop)
+    store32(tx + 12, 0) // AnyPropertyType
+    store32(tx + 16, 0)
+    store32(tx + 20, cap / 4)
+    if xw_write_exact(fd, tx, 24) < 0 { return 0 }
+    while 1 == 1 {
+        if xw_read_exact(fd, rx, 32) < 0 { return 0 }
+        if load8(rx) == 1 { break }
+    }
+    u64 extra_bytes = load32(rx + 4) * 4
+    u64 fmt = load8(rx + 1)
+    u64 nitems = load32(rx + 16)
+    u64 got = 0
+    if fmt == 8 && nitems > 0 {
+        u64 want = nitems
+        if want + 1 > cap { want = cap - 1 }
+        u64 rem = extra_bytes
+        while rem > 0 {
+            u64 chunk = rem; if chunk > 4096 { chunk = 4096 }
+            if xw_read_exact(fd, rx, chunk) < 0 { break }
+            if got < want {
+                u64 take = want - got
+                if take > chunk { take = chunk }
+                u64 j = 0
+                while j < take { store8(dst + got + j, load8(rx + j)); j = j + 1 }
+                got = got + take
+            }
+            rem = rem - chunk
+        }
+    } else {
+        while extra_bytes > 0 {
+            u64 chunk = extra_bytes; if chunk > 4096 { chunk = 4096 }
+            if xw_read_exact(fd, rx, chunk) < 0 { break }
+            extra_bytes = extra_bytes - chunk
+        }
+    }
+    store8(dst + got, 0)
+    return got
+}
+
+fn xw_clip_handle_req(u64 xw, u64 rx) {
+    i64 fd   = load64(xw + 0x00)
+    u64 ts   = load32(rx + 4)
+    u64 req  = load32(rx + 12)
+    u64 sel  = load32(rx + 16)
+    u64 tgt  = load32(rx + 20)
+    u64 prop = load32(rx + 24)
+    if prop == 0 { prop = tgt }
+    u64 a_tgt  = load64(xw + 0x2580)
+    u64 a_utf8 = load64(xw + 0x2578)
+    u64 out_prop = 0
+    u64 tx = xw + 0x100
+    if tgt == a_tgt {
+        // Respond with TARGETS = [TARGETS, UTF8_STRING, STRING(31)]
+        store8(tx + 0, 18); store8(tx + 1, 0); store16(tx + 2, 9) // 24 + 12 = 36 bytes = 9 dwords
+        store32(tx + 4, req); store32(tx + 8, prop); store32(tx + 12, 4) // XA_ATOM
+        store8(tx + 16, 32); store8(tx + 17, 0); store8(tx + 18, 0); store8(tx + 19, 0)
+        store32(tx + 20, 3)
+        store32(tx + 24, a_tgt); store32(tx + 28, a_utf8); store32(tx + 32, 31)
+        xw_write_exact(fd, tx, 36)
+        out_prop = prop
+    } else if tgt == a_utf8 || tgt == 31 {
+        u64 cptr = load64(xw + 0x2590)
+        u64 clen = load64(xw + 0x2598)
+        if cptr != 0 && clen > 0 && clen < 60000 {
+            u64 pad = (4 - (clen & 3)) & 3
+            u64 dwords = 6 + (clen + pad) / 4
+            store8(tx + 0, 18); store8(tx + 1, 0); store16(tx + 2, dwords)
+            store32(tx + 4, req); store32(tx + 8, prop); store32(tx + 12, tgt)
+            store8(tx + 16, 8); store8(tx + 17, 0); store8(tx + 18, 0); store8(tx + 19, 0)
+            store32(tx + 20, clen)
+            xw_write_exact(fd, tx, 24)
+            xw_write_exact(fd, cptr, clen)
+            if pad > 0 { store32(tx, 0); xw_write_exact(fd, tx, pad) }
+            out_prop = prop
+        }
+    }
+    // SendEvent (opcode 25) SelectionNotify (31) to requestor
+    u64 i = 0
+    while i < 44 { store8(tx + i, 0); i = i + 1 }
+    store8(tx + 0, 25); store8(tx + 1, 0); store16(tx + 2, 11)
+    store32(tx + 4, req); store32(tx + 8, 0)
+    store8(tx + 12, 31) // SelectionNotify
+    store32(tx + 16, ts)
+    store32(tx + 20, req)
+    store32(tx + 24, sel)
+    store32(tx + 28, tgt)
+    store32(tx + 32, out_prop)
+    xw_write_exact(fd, tx, 44)
+}
+
 fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
     store64(out_ev + 0, 0)
     i64 fd = load64(xw + 0x00)
@@ -709,9 +847,18 @@ fn x11_poll_event(u64 xw, u64 out_ev) -> u64 {
             store64(out_ev + 8, nw)
             store64(out_ev + 16, nh)
             return 3
+        } else if code == 30 {
+            // SelectionRequest (another app wants our CLIPBOARD)
+            xw_clip_handle_req(xw, rx)
         } else if code == 31 {
-            // SelectionNotify: property at rx+20
+            // SelectionNotify: selection at rx+12, property at rx+20
+            u64 sel  = load32(rx + 12)
             u64 prop = load32(rx + 20)
+            if sel != 0 && sel == load64(xw + 0x2570) {
+                store64(out_ev + 0, 9)
+                store64(out_ev + 8, prop)
+                return 9
+            }
             u64 cnt = 0
             if prop != 0 { cnt = xw_xdnd_read_prop(xw, prop) }
             u64 src_w = load64(xw + 0x2560)
