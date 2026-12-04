@@ -472,13 +472,28 @@ fn lx_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
     lx_save_all_tabs()
     u64 atab = ide_tab_active()
+    u8[64] app_lbl
+    u8[64] apk_slug
+    u8[64] pkg_slug
+    u8[128] arg_pkg
+    u8[128] arg_lbl
+    ide_extract_app_name(tab_buf(atab), tab_len(atab), app_lbl, 63)
+    ide_sanitize_slug(app_lbl, apk_slug, 48, 0)
+    ide_sanitize_slug(app_lbl, pkg_slug, 48, 1)
+    u64 pp = ic_strcpy(arg_pkg, "--apk-pkg=org.heniokhos.", 60)
+    ic_strcat(arg_pkg, pp, pkg_slug, 127)
+    u64 lp = ic_strcpy(arg_lbl, "--apk-label=", 32)
+    ic_strcat(arg_lbl, lp, app_lbl, 127)
+
     u8[512] src_path
     u8[512] apk_path
     u64 p = ic_strcpy(src_path, g_proj_dir, 400)
     p = ic_strcat(src_path, p, "/", 405)
     ic_strcat(src_path, p, tab_fname(atab), 500)
-    p = ic_strcpy(apk_path, g_proj_dir, 420)
-    ic_strcat(apk_path, p, "/MyApp.apk", 500)
+    p = ic_strcpy(apk_path, g_proj_dir, 400)
+    p = ic_strcat(apk_path, p, "/", 405)
+    p = ic_strcat(apk_path, p, apk_slug, 480)
+    ic_strcat(apk_path, p, ".apk", 500)
 
     u64[12] av
     store64(av + 0,  g_krc_bin)
@@ -486,8 +501,8 @@ fn lx_build_apk() {
     store64(av + 16, "--arch=arm64")
     store64(av + 24, "--target=android")
     store64(av + 32, "--apk-min-sdk=21")
-    store64(av + 40, "--apk-pkg=org.heniokhos.userapp")
-    store64(av + 48, "--apk-label=MyApp")
+    store64(av + 40, arg_pkg)
+    store64(av + 48, arg_lbl)
     store64(av + 56, src_path)
     store64(av + 64, "-o")
     store64(av + 72, apk_path)

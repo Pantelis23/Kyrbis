@@ -364,10 +364,22 @@ fn win_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
     win_save_all_tabs()
     u64 atab = ide_tab_active()
+    u8[64] app_lbl
+    u8[64] apk_slug
+    u8[64] pkg_slug
+    ide_extract_app_name(tab_buf(atab), tab_len(atab), app_lbl, 63)
+    ide_sanitize_slug(app_lbl, apk_slug, 48, 0)
+    ide_sanitize_slug(app_lbl, pkg_slug, 48, 1)
     u8[512] cmd
-    u64 p = ic_strcpy(cmd, "krc.exe --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-pkg=org.heniokhos.userapp --apk-label=MyApp workspace\\", 400)
-    p = ic_strcat(cmd, p, tab_fname(atab), 460)
-    ic_strcat(cmd, p, " -o workspace\\MyApp.apk", 508)
+    u64 p = ic_strcpy(cmd, "krc.exe --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-pkg=org.heniokhos.", 200)
+    p = ic_strcat(cmd, p, pkg_slug, 260)
+    p = ic_strcat(cmd, p, " \"--apk-label=", 290)
+    p = ic_strcat(cmd, p, app_lbl, 360)
+    p = ic_strcat(cmd, p, "\" workspace\\", 390)
+    p = ic_strcat(cmd, p, tab_fname(atab), 440)
+    p = ic_strcat(cmd, p, " -o workspace\\", 460)
+    p = ic_strcat(cmd, p, apk_slug, 500)
+    ic_strcat(cmd, p, ".apk", 508)
     u64[1] c_exit
     u64 t0 = ide_now_ms()
     u64 clen = win_run_cmd(cmd, g_con_buf, 32760, c_exit)
@@ -378,7 +390,10 @@ fn win_build_apk() {
         g_con_len = clen; g_run_state = 3
         ide_parse_console_error()
     } else {
-        g_con_len = ic_strcpy(g_con_buf, "SIGNED APK BUILT: workspace\\MyApp.apk\n", 32760)
+        u64 cp = ic_strcpy(g_con_buf, "SIGNED APK BUILT: workspace\\", 32760)
+        cp = ic_strcat(g_con_buf, cp, apk_slug, 32760)
+        cp = ic_strcat(g_con_buf, cp, ".apk\n", 32760)
+        g_con_len = cp
         g_run_state = 2
     }
     g_run_busy = 0
