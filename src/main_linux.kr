@@ -91,6 +91,8 @@ static u64 g_proj_dir = 0 // 256B
 static u64 g_krc_bin  = 0 // 256B
 static u64 g_disp_str = 0 // 64B
 static u64 g_xauth    = 0 // 256B
+static u64 g_home_dir = 0 // 256B
+static u64 g_last_git_tab = 999
 static u64 g_envp_raw = 0
 
 fn lx_read_env() {
@@ -114,6 +116,7 @@ fn lx_read_env() {
             ic_strcpy(g_xauth, s + 11, 250)
         } else if sl > 5 && ic_streq_n(s, 5, "HOME=") != 0 {
             ic_strcpy(home, s + 5, 250)
+            ic_strcpy(g_home_dir, s + 5, 250)
         }
         i = i + sl + 1
     }
@@ -139,6 +142,163 @@ fn lx_read_env() {
         ic_strcpy(g_krc_bin, "/usr/bin/krc", 250)
     }
     dealloc(buf)
+}
+
+fn lx_parse_u64_line(u64 s, u64 le) -> u64 {
+    u64 v = 0
+    while s < le && load8(s) >= 48 && load8(s) <= 57 {
+        v = v * 10 + (load8(s) - 48)
+        s = s + 1
+    }
+    return v
+}
+
+fn lx_load_cfg() {
+    if load8(g_home_dir) == 0 { return }
+    u8[320] path
+    u64 p = ic_strcpy(path, g_home_dir, 260)
+    ic_strcat(path, p, "/.config/kyrbis.conf", 315)
+    i64 fd = lx_open(path, 0, 0)
+    if fd < 0 { return }
+    u8[512] buf
+    i64 n = lx_read(fd, buf, 510)
+    lx_close(fd)
+    if n <= 0 { return }
+    store8(buf + n, 0)
+    u64 i = 0
+    while i < n {
+        u64 ls = i
+        while i < n && load8(buf + i) != 10 { i = i + 1 }
+        u64 le = i
+        if le > ls + 5 && ic_streq_n(buf + ls, 5, "zoom=") != 0 {
+            u64 v = lx_parse_u64_line(buf + ls + 5, buf + le)
+            if v >= 160 && v <= 448 { g_zoom_q8 = v }
+        } else if le > ls + 7 && ic_streq_n(buf + ls, 7, "side_w=") != 0 {
+            u64 v = lx_parse_u64_line(buf + ls + 7, buf + le)
+            if v >= 140 && v <= 420 { g_side_w_user = v }
+        } else if le > ls + 7 && ic_streq_n(buf + ls, 7, "ed_pct=") != 0 {
+            u64 v = lx_parse_u64_line(buf + ls + 7, buf + le)
+            if v >= 25 && v <= 85 { g_ed_pct = v }
+        } else if le > ls + 5 && ic_streq_n(buf + ls, 5, "wrap=") != 0 {
+            u64 v = lx_parse_u64_line(buf + ls + 5, buf + le)
+            if v <= 1 { g_word_wrap = v }
+        }
+        if i < n { i = i + 1 }
+    }
+}
+
+fn lx_save_cfg() {
+    g_cfg_dirty = 0
+    if load8(g_home_dir) == 0 { return }
+    u8[320] dir
+    u64 dp = ic_strcpy(dir, g_home_dir, 260)
+    ic_strcat(dir, dp, "/.config", 315)
+    lx_mkdir(dir, 0x1ED)
+    u8[320] path
+    u64 p = ic_strcpy(path, dir, 280)
+    ic_strcat(path, p, "/kyrbis.conf", 315)
+    u8[256] out
+    u64 o = ic_strcpy(out, "zoom=", 250)
+    o = ic_append_u64(out, o, g_zoom_q8, 250)
+    o = ic_strcat(out, o, "\nside_w=", 250)
+    o = ic_append_u64(out, o, g_side_w_user, 250)
+    o = ic_strcat(out, o, "\ned_pct=", 250)
+    o = ic_append_u64(out, o, g_ed_pct, 250)
+    o = ic_strcat(out, o, "\nwrap=", 250)
+    o = ic_append_u64(out, o, g_word_wrap, 250)
+    o = ic_strcat(out, o, "\n", 250)
+    i64 fd = lx_open(path, 577, 0x1A4)
+    if fd >= 0 { lx_write(fd, out, o); lx_close(fd) }
+}
+
+fn lx_refresh_git() {
+    ide_git_clear()
+    ide_gdiff_clear()
+    u64 tmp = alloc(16384)
+    if tmp == 0 { return }
+    u64[1] gx
+    u64[6] argv_st
+    store64(argv_st + 0,  "/usr/bin/git")
+    store64(argv_st + 8,  "-C")
+    store64(argv_st + 16, g_proj_dir)
+    store64(argv_st + 24, "status")
+    store64(argv_st + 32, "--porcelain")
+    store64(argv_st + 40, 0)
+    u64 sn = lx_run_cmd("/usr/bin/git", argv_st, tmp, 16380, gx)
+    if load64(gx) == 0 && sn > 0 {
+        u64 p = 0
+        while p < sn {
+            u64 ls = p
+            while p < sn && load8(tmp + p) != 10 { p = p + 1 }
+            if p >= ls + 4 {
+                u64 c0 = load8(tmp + ls)
+                u64 c1 = load8(tmp + ls + 1)
+                u64 code = 1 // M
+                if c0 == 63 && c1 == 63 { code = 2 } // ??
+                else if c0 == 65 { code = 3 }        // A
+                u64 pl = p - (ls + 3)
+                if pl > 0 && pl < 120 {
+                    u8[128] gp
+                    ic_memcpy(gp, tmp + ls + 3, pl)
+                    store8(gp + pl, 0)
+                    ide_git_add(gp, code)
+                }
+            }
+            if p < sn { p = p + 1 }
+        }
+    }
+    // Gutter diff hunks for active tab
+    u64 afn = tab_fname(g_tab_cur)
+    if afn != 0 && load8(afn) != 0 {
+        u64[8] argv_df
+        store64(argv_df + 0,  "/usr/bin/git")
+        store64(argv_df + 8,  "-C")
+        store64(argv_df + 16, g_proj_dir)
+        store64(argv_df + 24, "diff")
+        store64(argv_df + 32, "-U0")
+        store64(argv_df + 40, "--")
+        store64(argv_df + 48, afn)
+        store64(argv_df + 56, 0)
+        u64 dn = lx_run_cmd("/usr/bin/git", argv_df, tmp, 16380, gx)
+        if load64(gx) == 0 && dn > 0 {
+            u64 p = 0
+            while p < dn {
+                u64 ls = p
+                while p < dn && load8(tmp + p) != 10 { p = p + 1 }
+                if p > ls + 8 && load8(tmp + ls) == 64 && load8(tmp + ls + 1) == 64 && load8(tmp + ls + 2) == 32 {
+                    // Parse "@@ -old_s[,old_c] +new_s[,new_c] @@"
+                    u64 k = ls + 4
+                    u64 old_c = 1
+                    while k < p && load8(tmp + k) != 32 && load8(tmp + k) != 44 { k = k + 1 }
+                    if k < p && load8(tmp + k) == 44 {
+                        k = k + 1; old_c = 0
+                        while k < p && load8(tmp + k) >= 48 && load8(tmp + k) <= 57 { old_c = old_c * 10 + (load8(tmp + k) - 48); k = k + 1 }
+                    }
+                    while k < p && load8(tmp + k) != 43 { k = k + 1 }
+                    if k < p && load8(tmp + k) == 43 {
+                        k = k + 1
+                        u64 ns = 0
+                        while k < p && load8(tmp + k) >= 48 && load8(tmp + k) <= 57 { ns = ns * 10 + (load8(tmp + k) - 48); k = k + 1 }
+                        u64 nc = 1
+                        if k < p && load8(tmp + k) == 44 {
+                            k = k + 1; nc = 0
+                            while k < p && load8(tmp + k) >= 48 && load8(tmp + k) <= 57 { nc = nc * 10 + (load8(tmp + k) - 48); k = k + 1 }
+                        }
+                        u64 kind = 2
+                        if old_c == 0 { kind = 1 }
+                        u64 li = 0
+                        while li < nc && li < 64 {
+                            ide_gdiff_add(ns + li, kind)
+                            li = li + 1
+                        }
+                    }
+                }
+                if p < dn { p = p + 1 }
+            }
+        }
+    }
+    dealloc(tmp)
+    g_last_git_tab = g_tab_cur
 }
 
 fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) {
@@ -430,9 +590,23 @@ fn lx_compile_and_run() {
 
     u64[8] argv_krc
     store64(argv_krc + 0,  g_krc_bin)
-    if get_arch_id() == 2 { store64(argv_krc + 8, "--arch=arm64") }
-    else { store64(argv_krc + 8, "--arch=x86_64") }
-    store64(argv_krc + 16, "--target=linux")
+    if g_build_target == 2 {
+        store64(argv_krc + 8,  "--arch=x86_64")
+        store64(argv_krc + 16, "--target=windows")
+        p = ic_strcpy(bin_path, g_proj_dir, 420); ic_strcat(bin_path, p, "/ide_out.exe", 500)
+    } else if g_build_target == 3 {
+        store64(argv_krc + 8,  "--arch=arm64")
+        store64(argv_krc + 16, "--target=linux")
+        p = ic_strcpy(bin_path, g_proj_dir, 420); ic_strcat(bin_path, p, "/ide_out_arm64", 500)
+    } else if g_build_target == 4 {
+        store64(argv_krc + 8,  "--arch=arm64")
+        store64(argv_krc + 16, "--target=macos")
+        p = ic_strcpy(bin_path, g_proj_dir, 420); ic_strcat(bin_path, p, "/ide_out_macos", 500)
+    } else {
+        if get_arch_id() == 2 { store64(argv_krc + 8, "--arch=arm64") }
+        else { store64(argv_krc + 8, "--arch=x86_64") }
+        store64(argv_krc + 16, "--target=linux")
+    }
     store64(argv_krc + 24, src_path)
     store64(argv_krc + 32, "-o")
     store64(argv_krc + 40, bin_path)
@@ -455,6 +629,16 @@ fn lx_compile_and_run() {
     g_con_len = clen
     ide_parse_console_error()
 
+    // Cross-compiled target: stop after successful build without executing host-incompatible binary
+    if g_build_target == 2 || g_build_target == 3 || g_build_target == 4 {
+        g_run_ms = 0
+        g_run_exit = 0
+        g_run_state = 2
+        if clen == 0 { g_con_len = ic_strcpy(g_con_buf, "Cross-build succeeded.\n", 32760) }
+        g_run_busy = 0
+        return
+    }
+
     u64[2] argv_run
     store64(argv_run + 0, bin_path)
     store64(argv_run + 8, 0)
@@ -474,11 +658,15 @@ fn lx_run_make() {
     g_run_state = 1
     g_con_scroll = 0
     lx_save_all_tabs()
-    u64[5] argv_mk
+    u8[300] krc_arg
+    u64 kp = ic_strcpy(krc_arg, "KRC=", 20)
+    ic_strcat(krc_arg, kp, g_krc_bin, 295)
+    u64[6] argv_mk
     store64(argv_mk + 0,  "/usr/bin/make")
     store64(argv_mk + 8,  "-C")
     store64(argv_mk + 16, g_proj_dir)
-    store64(argv_mk + 24, 0)
+    store64(argv_mk + 24, krc_arg)
+    store64(argv_mk + 32, 0)
     u64[1] m_exit
     u64 t0 = ide_now_ms()
     u64 mlen = lx_run_cmd("/usr/bin/make", argv_mk, g_con_buf, 32760, m_exit)
@@ -628,14 +816,22 @@ fn lx_open_project_dir(u64 dir) {
         g_tab_cnt = 0
         g_tab_cur = 0
         g_act_flags = 0
-        // Open main.kr if present, else first .kr file
+        // Open main.kr if present, else first .kr file, else first project file
         u64 pick = g_proj_pool
+        u64 has_kr = 0
         u64 i = 0
         while i < g_proj_cnt {
-            if ic_streq(g_proj_pool + i * 128, "main.kr") != 0 { pick = g_proj_pool + i * 128; break }
+            u64 fnm = g_proj_pool + i * 128
+            if ic_streq(fnm, "main.kr") != 0 || ic_ends_with(fnm, ic_strlen(fnm), "/main.kr") != 0 {
+                pick = fnm; break
+            }
+            if has_kr == 0 && ic_ends_with(fnm, ic_strlen(fnm), ".kr") != 0 {
+                pick = fnm; has_kr = 1
+            }
             i = i + 1
         }
         lx_open_disk_file(pick)
+        lx_refresh_git()
     } else {
         lx_save_all_tabs()
     }
@@ -646,13 +842,16 @@ fn main() -> u64 {
     g_krc_bin  = alloc(256)
     g_disp_str = alloc(64)
     g_xauth    = alloc(256)
+    g_home_dir = alloc(256)
     ic_memset(g_proj_dir, 0, 256)
     ic_memset(g_krc_bin,  0, 256)
     ic_memset(g_disp_str, 0, 64)
     ic_memset(g_xauth,    0, 256)
+    ic_memset(g_home_dir, 0, 256)
 
     lx_read_env()
     ide_core_init(0) // desktop mode
+    lx_load_cfg()
     if cli_argc > 1 && cli_argv != 0 {
         lx_open_project_dir(load64(cli_argv + 8))
     } else {
@@ -701,14 +900,15 @@ fn main() -> u64 {
 
         u64 act = g_act_flags
         g_act_flags = 0
-        if (act & 2)  != 0 { lx_save_all_tabs() }
-        if (act & 16) != 0 { lx_scan_project() }
+        if (act & 2)  != 0 { lx_save_all_tabs(); lx_refresh_git() }
+        if (act & 16) != 0 { lx_scan_project(); lx_refresh_git() }
         if (act & 8)  != 0 {
             lx_open_disk_file(g_req_open_fname)
             if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+            lx_refresh_git()
         }
-        if (act & 32)  != 0 { lx_rename_file(g_req_old_fname, g_req_new_fname) }
-        if (act & 64)  != 0 { lx_delete_file(g_req_del_fname) }
+        if (act & 32)  != 0 { lx_rename_file(g_req_old_fname, g_req_new_fname); lx_refresh_git() }
+        if (act & 64)  != 0 { lx_delete_file(g_req_del_fname); lx_refresh_git() }
         if (act & 128)  != 0 { lx_open_project_dir(g_req_dir_path) }
         if (act & 256)  != 0 { lx_os_clip_copy() }
         if (act & 512)  != 0 { lx_os_clip_paste() }
@@ -716,6 +916,8 @@ fn main() -> u64 {
         if (act & 2048) != 0 { lx_search_disk_project() }
         if (act & 4096) != 0 { lx_run_make() }
         if (act & 1)    != 0 { lx_compile_and_run() }
+        if g_tab_cur != g_last_git_tab { lx_refresh_git() }
+        if g_cfg_dirty != 0 { lx_save_cfg() }
 
         ide_core_render(fb, win_w, win_h)
         kr_x11_present(xw, fb, win_w, win_h)

@@ -37,8 +37,8 @@ Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 \
 		--apk-pkg=org.heniokhos.kyrbis \
 		--apk-label="Kyrbis" \
-		--apk-version-code=6 \
-		--apk-version-name=0.6.0 \
+		--apk-version-code=7 \
+		--apk-version-name=0.7.0 \
 		--apk-icon=assets/icon.png \
 		--apk-asset=build/krc_arm64.elf:assets/krc_arm64.elf \
 		--apk-asset=$(KRC_STD)/android.kr:assets/std/android.kr \

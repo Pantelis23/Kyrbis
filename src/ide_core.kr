@@ -19,6 +19,17 @@ static u64 g_files_ui  = 0
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
 static i64 g_side_w_user = 224 // draggable sidebar width (140..420)
 static i64 g_ed_pct      = 65  // draggable editor height % (25..85)
+static u64 g_word_wrap   = 0   // Alt+Z word-wrap toggle (0=off, 1=on)
+static u64 g_build_target = 0  // 0=HOST RUN, 1=MAKE, 2=WIN64, 3=ARM64, 4=MACOS, 5=APK
+static u64 g_cfg_dirty   = 0   // 1 = shell should persist ~/.config/kyrbis.conf
+
+// Git status & gutter diff state (populated by desktop shell via git status / git diff)
+static u64 g_git_cnt        = 0
+static u64 g_git_paths      = 0 // 64 * 128B
+static u64 g_git_codes      = 0 // 64 * 8B (1='M', 2='?', 3='A')
+static u64 g_gdiff_cnt      = 0
+static u64 g_gdiff_lines    = 0 // 128 * 8B (1-based line numbers in active tab)
+static u64 g_gdiff_kinds    = 0 // 128 * 8B (1=added green, 2=modified blue)
 
 fn ic_line_h() -> i64 { return (30 * g_zoom_q8) / 256 }
 fn ic_base_off() -> i64 { return (22 * g_zoom_q8) / 256 }
@@ -278,7 +289,7 @@ fn ide_tab_load_bytes(u64 name, u64 data, u64 len) {
     if len > 0 { ic_memcpy(buf, data, len) }
     store8(buf + len, 0)
     tab_set_len(idx, len)
-    tab_set_cur(idx, len)
+    tab_set_cur(idx, 0)
     tab_set_scr(idx, 0)
     tab_set_scr_x(idx, 0)
     tab_set_dirty(idx, 0)
@@ -525,6 +536,10 @@ fn ide_core_init(u64 is_mobile) {
         g_diag_sev       = ide_mem_alloc(32 * 8)
         g_find_buf       = ide_mem_alloc(128)
         g_ac_items       = ide_mem_alloc(12 * 64)
+        g_git_paths      = ide_mem_alloc(64 * 128)
+        g_git_codes      = ide_mem_alloc(64 * 8)
+        g_gdiff_lines    = ide_mem_alloc(128 * 8)
+        g_gdiff_kinds    = ide_mem_alloc(128 * 8)
         g_err_fname      = ide_mem_alloc(128)
         g_clip_buf       = ide_mem_alloc(524288)
         g_undo_pool      = ide_mem_alloc(16 * 524288)
@@ -545,6 +560,51 @@ fn ide_proj_add(u64 fname) {
     if g_proj_cnt >= 128 || g_proj_pool == 0 { return }
     ic_strcpy(g_proj_pool + g_proj_cnt * 128, fname, 124)
     g_proj_cnt = g_proj_cnt + 1
+}
+
+fn ide_git_clear() { g_git_cnt = 0 }
+fn ide_git_add(u64 path, u64 code) {
+    if g_git_cnt >= 64 || g_git_paths == 0 { return }
+    ic_strcpy(g_git_paths + g_git_cnt * 128, path, 124)
+    store64(g_git_codes + g_git_cnt * 8, code)
+    g_git_cnt = g_git_cnt + 1
+}
+fn ic_git_code_for(u64 path) -> u64 {
+    u64 i = 0
+    while i < g_git_cnt {
+        if ic_streq(g_git_paths + i * 128, path) != 0 { return load64(g_git_codes + i * 8) }
+        i = i + 1
+    }
+    return 0
+}
+fn ide_gdiff_clear() { g_gdiff_cnt = 0 }
+fn ide_gdiff_add(u64 ln, u64 kind) {
+    if g_gdiff_cnt >= 128 || g_gdiff_lines == 0 { return }
+    store64(g_gdiff_lines + g_gdiff_cnt * 8, ln)
+    store64(g_gdiff_kinds + g_gdiff_cnt * 8, kind)
+    g_gdiff_cnt = g_gdiff_cnt + 1
+}
+fn ic_gdiff_kind_at(u64 ln) -> u64 {
+    u64 i = 0
+    while i < g_gdiff_cnt {
+        if load64(g_gdiff_lines + i * 8) == ln { return load64(g_gdiff_kinds + i * 8) }
+        i = i + 1
+    }
+    return 0
+}
+fn ic_target_label() -> u64 {
+    if g_build_target == 1 { return "TGT: MAKE" }
+    if g_build_target == 2 { return "TGT: WIN64" }
+    if g_build_target == 3 { return "TGT: ARM64" }
+    if g_build_target == 4 { return "TGT: MACOS" }
+    if g_build_target == 5 { return "TGT: APK" }
+    return "TGT: HOST"
+}
+fn ic_trigger_build() {
+    if g_run_busy != 0 { return }
+    if g_build_target == 1 { g_act_flags = g_act_flags | 4096 }
+    else if g_build_target == 5 { g_act_flags = g_act_flags | 1024 }
+    else { g_act_flags = g_act_flags | 1 }
 }
 
 fn ic_ends_with(u64 nm, u64 nl, u64 suf) -> u64 {
@@ -1497,7 +1557,7 @@ fn ic_ac_open() {
     g_ac_sel = 0
     g_ac_prefix_len = plen
 
-    // 1. Scan active tab + other open tabs for identifiers
+    // 1. Scan active tab + other open tabs for identifiers (skipping // comments)
     u64 ti = 0
     while ti < g_tab_cnt && g_ac_cnt < 12 {
         u64 idx = (g_tab_cur + ti) % g_tab_cnt
@@ -1506,7 +1566,9 @@ fn ic_ac_open() {
         u64 p = 0
         while p < tl && g_ac_cnt < 12 {
             u64 c = load8(tb + p)
-            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            if c == 47 && p + 1 < tl && load8(tb + p + 1) == 47 {
+                while p < tl && load8(tb + p) != 10 { p = p + 1 }
+            } else if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
                 u64 ws = p
                 while p < tl && ic_is_word_ch(load8(tb + p)) != 0 { p = p + 1 }
                 u64 wl = p - ws
@@ -1850,6 +1912,7 @@ fn ide_core_zoom_step(i64 dir) {
     u64 sp = ic_strcpy(g_status_msg, "ZOOM ", 150)
     sp = ic_append_u64(g_status_msg, sp, (g_zoom_q8 * 100) / 256, 150)
     ic_strcat(g_status_msg, sp, "%", 150)
+    g_cfg_dirty = 1
     ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
 }
 
@@ -1948,10 +2011,21 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
         g_ac_open = 0
     }
 
-    // Alt+Up / Alt+Down: move line
+    // Alt+Up / Alt+Down: move line; Alt+Z: toggle word wrap
     if alt != 0 && (ch == 256 || ch == 257) {
         if ch == 256 { ic_move_line(0 - 1) } else { ic_move_line(1) }
         ic_ensure_visible((ic_ed_h() - 12) / ic_line_h())
+        return
+    }
+    if alt != 0 && (ch == 122 || ch == 90) {
+        g_word_wrap = 1 - g_word_wrap
+        g_cfg_dirty = 1
+        if g_word_wrap != 0 {
+            tab_set_scr_x(g_tab_cur, 0)
+            ic_strcpy(g_status_msg, "WORD WRAP: ON", 150)
+        } else {
+            ic_strcpy(g_status_msg, "WORD WRAP: OFF", 150)
+        }
         return
     }
 
@@ -1980,11 +2054,16 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
         }
         if ch == 47 || ch == 63 { ic_toggle_comment(); return }            // Ctrl+/ Comment Toggle
         if ch == 112 || ch == 80 { ic_pal_open(1); return }                // Ctrl+P Quick Open
+        if ch == 116 || ch == 84 {
+            g_build_target = (g_build_target + 1) % 6
+            ic_strcpy(g_status_msg, ic_target_label(), 150)
+            return
+        }
         if ch == 115 || ch == 83 { g_act_flags = g_act_flags | 2; return } // Ctrl+S Save All
         if ch == 114 || ch == 82 {
             if g_run_busy == 0 {
                 if shift != 0 || ch == 82 { g_act_flags = g_act_flags | 4096 } // Ctrl+Shift+R Make
-                else { g_act_flags = g_act_flags | 1 }                         // Ctrl+R Run
+                else { ic_trigger_build() }                                    // Ctrl+R Run Selected Target
             }
             return
         }
@@ -2209,14 +2288,17 @@ fn ic_draw_code_line(i64 x0, i64 base_y, u64 s, u64 len, i64 cur_col, u64 show_c
             store8(pfx + sub, 0)
             cur_px = px + kr_fb_measure_text(blob, pfx, g_zoom_q8)
         }
-        if px < g_cw - 10 {
-            ic_text_clip(px, base_y, g_cw - 10, tok, blob, g_zoom_q8, col)
+        if px < g_cw - 16 {
+            u64 draw_col = col
+            u64 afn = tab_fname(g_tab_cur)
+            if ic_ends_with(afn, ic_strlen(afn), ".kr") == 0 { draw_col = 0xE6EDF3 }
+            ic_text_clip(px, base_y, g_cw - 16, tok, blob, g_zoom_q8, draw_col)
         }
         px = px + kr_fb_measure_text(blob, tok, g_zoom_q8)
     }
 
     if cur_col >= len && cur_px < 0 { cur_px = px }
-    if show_cur != 0 && cur_px >= x0 && cur_px < g_cw - 8 {
+    if show_cur != 0 && cur_px >= x0 && cur_px < g_cw - 16 {
         ic_rect(cur_px, base_y - (19 * g_zoom_q8) / 256, 3, (24 * g_zoom_q8) / 256, 0xF0B429, 255)
     }
 }
@@ -2248,7 +2330,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
     i64 b_y = by + (bh - 38) / 2
 
     if g_is_mobile != 0 {
-        ic_text_clip(12, b_y + 28, 174, "KernRift", f24, 256, 0xE6EDF3)
+        ic_text_clip(12, b_y + 28, 174, "Kyrbis", f24, 256, 0xE6EDF3)
 
         // [FILES] [REN] [SAVE] [KB] [APK] [RUN >]
         u64 fbg = 0x21262D
@@ -2289,7 +2371,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_text(532 + (174 - rw) / 2, b_y + 28, rlbl, f24, 256, 0xFFFFFF)
     } else {
         ic_text(16, b_y + 28, "Kyrbis", f24, 256, 0xE6EDF3)
-        ic_text(182, b_y + 25, "v0.5 Sovereign Workbench", fn16, 256, 0x8B949E)
+        ic_text(182, b_y + 25, "v0.7 Sovereign Workbench", fn16, 256, 0x8B949E)
 
         i64 rx = g_cw - 140
         u64 rbg = 0x238636
@@ -2323,9 +2405,18 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_rect(nx + 1, b_y + 1, 82, 36, 0x21262D, 255)
         u64 nw = kr_fb_measure_text(fn16, "+ NEW", 256)
         ic_text(nx + (84 - nw) / 2, b_y + 25, "+ NEW", fn16, 256, 0xE6EDF3)
+
+        i64 tgx = nx - 118
+        if tgx > 380 {
+            ic_rect(tgx, b_y, 110, 38, 0x1F6FEB, 255)
+            ic_rect(tgx + 1, b_y + 1, 108, 36, 0x162235, 255)
+            u64 tlbl = ic_target_label()
+            u64 tgw = kr_fb_measure_text(fn16, tlbl, 256)
+            ic_text(tgx + (110 - tgw) / 2, b_y + 25, tlbl, fn16, 256, 0x58A6FF)
+        }
     }
 
-    // 2. Desktop Left Sidebar (Project Files + Delete [x] + Templates)
+    // 2. Desktop Left Sidebar (Project Files + Git Badges + Delete [x] + Templates)
     if sidew > 0 {
         ic_rect(0, ty, sidew, sty - ty, 0x0B0F14, 255)
         ic_rect(sidew - 1, ty, 1, sty - ty, 0x30363D, 255)
@@ -2341,7 +2432,15 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
             if is_act != 0 { ic_rect(4, ry, sidew - 10, 26, 0x1F2937, 255) }
             u64 fc = 0xC9D1D9
             if is_act != 0 { fc = 0x58A6FF }
-            ic_text_clip(14, ry + 19, sidew - 30, fnm, fn16, 256, fc)
+            u64 gc = ic_git_code_for(fnm)
+            i64 max_nx = sidew - 30
+            if gc != 0 {
+                max_nx = sidew - 44
+                if gc == 1 { ic_text(sidew - 38, ry + 19, "M", fn16, 256, 0xD29922) }
+                else if gc == 2 { ic_text(sidew - 38, ry + 19, "?", fn16, 256, 0x3FB950) }
+                else if gc == 3 { ic_text(sidew - 38, ry + 19, "A", fn16, 256, 0x3FB950) }
+            }
+            ic_text_clip(14, ry + 19, max_nx, fnm, fn16, 256, fc)
             ic_text(sidew - 22, ry + 19, "x", fn16, 256, 0x6E7681)
             row = row + 1
         }
@@ -2571,6 +2670,9 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         if gscale > 320 { gscale = 320 }
         u64 lnw = kr_fb_measure_text(fn16, lnum, gscale)
         ic_text(gx0 + 44 - lnw, base_y - 2, lnum, fn16, gscale, lcol)
+        u64 gdk = ic_gdiff_kind_at(ascr + gln + 1)
+        if gdk == 1 { ic_rect(gx0 + 49, row_top, 3, line_h, 0x3FB950, 255) }
+        else if gdk == 2 { ic_rect(gx0 + 49, row_top, 3, line_h, 0x58A6FF, 255) }
         gln = gln + 1
     }
 
@@ -2649,9 +2751,18 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         while cp < g_con_len && load8(g_con_buf + cp) != 10 { cp = cp + 1 }
         u64 clen = cp - cls
         if cln >= g_con_scroll && cln < g_con_scroll + c_vis {
-            u64 take = clen; if take > 250 { take = 250 }
-            ic_memcpy(cline, g_con_buf + cls, take)
-            store8(cline + take, 0)
+            u64 out_i = 0; u64 src_i = 0
+            while src_i < clen && out_i < 248 {
+                u64 ch_c = load8(g_con_buf + cls + src_i)
+                if ch_c == 9 {
+                    u64 spk = 0
+                    while spk < 4 && out_i < 248 { store8(cline + out_i, 32); out_i = out_i + 1; spk = spk + 1 }
+                } else if ch_c >= 32 && ch_c <= 126 {
+                    store8(cline + out_i, ch_c); out_i = out_i + 1
+                }
+                src_i = src_i + 1
+            }
+            store8(cline + out_i, 0)
             i64 ly = cy + 58 + (cln - g_con_scroll) * c_line_h
             ic_text_clip(sidew + 14, ly, g_cw - 14, cline, fn16, 256, c_txt_col)
         }
@@ -2805,6 +2916,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         if ax + aw > g_cw - 16 { ax = g_cw - 16 - aw }
         if ax < sidew + 54 { ax = sidew + 54 }
         if ay + ah > ey + eh { ay = g_cur_scr_y - line_h - ah - 2 }
+        if ay < ey + 4 { ay = ey + 4 }
         ic_rect(ax - 1, ay - 1, aw + 2, ah + 2, 0x58A6FF, 255)
         ic_rect(ax, ay, aw, ah, 0x161B22, 255)
         i64 start = 0
@@ -2996,11 +3108,17 @@ fn ide_core_click(i64 x, i64 y) {
             i64 sx  = ax - 106
             i64 rnx = sx - 94
             i64 nx  = rnx - 92
-            if x >= rx  && x <= rx + 126 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }; return }
+            i64 tgx = nx - 118
+            if x >= rx  && x <= rx + 126 { ic_trigger_build(); return }
             if x >= ax  && x <= ax + 100 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return }
             if x >= sx  && x <= sx + 98  { g_act_flags = g_act_flags | 2; return }
             if x >= rnx && x <= rnx + 86 { ic_prompt_open(1, tab_fname(g_tab_cur)); return }
             if x >= nx  && x <= nx + 84  { ide_core_key(110, 1); return }
+            if tgx > 380 && x >= tgx && x <= tgx + 110 {
+                g_build_target = (g_build_target + 1) % 6
+                ic_strcpy(g_status_msg, ic_target_label(), 150)
+                return
+            }
         }
         return
     }
@@ -3205,6 +3323,7 @@ fn ide_core_pointer(u64 kind, i64 x, i64 y) {
                 if nw < 140 { nw = 140 }
                 if nw > 420 { nw = 420 }
                 g_side_w_user = nw
+                g_cfg_dirty = 1
                 return
             }
             if g_ptr_pane == 4 {
@@ -3214,6 +3333,7 @@ fn ide_core_pointer(u64 kind, i64 x, i64 y) {
                     if pct < 25 { pct = 25 }
                     if pct > 85 { pct = 85 }
                     g_ed_pct = pct
+                    g_cfg_dirty = 1
                 }
                 return
             }
