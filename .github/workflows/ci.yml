@@ -68,6 +68,8 @@ jobs:
             Kyrbis/kyrbis.exe
             Kyrbis/kyrbis_macos_arm64
             Kyrbis/Kyrbis.apk
+            Kyrbis/LICENSE
+            Kyrbis/NOTICE
           retention-days: 14
 
   verify-macos:
@@ -109,6 +111,6 @@ jobs:
           cat SHA256SUMS.txt
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${{ github.repository }}" \
-            kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk SHA256SUMS.txt \
+            kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk LICENSE NOTICE SHA256SUMS.txt \
             --title "Kyrbis ${GITHUB_REF_NAME}" \
             --generate-notes
