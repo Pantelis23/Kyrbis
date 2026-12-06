@@ -94,6 +94,8 @@ static u64 g_krc_buf   = 0
 static u64 g_krc_len   = 0
 static u64 g_run_req   = 0
 static u64 g_apk_req   = 0
+static u64 g_threads_started = 0
+static u64 g_ide_inited      = 0
 
 fn apk_log(u64 msg) { }
 
@@ -859,19 +861,33 @@ fn apk_render_thread(u64 arg) -> u64 {
             i64 ph = ANativeWindow_getHeight(win)
             if pw < 200 { pw = 720 }
             if ph < 200 { ph = 1280 }
-            g_phys_w = pw; g_phys_h = ph
-            g_aw = 720
-            g_ah = (ph * 720) / pw
-            if g_ah < 640  { g_ah = 640 }
-            if g_ah > 2400 { g_ah = 2400 }
-            u64 need = g_aw * g_ah * 4
-            if need > g_fb_cap {
-                if g_fb_buf != 0 { free(g_fb_buf) }
-                g_fb_buf = malloc(need)
-                g_fb_cap = need
+            // Ignore resize callbacks caused by our own setBuffersGeometry(g_aw, g_ah)
+            if g_fb_buf != 0 && pw == g_aw && ph == g_ah {
+                g_win_ready = 1
+            } else {
+                g_phys_w = pw; g_phys_h = ph
+                if pw > ph {
+                    // Landscape: lock height to 720 so aspect ratio stays 1:1 (e.g. 1280x720)
+                    g_ah = 720
+                    g_aw = (pw * 720) / ph
+                    if g_aw < 720  { g_aw = 720 }
+                    if g_aw > 2400 { g_aw = 2400 }
+                } else {
+                    // Portrait: lock width to 720 (e.g. 720x1280)
+                    g_aw = 720
+                    g_ah = (ph * 720) / pw
+                    if g_ah < 640  { g_ah = 640 }
+                    if g_ah > 2400 { g_ah = 2400 }
+                }
+                u64 need = g_aw * g_ah * 4
+                if need > g_fb_cap {
+                    if g_fb_buf != 0 { free(g_fb_buf) }
+                    g_fb_buf = malloc(need)
+                    g_fb_cap = need
+                }
+                ANativeWindow_setBuffersGeometry(win, g_aw, g_ah, 1)
+                g_win_ready = 1
             }
-            ANativeWindow_setBuffersGeometry(win, g_aw, g_ah, 1)
-            g_win_ready = 1
         }
 
         ide_core_render(g_fb_buf, g_aw, g_ah)
@@ -909,10 +925,17 @@ fn apk_render_thread(u64 arg) -> u64 {
 
 fn on_win_created(u64 a, u64 w)   { g_win = w; g_win_ready = 0 }
 fn on_win_destroyed(u64 a, u64 w) { g_win = 0; g_win_ready = 0 }
-fn on_win_resized(u64 a, u64 w)   { g_win_ready = 0 }
+fn on_win_resized(u64 a, u64 w)   {
+    if w != 0 {
+        i64 pw = ANativeWindow_getWidth(w)
+        i64 ph = ANativeWindow_getHeight(w)
+        if pw == g_aw && ph == g_ah { return }
+    }
+    g_win_ready = 0
+}
 fn on_iq_created(u64 a, u64 q)    { g_iq = q }
 fn on_iq_destroyed(u64 a, u64 q)  { g_iq = 0 }
-fn on_destroy(u64 a)              { g_running = 0 }
+fn on_destroy(u64 a)              { g_win = 0; g_win_ready = 0; g_iq = 0 }
 
 @export
 fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
@@ -922,12 +945,14 @@ fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
     g_win       = 0
     g_win_ready = 0
     g_iq        = 0
-    g_iq_cur    = 0
     g_data_dir  = load64(activity + 32)
     g_ext_dir   = load64(activity + 40)
 
-    ide_core_init(1) // mobile mode
-    apk_save_all_tabs()
+    if g_ide_inited == 0 {
+        g_ide_inited = 1
+        ide_core_init(1) // mobile mode
+        apk_save_all_tabs()
+    }
 
     if g_krc_buf == 0 {
         u64 amgr = load64(activity + 64)
@@ -952,8 +977,11 @@ fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
     store64(cbs + 88, fn_addr("on_iq_created"))
     store64(cbs + 96, fn_addr("on_iq_destroyed"))
 
-    u64[1] tid1
-    u64[1] tid2
-    pthread_create(tid1, 0, fn_addr("apk_render_thread"), 0)
-    pthread_create(tid2, 0, fn_addr("apk_compile_run_thread"), 0)
+    if g_threads_started == 0 {
+        g_threads_started = 1
+        u64[1] tid1
+        u64[1] tid2
+        pthread_create(tid1, 0, fn_addr("apk_render_thread"), 0)
+        pthread_create(tid2, 0, fn_addr("apk_compile_run_thread"), 0)
+    }
 }
