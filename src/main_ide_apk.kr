@@ -871,17 +871,22 @@ fn apk_render_thread(u64 arg) -> u64 {
                 g_win_cfg = win
                 g_phys_w = pw; g_phys_h = ph
                 if pw > ph {
-                    // Landscape: lock height to 720 so aspect ratio stays 1:1 (e.g. 1280x720)
-                    g_ah = 720
-                    g_aw = (pw * 720) / ph
-                    if g_aw < 720  { g_aw = 720 }
+                    // Landscape: cap height at 720, NEVER upscale above physical resolution!
+                    // On 720x1280 phone in landscape (1280x672), renders 1:1 native 1280x672.
+                    g_ah = ph
+                    if g_ah > 720 { g_ah = 720 }
+                    g_aw = (pw * g_ah) / ph
                     if g_aw > 2400 { g_aw = 2400 }
+                    g_safe_top = 16
+                    g_safe_bot = 8
                 } else {
-                    // Portrait: lock width to 720 (e.g. 720x1280)
-                    g_aw = 720
-                    g_ah = (ph * 720) / pw
-                    if g_ah < 640  { g_ah = 640 }
+                    // Portrait: cap width at 720, NEVER upscale above physical resolution!
+                    g_aw = pw
+                    if g_aw > 720 { g_aw = 720 }
+                    g_ah = (ph * g_aw) / pw
                     if g_ah > 2400 { g_ah = 2400 }
+                    g_safe_top = 96
+                    g_safe_bot = 56
                 }
                 u64 need = g_aw * g_ah * 4
                 if need > g_fb_cap {
@@ -889,7 +894,11 @@ fn apk_render_thread(u64 arg) -> u64 {
                     g_fb_buf = malloc(need)
                     g_fb_cap = need
                 }
-                ANativeWindow_setBuffersGeometry(win, g_aw, g_ah, 1)
+                if g_aw == pw && g_ah == ph {
+                    ANativeWindow_setBuffersGeometry(win, 0, 0, 1)
+                } else {
+                    ANativeWindow_setBuffersGeometry(win, g_aw, g_ah, 1)
+                }
                 g_win_ready = 1
             }
         }
