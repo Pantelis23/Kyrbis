@@ -96,6 +96,7 @@ static u64 g_run_req   = 0
 static u64 g_apk_req   = 0
 static u64 g_threads_started = 0
 static u64 g_ide_inited      = 0
+static u64 g_win_cfg         = 0
 
 fn apk_log(u64 msg) { }
 
@@ -861,10 +862,13 @@ fn apk_render_thread(u64 arg) -> u64 {
             i64 ph = ANativeWindow_getHeight(win)
             if pw < 200 { pw = 720 }
             if ph < 200 { ph = 1280 }
-            // Ignore resize callbacks caused by our own setBuffersGeometry(g_aw, g_ah)
-            if g_fb_buf != 0 && pw == g_aw && ph == g_ah {
+            // Ignore resize callbacks when window & dimensions haven't actually changed
+            u64 same_sz = 0
+            if (pw == g_phys_w && ph == g_phys_h) || (pw == g_aw && ph == g_ah) { same_sz = 1 }
+            if g_fb_buf != 0 && win == g_win_cfg && same_sz != 0 {
                 g_win_ready = 1
             } else {
+                g_win_cfg = win
                 g_phys_w = pw; g_phys_h = ph
                 if pw > ph {
                     // Landscape: lock height to 720 so aspect ratio stays 1:1 (e.g. 1280x720)
@@ -924,12 +928,12 @@ fn apk_render_thread(u64 arg) -> u64 {
 }
 
 fn on_win_created(u64 a, u64 w)   { g_win = w; g_win_ready = 0 }
-fn on_win_destroyed(u64 a, u64 w) { g_win = 0; g_win_ready = 0 }
+fn on_win_destroyed(u64 a, u64 w) { g_win = 0; g_win_cfg = 0; g_win_ready = 0 }
 fn on_win_resized(u64 a, u64 w)   {
-    if w != 0 {
+    if w != 0 && w == g_win_cfg {
         i64 pw = ANativeWindow_getWidth(w)
         i64 ph = ANativeWindow_getHeight(w)
-        if pw == g_aw && ph == g_ah { return }
+        if (pw == g_phys_w && ph == g_phys_h) || (pw == g_aw && ph == g_ah) { return }
     }
     g_win_ready = 0
 }
