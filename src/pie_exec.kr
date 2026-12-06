@@ -213,3 +213,125 @@ fn kr_run_pie_elf(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
     }
     return got
 }
+
+// Run a PIE ELF binary interactively with live bidirectional stdin/stdout pipes.
+// Streams stdout/stderr live into g_con_buf via ide_term_append(), forwards
+// lines typed in the Kyrbis bottom terminal (g_term_tx_buf / g_term_tx_len)
+// into the child's stdin, and kills the child cleanly if g_term_stop_req != 0.
+fn kr_run_pie_elf_interactive(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs, u64 out_exit_box) {
+    store64(out_exit_box, 127)
+    if elf_buf == 0 || elf_len < 64 { return }
+
+    u32[2] in_pfd
+    u32[2] out_pfd
+    store32(in_pfd + 0, 0);  store32(in_pfd + 4, 0)
+    store32(out_pfd + 0, 0); store32(out_pfd + 4, 0)
+    if pipe(in_pfd) != 0 { return }
+    if pipe(out_pfd) != 0 {
+        close(load32(in_pfd + 0)); close(load32(in_pfd + 4))
+        return
+    }
+    i64 in_r  = load32(in_pfd + 0)
+    i64 in_w  = load32(in_pfd + 4)
+    i64 out_r = load32(out_pfd + 0)
+    i64 out_w = load32(out_pfd + 4)
+
+    i64 pid = fork()
+    if pid < 0 {
+        close(in_r); close(in_w); close(out_r); close(out_w)
+        return
+    }
+    if pid == 0 {
+        dup2(in_r, 0)
+        dup2(out_w, 1)
+        dup2(out_w, 2)
+        close(in_r); close(in_w); close(out_r); close(out_w)
+        pie_exec_in_child(elf_buf, elf_len, argc, argv_ptrs)
+        _exit(126)
+    }
+
+    // Parent: close child ends, set stdout read-end O_NONBLOCK (0x800 on Linux/Android ARM64)
+    close(in_r)
+    close(out_w)
+    fcntl(out_r, 4, 2048)
+
+    g_con_len       = 0; store8(g_con_buf, 0)
+    g_con_scroll    = 0
+    g_term_in_len   = 0; store8(g_term_in_buf, 0)
+    g_term_tx_len   = 0
+    g_term_stop_req = 0
+    g_term_focus    = 1
+    g_term_active   = 1
+    if g_is_mobile != 0 && g_kb_open == 0 { g_act_flags = g_act_flags | 4 }
+
+    u8[512] tmp
+    u32[2] wst
+    store32(wst, 0)
+    u64 exited = 0
+
+    while g_running != 0 {
+        // 1. Drain any available stdout/stderr bytes live into console
+        u64 got_any = 0
+        while 1 == 1 {
+            i64 n = read(out_r, tmp, 512)
+            if n > 0 {
+                ide_term_append(tmp, n)
+                got_any = 1
+            } else {
+                break
+            }
+        }
+
+        // 2. Forward any typed terminal line into child stdin
+        if g_term_tx_len > 0 {
+            u64 tx_n = g_term_tx_len
+            write(in_w, g_term_tx_buf, tx_n)
+            g_term_tx_len = 0
+        }
+
+        // 3. Handle STOP / Ctrl+C
+        if g_term_stop_req != 0 {
+            kill(pid, 9)
+            ide_term_append("\n[Stopped]\n", 11)
+            waitpid(pid, wst, 0)
+            exited = 1
+            break
+        }
+
+        // 4. Non-blocking child exit check (WNOHANG = 1)
+        i64 wr = waitpid(pid, wst, 1)
+        if wr > 0 {
+            exited = 1
+            // Drain final buffered stdout bytes after exit
+            while 1 == 1 {
+                i64 n = read(out_r, tmp, 512)
+                if n > 0 { ide_term_append(tmp, n) }
+                else { break }
+            }
+            break
+        }
+
+        if got_any == 0 { usleep(10000) }
+    }
+
+    close(in_w)
+    close(out_r)
+    if exited == 0 {
+        kill(pid, 9)
+        waitpid(pid, wst, 0)
+    }
+
+    g_term_active   = 0
+    g_term_focus    = 0
+    g_term_in_len   = 0; store8(g_term_in_buf, 0)
+    g_term_tx_len   = 0
+    g_term_stop_req = 0
+
+    u64 ws = load32(wst)
+    u64 sig = ws & 0x7F
+    if sig != 0 {
+        store64(out_exit_box, 128 + sig)
+    } else {
+        store64(out_exit_box, (ws >> 8) & 0xFF)
+    }
+}

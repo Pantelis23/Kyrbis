@@ -59,6 +59,8 @@ extern fn fork() -> i32
 extern fn dup2(i64 oldfd, i64 newfd) -> i64
 extern fn alarm(u64 sec) -> u64
 extern fn waitpid(i64 pid, u64 st, i64 opts) -> i64
+extern fn fcntl(i32 fd, i32 cmd, i64 arg) -> i32
+extern fn kill(i32 pid, i32 sig) -> i32
 extern fn _exit(i64 code)
 extern fn mmap(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off) -> i64
 extern fn mprotect(u64 addr, u64 len, i64 prot) -> i64
@@ -466,13 +468,12 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
         store64(argv_prog + 0, "prog")
         u64[1] r_exit
         u64 rt0 = ide_now_ms()
-        u64 rlen = kr_run_pie_elf(ebuf, egot, 1, argv_prog, run_out, 32760, 5, r_exit)
+        kr_run_pie_elf_interactive(ebuf, egot, 1, argv_prog, r_exit)
         g_run_ms = ide_now_ms() - rt0
         free(ebuf)
 
         g_run_exit = load64(r_exit)
-        if rlen == 0 { g_con_len = ic_strcpy(g_con_buf, "(program produced no stdout)\n", 32760) }
-        else { memcpy(g_con_buf, run_out, rlen + 1); g_con_len = rlen }
+        if g_con_len == 0 { g_con_len = ic_strcpy(g_con_buf, "(program produced no stdout)\n", 32760) }
         if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 4 }
         g_run_busy = 0
         apk_log("Multi-file Compile+Run completed!")
@@ -927,31 +928,21 @@ fn apk_render_thread(u64 arg) -> u64 {
                 } else {
                     g_safe_top = 96; g_safe_bot = 56
                 }
-                u64 need = g_aw * g_ah * 4
-                if need > g_fb_cap {
-                    if g_fb_buf != 0 { free(g_fb_buf) }
-                    g_fb_buf = malloc(need)
-                    g_fb_cap = need
-                }
-                if g_fb_buf != 0 {
-                    ide_core_render(g_fb_buf, g_aw, g_ah)
-                    if g_aw == nw && g_ah == nh {
-                        u64 y = 0
-                        while y < nh {
-                            u64 src = g_fb_buf + y * g_aw * 4
-                            u64 dst = bits + y * stride * 4
-                            u64 x = 0
-                            while x < nw {
-                                u64 px = load32(src + x * 4)
-                                u64 r  = (px >> 16) & 0xFF
-                                u64 g  = (px >> 8)  & 0xFF
-                                u64 b  = px & 0xFF
-                                store32(dst + x * 4, 0xFF000000 | (b << 16) | (g << 8) | r)
-                                x = x + 1
-                            }
-                            y = y + 1
-                        }
-                    } else {
+                if g_aw == nw && g_ah == nh && stride >= nw {
+                    // Direct zero-copy render into ANativeWindow buffer for ANY GPU stride (saves ~3.5 MB RAM + full blit!)
+                    if g_fb_buf != 0 { free(g_fb_buf); g_fb_buf = 0; g_fb_cap = 0 }
+                    g_fb_stride = stride
+                    ide_core_render(bits, g_aw, g_ah)
+                } else {
+                    g_fb_stride = g_aw
+                    u64 need = g_aw * g_ah * 4
+                    if need > g_fb_cap {
+                        if g_fb_buf != 0 { free(g_fb_buf) }
+                        g_fb_buf = malloc(need)
+                        g_fb_cap = need
+                    }
+                    if g_fb_buf != 0 {
+                        ide_core_render(g_fb_buf, g_aw, g_ah)
                         u64 dx16 = (g_aw << 16) / nw
                         u64 y = 0
                         while y < nh {
@@ -962,12 +953,7 @@ fn apk_render_thread(u64 arg) -> u64 {
                             u64 sx16 = 0
                             u64 x = 0
                             while x < nw {
-                                u64 sx = sx16 >> 16
-                                u64 px = load32(src + sx * 4)
-                                u64 r  = (px >> 16) & 0xFF
-                                u64 g  = (px >> 8)  & 0xFF
-                                u64 b  = px & 0xFF
-                                store32(dst + x * 4, 0xFF000000 | (b << 16) | (g << 8) | r)
+                                store32(dst + x * 4, load32(src + (sx16 >> 16) * 4))
                                 sx16 = sx16 + dx16
                                 x = x + 1
                             }

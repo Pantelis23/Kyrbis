@@ -80,6 +80,11 @@ fn kr_fb_draw_bg(u64 fb, u64 rscr, u64 w, u64 h, u64 time_energy, u64 colors_ptr
     u64 r0 = (c0_hex >> 16) & 255; u64 g0 = (c0_hex >> 8) & 255; u64 b0 = c0_hex & 255
     u64 r1 = (c1_hex >> 16) & 255; u64 g1 = (c1_hex >> 8) & 255; u64 b1 = c1_hex & 255
     u64 r2 = (c2_hex >> 16) & 255; u64 g2 = (c2_hex >> 8) & 255; u64 b2 = c2_hex & 255
+    if get_arch_id() == 7 {
+        u64 t0 = r0; r0 = b0; b0 = t0
+        u64 t1 = r1; r1 = b1; b1 = t1
+        u64 t2 = r2; r2 = b2; b2 = t2
+    }
 
     u64 pulse = 230 + ((energy_q8 * 145) >> 8)
 
@@ -221,6 +226,18 @@ fn kr_fb_rect(u64 fb, u64 rc_ptr) {
     u64 r = (rgb >> 16) & 255
     u64 g = (rgb >> 8) & 255
     u64 b = rgb & 255
+    if get_arch_id() == 7 { u64 t = r; r = b; b = t }
+    if alpha >= 255 {
+        u64 solid = 0xFF000000 | (r << 16) | (g << 8) | b
+        i64 y = y0
+        while y < y1 {
+            u64 p = fb + (y * fb_w + x0) * 4
+            i64 n = x1 - x0
+            while n > 0 { store32(p, solid); p = p + 4; n = n - 1 }
+            y = y + 1
+        }
+        return
+    }
     u64 ra = r * alpha
     u64 ga = g * alpha
     u64 ba = b * alpha
@@ -327,6 +344,7 @@ fn kr_fb_draw_text(u64 fb, u64 tx_ptr, u64 blob, u64 txt) {
     u64 r = (rgb >> 16) & 255
     u64 g = (rgb >> 8) & 255
     u64 b = rgb & 255
+    if get_arch_id() == 7 { u64 t = r; r = b; b = t }
 
     i64 pen_q8 = x * 256
     u64 inv_scale = 65536 / scale_q8

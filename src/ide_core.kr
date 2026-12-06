@@ -105,6 +105,15 @@ static u64 g_con_len    = 0
 static i64 g_con_scroll = 0
 static u64 g_status_msg = 0 // 160B
 
+// Interactive bottom terminal state (active while user binary is executing)
+static u64 g_term_active   = 0
+static u64 g_term_focus    = 0
+static u64 g_term_in_buf   = 0 // 512B live typed line
+static u64 g_term_in_len   = 0
+static u64 g_term_tx_buf   = 0 // 512B line queued for child stdin
+static u64 g_term_tx_len   = 0
+static u64 g_term_stop_req = 0
+
 // Highlighted error location (parsed from compiler diagnostics)
 static u64 g_err_fname  = 0 // 128B
 static i64 g_err_line   = 0 // 1-based, 0 = none
@@ -869,7 +878,16 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t1, "")
         ide_tab_add_line(t1, "fn fib(u64 n) -> u64 {")
         ide_tab_add_line(t1, "    if n <= 1 { return n }")
-        ide_tab_add_line(t1, "    return fib(n - 1) + fib(n - 2)")
+        ide_tab_add_line(t1, "    u64 a = 0")
+        ide_tab_add_line(t1, "    u64 b = 1")
+        ide_tab_add_line(t1, "    u64 i = 2")
+        ide_tab_add_line(t1, "    while i <= n {")
+        ide_tab_add_line(t1, "        u64 c = a + b")
+        ide_tab_add_line(t1, "        a = b")
+        ide_tab_add_line(t1, "        b = c")
+        ide_tab_add_line(t1, "        i = i + 1")
+        ide_tab_add_line(t1, "    }")
+        ide_tab_add_line(t1, "    return b")
         ide_tab_add_line(t1, "}")
         tab_set_dirty(t1, 1)
 
@@ -882,61 +900,85 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t0, "import \"math_utils.kr\"")
         ide_tab_add_line(t0, "const u64 apk_wrapper = 1 // 1=wrap with apk_wrapper.kr, 0=off")
         ide_tab_add_line(t0, "")
-        ide_tab_add_line(t0, "fn read_uint() -> u64 {")
+        ide_tab_add_line(t0, "// Returns parsed u64; writes status to *err_out:")
+        ide_tab_add_line(t0, "//   0=ok, 1=eof, 2=empty, 3=negative, 4=bad_char, 5=overflow")
+        ide_tab_add_line(t0, "fn read_uint(u64 err_out) -> u64 {")
         ide_tab_add_line(t0, "    u64 ch = alloc(8)")
         ide_tab_add_line(t0, "    u64 val = 0")
         ide_tab_add_line(t0, "    u64 got = 0")
+        ide_tab_add_line(t0, "    u64 err = 0")
+        ide_tab_add_line(t0, "    u64 any = 0")
         ide_tab_add_line(t0, "    while 1 {")
         ide_tab_add_line(t0, "        u64 nr = file_read(0, ch, 1)")
-        ide_tab_add_line(t0, "        if nr != 1 { break }")
+        ide_tab_add_line(t0, "        if nr != 1 {")
+        ide_tab_add_line(t0, "            if any == 0 { err = 1 }")
+        ide_tab_add_line(t0, "            break")
+        ide_tab_add_line(t0, "        }")
         ide_tab_add_line(t0, "        u64 c = load8(ch)")
+        ide_tab_add_line(t0, "        if c == 13 { continue }")
         ide_tab_add_line(t0, "        if c == 10 { break }")
+        ide_tab_add_line(t0, "        any = 1")
+        ide_tab_add_line(t0, "        if c == 32 && got == 0 && err == 0 { continue }")
+        ide_tab_add_line(t0, "        if c == 45 && got == 0 && err == 0 { err = 3; continue }")
         ide_tab_add_line(t0, "        if c >= 48 && c <= 57 {")
-        ide_tab_add_line(t0, "            val = val * 10 + (c - 48)")
+        ide_tab_add_line(t0, "            if val > 1000000 { err = 5 }")
+        ide_tab_add_line(t0, "            else { val = val * 10 + (c - 48) }")
         ide_tab_add_line(t0, "            got = 1")
+        ide_tab_add_line(t0, "        } else if err == 0 {")
+        ide_tab_add_line(t0, "            err = 4")
         ide_tab_add_line(t0, "        }")
         ide_tab_add_line(t0, "    }")
         ide_tab_add_line(t0, "    dealloc(ch)")
-        ide_tab_add_line(t0, "    if got == 0 { return 999 }")
+        ide_tab_add_line(t0, "    if err == 0 && got == 0 { err = 2 }")
+        ide_tab_add_line(t0, "    store64(err_out, err)")
         ide_tab_add_line(t0, "    return val")
         ide_tab_add_line(t0, "}")
         ide_tab_add_line(t0, "")
         ide_tab_add_line(t0, "fn main() -> u64 {")
         ide_tab_add_line(t0, "    // u64 app_name = \"MyApp\"")
         ide_tab_add_line(t0, "    println_str(\"Hello from Multi-File KernRift!\")")
-        ide_tab_add_line(t0, "    u64 runs = 0")
+        ide_tab_add_line(t0, "    u64 err_box = alloc(8)")
         ide_tab_add_line(t0, "    while 1 {")
-        ide_tab_add_line(t0, "        print_str(\"Enter N (1..35, 0=quit): \")")
-        ide_tab_add_line(t0, "        u64 n = read_uint()")
-        ide_tab_add_line(t0, "        u64 eof = 0")
-        ide_tab_add_line(t0, "        if n == 999 {")
-        ide_tab_add_line(t0, "            if runs != 0 { return 0 }")
-        ide_tab_add_line(t0, "            println_str(\"28 (default)\")")
-        ide_tab_add_line(t0, "            n = 28")
-        ide_tab_add_line(t0, "            eof = 1")
+        ide_tab_add_line(t0, "        print_str(\"Enter N (1..93, 0=quit): \")")
+        ide_tab_add_line(t0, "        u64 n = read_uint(err_box)")
+        ide_tab_add_line(t0, "        u64 err = load64(err_box)")
+        ide_tab_add_line(t0, "        if err == 1 { break }")
+        ide_tab_add_line(t0, "        if err == 2 {")
+        ide_tab_add_line(t0, "            println_str(\"Error: empty input. Enter 1..93 (0=quit).\")")
+        ide_tab_add_line(t0, "            continue")
+        ide_tab_add_line(t0, "        }")
+        ide_tab_add_line(t0, "        if err == 3 {")
+        ide_tab_add_line(t0, "            println_str(\"Error: negative value not allowed. Enter 1..93.\")")
+        ide_tab_add_line(t0, "            continue")
+        ide_tab_add_line(t0, "        }")
+        ide_tab_add_line(t0, "        if err == 4 {")
+        ide_tab_add_line(t0, "            println_str(\"Error: invalid character (digits 0-9 only).\")")
+        ide_tab_add_line(t0, "            continue")
+        ide_tab_add_line(t0, "        }")
+        ide_tab_add_line(t0, "        if err == 5 || n > 93 {")
+        ide_tab_add_line(t0, "            println_str(\"Error: out of range (max is 93 for u64 fib).\")")
+        ide_tab_add_line(t0, "            continue")
         ide_tab_add_line(t0, "        }")
         ide_tab_add_line(t0, "        if n == 0 {")
         ide_tab_add_line(t0, "            println_str(\"Bye!\")")
-        ide_tab_add_line(t0, "            return 0")
+        ide_tab_add_line(t0, "            break")
         ide_tab_add_line(t0, "        }")
-        ide_tab_add_line(t0, "        if n > 35 { n = 35 }")
         ide_tab_add_line(t0, "        print_str(\"sum_squares(\")")
         ide_tab_add_line(t0, "        print(n)")
         ide_tab_add_line(t0, "        print_str(\") = \")")
         ide_tab_add_line(t0, "        println(sum_squares(n))")
         ide_tab_add_line(t0, "        u64 t0 = time_ns()")
         ide_tab_add_line(t0, "        u64 f = fib(n)")
-        ide_tab_add_line(t0, "        u64 us = (time_ns() - t0) / 1000")
+        ide_tab_add_line(t0, "        u64 ns = time_ns() - t0")
         ide_tab_add_line(t0, "        print_str(\"fib(\")")
         ide_tab_add_line(t0, "        print(n)")
         ide_tab_add_line(t0, "        print_str(\") = \")")
         ide_tab_add_line(t0, "        print(f)")
         ide_tab_add_line(t0, "        print_str(\" in \")")
-        ide_tab_add_line(t0, "        print(us)")
-        ide_tab_add_line(t0, "        println_str(\" us\")")
-        ide_tab_add_line(t0, "        if eof != 0 { return 0 }")
-        ide_tab_add_line(t0, "        runs = runs + 1")
+        ide_tab_add_line(t0, "        print(ns)")
+        ide_tab_add_line(t0, "        println_str(\" ns\")")
         ide_tab_add_line(t0, "    }")
+        ide_tab_add_line(t0, "    dealloc(err_box)")
         ide_tab_add_line(t0, "    return 0")
         ide_tab_add_line(t0, "}")
         tab_set_dirty(t0, 1)
@@ -1041,6 +1083,10 @@ fn ide_core_init(u64 is_mobile) {
         g_tabs           = ide_mem_alloc(12 * 64)
         g_proj_pool      = ide_mem_alloc(128 * 128)
         g_con_buf        = ide_mem_alloc(32768)
+        g_term_in_buf    = ide_mem_alloc(512)
+        g_term_tx_buf    = ide_mem_alloc(512)
+        store8(g_term_in_buf, 0)
+        store8(g_term_tx_buf, 0)
         g_status_msg     = ide_mem_alloc(160)
         g_req_open_fname = ide_mem_alloc(128)
         g_req_old_fname  = ide_mem_alloc(128)
@@ -2257,6 +2303,31 @@ fn ic_pal_submit() {
     }
 }
 
+fn ide_term_append(u64 ptr, u64 n) {
+    if ptr == 0 || n == 0 || g_con_buf == 0 { return }
+    if g_con_len + n + 2 >= 32760 {
+        u64 keep = 16384
+        if keep > g_con_len { keep = g_con_len }
+        ic_memcpy(g_con_buf, g_con_buf + (g_con_len - keep), keep)
+        g_con_len = keep
+    }
+    if g_con_len + n + 2 < 32760 {
+        ic_memcpy(g_con_buf + g_con_len, ptr, n)
+        g_con_len = g_con_len + n
+        store8(g_con_buf + g_con_len, 0)
+    }
+    i64 lines = 1
+    u64 i = 0
+    while i < g_con_len {
+        if load8(g_con_buf + i) == 10 { lines = lines + 1 }
+        i = i + 1
+    }
+    i64 vis = (ic_con_h() - 78) / 24
+    if vis < 2 { vis = 2 }
+    if lines > vis { g_con_scroll = lines - vis }
+    else { g_con_scroll = 0 }
+}
+
 fn ic_con_append(u64 s, u64 n) {
     if g_con_len + n + 2 >= 32768 { return }
     ic_memcpy(g_con_buf + g_con_len, s, n)
@@ -2444,7 +2515,7 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
 
     // Quick Open / Symbol Outline palette intercepts all keyboard input while open
     if g_pal_mode != 0 {
-        if ch == 27 { g_pal_mode = 0; return }
+    if ch == 27 { g_pal_mode = 0; return }
         if ch == 10 { ic_pal_submit(); return }
         if ch == 256 { if g_pal_sel > 0 { g_pal_sel = g_pal_sel - 1 }; return }
         if ch == 257 { if g_pal_sel + 1 < g_pal_cnt { g_pal_sel = g_pal_sel + 1 }; return }
@@ -2467,7 +2538,7 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
 
     // Inline prompt intercepts all keyboard input while open
     if g_prompt_mode != 0 {
-        if ch == 27 { g_prompt_mode = 0; return }
+    if ch == 27 { g_prompt_mode = 0; return }
         if ch == 10 { ic_prompt_submit(); return }
         if ch == 8 {
             if g_prompt_len > 0 {
@@ -2480,6 +2551,48 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
             store8(g_prompt_buf + g_prompt_len, ch)
             g_prompt_len = g_prompt_len + 1
             store8(g_prompt_buf + g_prompt_len, 0)
+        }
+        return
+    }
+
+    // Interactive Terminal input routing when a user program is running
+    if g_term_active != 0 && g_term_focus != 0 {
+        if ctrl != 0 && (ch == 99 || ch == 67) {
+            g_term_stop_req = 1
+            return
+        }
+        if ch == 27 {
+            g_term_focus = 0
+            return
+        }
+        if ch == 8 {
+            if g_term_in_len > 0 {
+                g_term_in_len = g_term_in_len - 1
+                store8(g_term_in_buf + g_term_in_len, 0)
+            }
+            return
+        }
+        if ch == 10 || ch == 13 {
+            if g_term_tx_len == 0 {
+                u64 n = g_term_in_len
+                if n > 508 { n = 508 }
+                if n > 0 { ic_memcpy(g_term_tx_buf, g_term_in_buf, n) }
+                store8(g_term_tx_buf + n, 10)
+                store8(g_term_tx_buf + n + 1, 0)
+                ide_term_append(g_term_tx_buf, n + 1)
+                g_term_in_len = 0
+                store8(g_term_in_buf, 0)
+                g_term_tx_len = n + 1
+            }
+            return
+        }
+        if ctrl == 0 && ch >= 32 && ch <= 126 {
+            if g_term_in_len < 508 {
+                store8(g_term_in_buf + g_term_in_len, ch)
+                g_term_in_len = g_term_in_len + 1
+                store8(g_term_in_buf + g_term_in_len, 0)
+            }
+            return
         }
         return
     }
@@ -2718,10 +2831,16 @@ fn ic_is_bi(u64 s, u64 n) -> u64 {
 }
 
 // ---- Low-Level Drawing Helpers ----
+static i64 g_fb_stride = 0
 
 fn ic_rect(i64 x, i64 y, i64 w, i64 h, u64 rgb, u64 alpha) {
+    if x < 0 { w = w + x; x = 0 }
+    if x + w > g_cw { w = g_cw - x }
+    if w <= 0 || h <= 0 { return }
+    i64 st = g_fb_stride
+    if st < g_cw { st = g_cw }
     u64[8] rc
-    store64(rc + 0,  g_cw); store64(rc + 8,  g_ch)
+    store64(rc + 0,  st);   store64(rc + 8,  g_ch)
     store64(rc + 16, x);    store64(rc + 24, y)
     store64(rc + 32, w);    store64(rc + 40, h)
     store64(rc + 48, rgb);  store64(rc + 56, alpha)
@@ -2729,8 +2848,10 @@ fn ic_rect(i64 x, i64 y, i64 w, i64 h, u64 rgb, u64 alpha) {
 }
 
 fn ic_text_clip(i64 x, i64 y, i64 max_x, u64 txt, u64 blob, u64 scale_q8, u64 rgb) {
+    i64 st = g_fb_stride
+    if st < g_cw { st = g_cw }
     u64[9] tx
-    store64(tx + 0,  g_cw);  store64(tx + 8,  g_ch)
+    store64(tx + 0,  st);    store64(tx + 8,  g_ch)
     store64(tx + 16, max_x); store64(tx + 24, g_ch - 4)
     store64(tx + 32, x);     store64(tx + 40, y)
     store64(tx + 48, scale_q8)
@@ -2743,9 +2864,22 @@ fn ic_text(i64 x, i64 y, u64 txt, u64 blob, u64 scale_q8, u64 rgb) {
 }
 
 fn ic_clear_fb(u64 rgb) {
-    u64 n = g_cw * g_ch
-    u64 i = 0
-    while i < n { store32(g_fb + i * 4, rgb); i = i + 1 }
+    u64 px = 0xFF000000 | rgb
+    if get_arch_id() == 7 {
+        u64 r = (rgb >> 16) & 255; u64 g = (rgb >> 8) & 255; u64 b = rgb & 255
+        px = 0xFF000000 | (b << 16) | (g << 8) | r
+    }
+    u64 px64 = px | (px << 32)
+    i64 st = g_fb_stride
+    if st < g_cw { st = g_cw }
+    i64 y = 0
+    while y < g_ch {
+        u64 row = g_fb + y * st * 4
+        i64 x = 0
+        while x + 1 < g_cw { store64(row + x * 4, px64); x = x + 2 }
+        if x < g_cw { store32(row + x * 4, px) }
+        y = y + 1
+    }
 }
 
 fn ic_draw_code_line(i64 x0, i64 base_y, u64 s, u64 len, i64 cur_col, u64 show_cur, u64 blob) {
@@ -2884,21 +3018,25 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_text(458 + (68 - aw) / 2, b_y + 25, "APK", fn16, 256, 0xFFFFFF)
 
         u64 rbg = 0x238636
+        u64 rbrd = 0x2EA043
         u64 rlbl = "RUN >"
-        if g_run_busy != 0 { rbg = 0xD29922; rlbl = "..." }
-        ic_rect(532, b_y, 174, 38, 0x2EA043, 255)
+        if g_term_active != 0 { rbg = 0xB62324; rbrd = 0xF85149; rlbl = "STOP" }
+        else if g_run_busy != 0 { rbg = 0xD29922; rbrd = 0xD29922; rlbl = "..." }
+        ic_rect(532, b_y, 174, 38, rbrd, 255)
         ic_rect(533, b_y + 1, 172, 36, rbg, 255)
         u64 rw = kr_fb_measure_text(f24, rlbl, 256)
         ic_text(532 + (174 - rw) / 2, b_y + 28, rlbl, f24, 256, 0xFFFFFF)
     } else {
         ic_text(16, b_y + 28, "Kyrbis", f24, 256, 0xE6EDF3)
-        ic_text(182, b_y + 25, "v0.7 Sovereign Workbench", fn16, 256, 0x8B949E)
+        ic_text(182, b_y + 25, "v0.8 Sovereign Workbench", fn16, 256, 0x8B949E)
 
         i64 rx = g_cw - 140
         u64 rbg = 0x238636
+        u64 rbrd = 0x2EA043
         u64 rlbl = "RUN >"
-        if g_run_busy != 0 { rbg = 0xD29922; rlbl = "..." }
-        ic_rect(rx, b_y, 126, 38, 0x2EA043, 255)
+        if g_term_active != 0 { rbg = 0xB62324; rbrd = 0xF85149; rlbl = "STOP" }
+        else if g_run_busy != 0 { rbg = 0xD29922; rbrd = 0xD29922; rlbl = "..." }
+        ic_rect(rx, b_y, 126, 38, rbrd, 255)
         ic_rect(rx + 1, b_y + 1, 124, 36, rbg, 255)
         u64 rw = kr_fb_measure_text(f24, rlbl, 256)
         ic_text(rx + (126 - rw) / 2, b_y + 28, rlbl, f24, 256, 0xFFFFFF)
@@ -3250,6 +3388,15 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
     }
 
     // 6. Console Pane
+    // On mobile when soft keyboard is up during an interactive run, lift the terminal
+    // into the upper visible half (above the keyboard) so stdout + `> ..._` stay visible!
+    i64 c_bot = sty
+    if g_is_mobile != 0 && g_term_active != 0 && g_kb_open != 0 {
+        cy = ic_ed_y()
+        c_bot = (g_ch * 54) / 100
+        if c_bot < cy + 180 { c_bot = cy + 180 }
+        ch = c_bot - cy
+    }
     ic_rect(sidew, cy, g_cw - sidew, 36, 0x161B22, 255)
     ic_rect(sidew, cy, g_cw - sidew, 1, 0x30363D, 255)
     ic_rect(sidew, cy + 35, g_cw - sidew, 1, 0x21262D, 255)
@@ -3261,7 +3408,11 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         if load8(g_status_msg) != 0 { ic_strcpy(hdr, g_status_msg, 150); hcol = 0x58A6FF }
         else { ic_strcpy(hdr, "CONSOLE  |  [RUN >] OR CTRL+R TO COMPILE & EXEC", 150) }
     } else if g_run_state == 1 {
-        ic_strcpy(hdr, "COMPILING & RUNNING...", 150); hcol = 0xD29922
+        if g_term_active != 0 {
+            ic_strcpy(hdr, "TERMINAL (RUNNING)  |  TYPE INPUT + ENTER  |  [STOP] TO KILL", 150); hcol = 0x3FB950
+        } else {
+            ic_strcpy(hdr, "COMPILING & RUNNING...", 150); hcol = 0xD29922
+        }
     } else if g_run_state == 2 {
         u64 hp = ic_strcpy(hdr, "OK  |  COMPILE ", 150)
         hp = ic_append_u64(hdr, hp, g_comp_ms, 150)
@@ -3289,7 +3440,10 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
     ic_text(g_cw - 52, cy + 23, "CLR", fn16, 256, 0x8B949E)
 
     i64 c_line_h = 24
-    i64 c_vis = (ch - 46) / c_line_h
+    i64 c_term_bar_h = 0
+    if g_term_active != 0 { c_term_bar_h = 34 }
+    i64 c_vis = (ch - 46 - c_term_bar_h) / c_line_h
+    if c_vis < 1 { c_vis = 1 }
     u64 c_txt_col = 0xC9D1D9
     if g_run_state == 3 { c_txt_col = 0xFFA198 }
     i64 cln = 0
@@ -3317,6 +3471,26 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         }
         if cp < g_con_len { cp = cp + 1 }
         cln = cln + 1
+    }
+
+    // Live interactive terminal input prompt bar at bottom of console while running
+    if g_term_active != 0 {
+        i64 tby = c_bot - 34
+        u64 tbrd = 0x30363D
+        if g_term_focus != 0 { tbrd = 0x58A6FF }
+        ic_rect(sidew + 8, tby, g_cw - sidew - 16, 30, tbrd, 255)
+        ic_rect(sidew + 9, tby + 1, g_cw - sidew - 18, 28, 0x0D1117, 255)
+        u8[256] tline
+        u64 tp_i = ic_strcpy(tline, "> ", 240)
+        if g_term_in_len > 0 {
+            u64 take = g_term_in_len
+            if take > 220 { take = 220 }
+            ic_memcpy(tline + tp_i, g_term_in_buf, take)
+            tp_i = tp_i + take
+        }
+        store8(tline + tp_i, 95) // '_' cursor
+        store8(tline + tp_i + 1, 0)
+        ic_text_clip(sidew + 16, tby + 21, g_cw - 16, tline, fn16, 256, 0xE6EDF3)
     }
 
     // 7. Bottom Status Bar
@@ -3655,7 +3829,11 @@ fn ide_core_click(i64 x, i64 y) {
             if x >= 326 && x <= 394 { g_act_flags = g_act_flags | 2; return }
             if x >= 400 && x <= 452 { g_act_flags = g_act_flags | 4; return }
             if x >= 458 && x <= 526 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return }
-            if x >= 532 && x <= 706 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }; return }
+            if x >= 532 && x <= 706 {
+                if g_term_active != 0 { g_term_stop_req = 1 }
+                else if g_run_busy == 0 { g_act_flags = g_act_flags | 1 }
+                return
+            }
         } else {
             i64 rx  = g_cw - 140
             i64 ax  = rx - 108
@@ -3663,7 +3841,11 @@ fn ide_core_click(i64 x, i64 y) {
             i64 rnx = sx - 94
             i64 nx  = rnx - 92
             i64 tgx = nx - 118
-            if x >= rx  && x <= rx + 126 { ic_trigger_build(); return }
+            if x >= rx  && x <= rx + 126 {
+                if g_term_active != 0 { g_term_stop_req = 1 }
+                else { ic_trigger_build() }
+                return
+            }
             if x >= ax  && x <= ax + 100 { if g_run_busy == 0 { g_act_flags = g_act_flags | 1024 }; return }
             if x >= sx  && x <= sx + 98  { g_act_flags = g_act_flags | 2; return }
             if x >= rnx && x <= rnx + 86 { ic_prompt_open(1, tab_fname(g_tab_cur)); return }
@@ -3785,10 +3967,16 @@ fn ide_core_click(i64 x, i64 y) {
         }
     }
 
-    // Console clicks: [CLR] or jump to clicked file:line (search hit or compiler error)
+    // Console clicks: [CLR], focus interactive terminal, or jump to clicked file:line
     if y >= cy && y < ic_stat_y() && x >= sidew {
         if y < cy + 36 && x >= g_cw - 64 {
-            g_con_len = 0; store8(g_con_buf, 0); g_run_state = 0; g_err_line = 0
+            g_con_len = 0; store8(g_con_buf, 0); g_con_scroll = 0; g_err_line = 0
+            if g_term_active == 0 { g_run_state = 0 }
+            return
+        }
+        if g_term_active != 0 {
+            g_term_focus = 1
+            if g_is_mobile != 0 && g_kb_open == 0 { g_act_flags = g_act_flags | 4 }
             return
         }
         // Parse clicked console line for "<file>:<line>:" pattern
@@ -3843,8 +4031,17 @@ fn ide_core_click(i64 x, i64 y) {
         return
     }
 
-    // Editor click -> place cursor
+    // Editor click -> place cursor (unless mobile lifted terminal is covering the editor!)
     if x >= sidew && y >= ey && y < ey + eh {
+        if g_is_mobile != 0 && g_term_active != 0 && g_kb_open != 0 {
+            if y < ey + 36 && x >= g_cw - 64 {
+                g_con_len = 0; store8(g_con_buf, 0); g_con_scroll = 0; g_err_line = 0
+                return
+            }
+            g_term_focus = 1
+            return
+        }
+        g_term_focus = 0
         ic_editor_click(x, y)
     }
 }

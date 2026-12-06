@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to **Kyrbis** are documented in this file.
+
+## [v0.8.0] — 2026-12-07
+
+### Added
+- **Live Interactive Bottom Terminal (Android):**
+  - Replaced blocking stdout-only execution with a two-pipe `fork()` PIE sandbox (`kr_run_pie_elf_interactive`) featuring non-blocking live stdout/stderr streaming and live stdin line forwarding on Enter.
+  - Added live `> ..._` terminal input bar, red `STOP` button (`kill(pid, 9)` / `Ctrl+C`), and mobile keyboard-aware terminal lift (moves the terminal into the upper visible half above the soft keyboard while running, with hit-test isolation so taps never leak into the editor).
+- **Editable `apk_wrapper.kr` Tab & `apk_wrapper` Toggle:**
+  - Exposed the CLI-to-APK `NativeActivity` terminal wrapper directly as an editable `apk_wrapper.kr` tab in the default project.
+  - Added `const u64 apk_wrapper = 1` (`1` = wrap with `apk_wrapper.kr`, `0` = raw/custom APK entry) so users can customize or disable the wrapper without touching Kyrbis itself.
+- **Standalone On-Device APK Export Upgrades:**
+  - Auto-wraps CLI `fn main()` programs in an interactive stdin/stdout `NativeActivity` terminal APK with `ALooper` + JNI `NativeContentView` soft-keyboard focus, clean `ANativeActivity_finish` on exit, and input lockout.
+  - Reads `u64 app_name = "..."` from source to set the APK label, package ID (`org.heniokhos.<slug>`), output filename (`<AppName>.apk`), and terminal title.
+  - Publishes built APKs to public `Downloads/Kyrbis/<AppName>.apk` via `MediaStore` on Android 10+ and `/sdcard/Download/Kyrbis/` on Android 5.1–9.
+  - Enabled `--apk-v1` (v1 JAR + v2 APK Signature Scheme) for full Android 5.1–17 install compatibility.
+- **Validated Interactive Default Project:**
+  - Updated default `math_utils.kr` to iterative `O(n)` `fib(n)` supporting the full `u64` Fibonacci range (`1..93`) and updated `main.kr` with explicit per-case input validation (empty input, negative values, invalid characters, out-of-range) that re-prompts without exiting.
+- **Mobile Edit Action Bar:**
+  - Added `SEL` / `ALL` / `CPY` / `CUT` / `PST` / `UND` / `RDO` / `FND` / `Z-` / `Z+` action strip and touch drag-selection mode on Android.
+
+### Performance & Memory
+- **Stride-Aware Zero-Copy `ANativeWindow` Rendering:**
+  - Switched `fb_renderer.kr` to emit native Android `RGBA_8888` (`0xAABBGGRR`) directly on `arch == android-arm64` with a fast solid-fill path in `kr_fb_rect`.
+  - Propagated `ANativeWindow_Buffer.stride` into `ide_core.kr` so 1:1 displays render directly into `ANativeWindow_Buffer.bits` with zero `g_fb_buf` allocation and zero per-frame blit/R↔B swap loop — dropping Kyrbis Android 5.1.1 footprint from **10.1 MB → 6.7 MB TOTAL PSS** (**6.1 MB → 2.5 MB Native Heap**, `-59%`).
+- **Leaner Binaries & Zero External Helpers:**
+  - Native X11 `CLIPBOARD` support on Linux (dropped `xclip`/`xsel`).
+  - Enabled `--minimal-imports` (`kernel32.dll`-only PE on Windows), single scaled ApexSans font table, dropped `liblog.so` from `Kyrbis.apk`, and optimized APK icon.
+
+### Fixed
+- Fixed Android landscape rotation/resize loop across Android 5.1–17 by configuring `ANativeWindow_setBuffersGeometry(win, 0, 0, 1)` once per window handle and driving layout directly from locked `(nw, nh)`.
+- Fixed `ANativeActivityCallbacks` struct offsets (`+56` `onNativeWindowCreated`, `+72` `onNativeWindowRedrawNeeded`) and `fn main()` → `fn _user_main()` renaming in emitted CLI APKs.
+- Included `LICENSE` and `NOTICE` in CI GitHub Release artifacts.
+
+---
+
+## [v0.7.0] — 2026-12-05
+
+- Added standalone on-device Android APK builder (`[APK]` / `Ctrl+B`), `Makefile` target, toolbar target switcher (`Ctrl+T`), project-wide search (`Ctrl+Shift+F`), symbol outline (`Ctrl+Shift+O`), multi-diagnostic gutter markers, and Apple Silicon Mach-O `LC_CODE_SIGNATURE` CI verification.
+
+## [v0.6.0] — 2026-12-04
+
+- Initial public cross-platform release of Kyrbis (Linux x86_64/ARM64, Windows x64, macOS Apple Silicon, Android ARM64) written in 100% pure KernRift.
