@@ -34,12 +34,13 @@ build/krc_arm64.elf: $(KRC_SRC)
 	$(KRC) --arch=arm64 --target=android $(KRC_SRC) -o build/krc_arm64.elf
 
 Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/jni_keyboard.kr $(SHARED)
-	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 \
+	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
 		--apk-pkg=org.heniokhos.kyrbis \
 		--apk-label="Kyrbis" \
 		--apk-version-code=7 \
 		--apk-version-name=0.7.0 \
 		--apk-icon=assets/icon.png \
+		--apk-perm=WRITE_EXTERNAL_STORAGE \
 		--apk-asset=build/krc_arm64.elf:assets/krc_arm64.elf \
 		--apk-asset=$(KRC_STD)/android.kr:assets/std/android.kr \
 		--apk-asset=$(KRC_STD)/sha256.kr:assets/std/sha256.kr \

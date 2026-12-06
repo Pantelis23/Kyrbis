@@ -349,21 +349,22 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
             p = ic_strcat(elf_path, p, "/", 405)
             ic_strcat(elf_path, p, apk_fname, 500)
 
-            u64[12] argv_apk
+            u64[13] argv_apk
             store64(argv_apk + 0,  "krc")
             store64(argv_apk + 8,  "--emit=apk")
             store64(argv_apk + 16, "--arch=arm64")
             store64(argv_apk + 24, "--target=android")
             store64(argv_apk + 32, "--apk-min-sdk=21")
-            store64(argv_apk + 40, arg_pkg)
-            store64(argv_apk + 48, arg_lbl)
-            store64(argv_apk + 56, src_path)
-            store64(argv_apk + 64, "-o")
-            store64(argv_apk + 72, elf_path)
+            store64(argv_apk + 40, "--apk-v1")
+            store64(argv_apk + 48, arg_pkg)
+            store64(argv_apk + 56, arg_lbl)
+            store64(argv_apk + 64, src_path)
+            store64(argv_apk + 72, "-o")
+            store64(argv_apk + 80, elf_path)
 
             u64[1] a_exit
             u64 t0 = ide_now_ms()
-            u64 alen = kr_run_pie_elf(g_krc_buf, g_krc_len, 10, argv_apk, comp_out, 16380, 20, a_exit)
+            u64 alen = kr_run_pie_elf(g_krc_buf, g_krc_len, 11, argv_apk, comp_out, 16380, 20, a_exit)
             g_comp_ms = ide_now_ms() - t0
             g_run_ms  = 0
             u64 arc = load64(a_exit)
@@ -601,6 +602,24 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
                 call_ptr(fn_exc_clear, env)
             }
             call_ptr(load64(vt + 5 * 8), vm)
+        }
+    }
+    // Android 5.1-9 fallback (before MediaStore.Downloads in API 29): write directly to /sdcard/Download/Kyrbis/
+    if ok == 0 {
+        mkdir("/sdcard/Download/Kyrbis", 0x1ED)
+        u8[256] dst
+        u64 dp = ic_strcpy(dst, "/sdcard/Download/Kyrbis/", 180)
+        ic_strcat(dst, dp, disp_name, 250)
+        i64 ofd = open(dst, 577, 0x1A4)
+        if ofd >= 0 {
+            u64 sent = 0
+            while sent < got {
+                i64 wn = write(ofd, fbuf + sent, got - sent)
+                if wn <= 0 { break }
+                sent = sent + wn
+            }
+            close(ofd)
+            if sent == got { ok = 1 }
         }
     }
     free(fbuf)
