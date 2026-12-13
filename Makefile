@@ -3,9 +3,9 @@ KERNRIFT_DIR ?= ../KernRift
 KRC_SRC ?= $(KERNRIFT_DIR)/src/main.kr
 KRC_STD ?= $(KERNRIFT_DIR)/std
 
-SHARED = src/ide_core.kr src/fb_renderer.kr src/font_data_24.kr
+SHARED = src/ide_core.kr src/kr_scan.kr src/fb_renderer.kr src/font_data_24.kr
 
-.PHONY: all linux linux-arm64 win macos apk clean install
+.PHONY: all linux linux-arm64 win macos apk clean install check
 
 all: linux linux-arm64 win macos apk
 
@@ -33,7 +33,7 @@ build/krc_arm64.elf: $(KRC_SRC)
 	@mkdir -p build
 	$(KRC) --arch=arm64 --target=android $(KRC_SRC) -o build/krc_arm64.elf
 
-Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/jni_keyboard.kr $(SHARED)
+Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/elf_check.kr src/jni_keyboard.kr $(SHARED)
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
 		--apk-pkg=org.heniokhos.kyrbis \
 		--apk-label="Kyrbis" \
@@ -53,6 +53,9 @@ Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec
 		src/main_ide_apk.kr -o Kyrbis.apk
 
 apk: Kyrbis.apk
+
+check:
+	KRC="$(KRC)" KRC_STD="$(KRC_STD)" python3 tests/run_checks.py
 
 install: Kyrbis.apk
 	adb install -r Kyrbis.apk

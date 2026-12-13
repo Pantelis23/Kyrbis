@@ -1,0 +1,79 @@
+// tests/loader_host.kr -- src/pie_exec.kr as an ARM64 Linux program, for run_checks.py:
+//   loader_host <program.elf>      runs it, prints what it printed, exits with its exit code
+//   loader_host <program.elf> -i   the same through the interactive runner, which is sent the line "abc"
+// The libc functions it uses on Android are plain system calls here.
+import "../src/elf_check.kr"
+import "../src/pie_exec.kr"
+import "std/args.kr"
+
+fn sc(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) -> i64 { return syscall_raw(n, a, b, c, d, e, f) }
+fn mmap(u64 a, u64 n, i64 p, i64 f, i64 fd, i64 o) -> i64 { return sc(222, a, n, p, f, fd, o) }
+fn mprotect(u64 a, u64 n, i64 p) -> i64 { return sc(226, a, n, p, 0, 0, 0) }
+fn _exit(i64 c) { sc(94, c, 0, 0, 0, 0, 0) }
+fn close(i64 fd) -> i32 { return sc(57, fd, 0, 0, 0, 0, 0) }
+fn pipe(u64 fds) -> i32 { return sc(59, fds, 0, 0, 0, 0, 0) }
+fn fork() -> i32 { return sc(220, 17, 0, 0, 0, 0, 0) }
+fn dup2(i64 a, i64 b) -> i64 { return sc(24, a, b, 0, 0, 0, 0) }
+fn waitpid(i64 pid, u64 st, i64 o) -> i64 { return sc(260, pid, st, o, 0, 0, 0) }
+fn fcntl(i32 fd, i32 cmd, i64 v) -> i32 { return sc(25, fd, cmd, v, 0, 0, 0) }
+fn kill(i32 pid, i32 sig) -> i32 { return sc(129, pid, sig, 0, 0, 0, 0) }
+fn alarm(u64 s) -> u64 { return 0 }
+// The interactive loop sleeps while the program is quiet: the moment to play a user typing one line
+static u64 typed = 0
+fn usleep(u64 us) -> i64 {
+    if typed == 0 && g_term_active != 0 {
+        typed = 1
+        memcpy(g_term_tx_buf, "abc\n", 4)
+        g_term_tx_len = 4
+    }
+    u64[2] ts
+    ts[0] = 0; ts[1] = us * 1000
+    return sc(101, ts, 0, 0, 0, 0, 0)
+}
+fn signal(i64 sig, u64 h) -> u64 { return 0 }
+fn sigprocmask(i64 how, u64 set, u64 old) -> i64 { return sc(135, how, set, old, 8, 0, 0) }
+fn getauxval(u64 key) -> u64 { return 4096 }
+
+// What ide_core.kr provides
+static u64 g_running       = 1
+static u64 g_is_mobile     = 0
+static u64 g_kb_open       = 0
+static u64 g_act_flags     = 0
+static u64 g_con_buf       = 0
+static u64 g_con_len       = 0
+static u64 g_con_scroll    = 0
+static u64 g_term_in_buf   = 0
+static u64 g_term_in_len   = 0
+static u64 g_term_tx_buf   = 0
+static u64 g_term_tx_len   = 0
+static u64 g_term_stop_req = 0
+static u64 g_term_focus    = 0
+static u64 g_term_active   = 0
+fn ide_term_append(u64 s, u64 n) { write(1, s, n) }
+fn ic_strcat(u64 d, u64 o, u64 s, u64 cap) -> u64 {
+    u64 i = 0
+    while load8(s + i) != 0 && o + 1 < cap { store8(d + o, load8(s + i)); o = o + 1; i = i + 1 }
+    store8(d + o, 0)
+    return o
+}
+fn ic_strcpy(u64 d, u64 s, u64 cap) -> u64 { return ic_strcat(d, 0, s, cap) }
+
+fn main() -> u64 {
+    u64 fd = file_open(sys_arg(1), 0)
+    u64 n = file_size(fd)
+    u64 b = alloc(n)
+    if file_read(fd, b, n) != n { return 97 }
+    u64 out = alloc(4096)
+    u64[2] av
+    av[0] = "prog"
+    u64[1] code
+    if sys_argc() > 2 {
+        g_con_buf = alloc(32768); g_term_in_buf = alloc(512); g_term_tx_buf = alloc(512)
+        kr_run_pie_elf_interactive(b, n, 1, av, code)
+        if code[0] == 126 { write(1, g_con_buf, g_con_len) }
+        return code[0]
+    }
+    u64 got = kr_run_pie_elf(b, n, 1, av, out, 4095, 10, code)
+    write(1, out, got)
+    return code[0]
+}

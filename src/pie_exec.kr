@@ -1,8 +1,13 @@
-// src/pie_exec.kr -- Pure-KernRift ARM64 PIE ELF Sandbox Runner
+// src/pie_exec.kr -- Pure-KernRift ARM64 PIE ELF runner
 //
 // Runs both the bundled `krc_arm64.elf` compiler AND compiled user binaries
 // inside a fork()'d child with piped stdout/stderr, alarm() timeout, and
 // anonymous mmap(RW) -> I-cache flush -> mprotect(RX) execution.
+//
+// This is NOT a sandbox. The child is a separate process, so a crash does not take the IDE down, but it has
+// Kyrbis's own user id and permissions: it can read and change every file Kyrbis can. Run only code you trust.
+//
+// The file is checked completely (elf_check.kr) before the fork; nothing is mapped or copied from a file that fails.
 // 100% SELinux-compliant on Android 5.1 through Android 17 (zero execve on app_data_file).
 
 fn a64_dc_cvau(u64 addr) {
@@ -43,82 +48,54 @@ fn pie_flush_icache(u64 start, u64 len) {
     a64_isb()
 }
 
-fn pie_align_up(u64 v, u64 a) -> u64 {
-    return (v + a - 1) & (0 - a)
+// The kernel's page size: 4 KiB on most phones, 16 KiB on some Android 15+ devices.
+fn pie_page_size() -> u64 {
+    u64 p = getauxval(6)   // AT_PAGESZ
+    if p < 4096 || p > 65536 || (p & (p - 1)) != 0 { return 4096 }
+    return p
 }
 
-fn pie_align_down(u64 v, u64 a) -> u64 {
-    return v & (0 - a)
-}
-
-// Child-side ELF loader: maps PT_LOAD segments, flushes icache, jumps to e_entry.
-// Never returns; calls _exit() on error or user's _start calls exit_group().
-fn pie_exec_in_child(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs) {
-    if elf_buf == 0 || elf_len < 64 { _exit(126) }
-    // Verify ELF64 AArch64 magic
-    if load8(elf_buf + 0) != 0x7F || load8(elf_buf + 1) != 69 ||
-       load8(elf_buf + 2) != 76   || load8(elf_buf + 3) != 70 {
-        _exit(126)
-    }
-    u64 e_entry     = load64(elf_buf + 24)
-    u64 e_phoff     = load64(elf_buf + 32)
-    u64 e_phentsize = load16(elf_buf + 54)
-    u64 e_phnum     = load16(elf_buf + 56)
-    if e_phoff == 0 || e_phnum == 0 || e_phentsize < 56 { _exit(126) }
-
-    // Pass 1: find total virtual address span across all PT_LOAD segments
-    u64 max_end = 0
+// The child starts the program by jumping to it, without execve, so it must drop by hand what execve would have
+// dropped: the signal handlers and blocked signals of the Android runtime, and every descriptor but 0, 1 and 2.
+fn pie_drop_inherited() {
+    u64 sig = 1
+    while sig < 32 { signal(sig, 0); sig = sig + 1 }       // SIG_DFL; 9 and 19 cannot be changed
+    u64[16] none
     u64 i = 0
-    while i < e_phnum {
-        u64 ph = elf_buf + e_phoff + i * e_phentsize
-        u64 p_type = load32(ph + 0)
-        if p_type == 1 {
-            u64 p_vaddr = load64(ph + 16)
-            u64 p_memsz = load64(ph + 40)
-            u64 seg_end = p_vaddr + p_memsz
-            if seg_end > max_end { max_end = seg_end }
-        }
-        i = i + 1
-    }
-    if max_end == 0 { _exit(126) }
-    u64 total_span = pie_align_up(max_end, 65536)
+    while i < 16 { none[i] = 0; i = i + 1 }
+    sigprocmask(2, none, 0)                                // SIG_SETMASK
+    // The raw close: bionic's own close() aborts on a descriptor that belongs to a runtime object
+    u64 fd = 3
+    while fd < 32768 { syscall_raw(57, fd, 0, 0, 0, 0, 0); fd = fd + 1 }
+}
 
-    // Reserve & map entire PIE image RW
-    i64 base_i = mmap(0, total_span, 3, 0x22, 0 - 1, 0) // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON
+// Child-side loader for a file that pie_validate accepted (`tab` is its table): maps the segments, flushes the
+// icache, jumps to the entry point. Never returns.
+fn pie_exec_in_child(u64 elf_buf, u64 tab, u64 page, u64 argc, u64 argv_ptrs) {
+    if argc > 64 { _exit(126) }
+    pie_drop_inherited()
+    // Reserve the whole image without access, then open up the segments' pages only
+    u64 span = pie_tab_span(tab)
+    i64 base_i = mmap(0, span, 0, 0x22, 0 - 1, 0) // PROT_NONE, MAP_PRIVATE|MAP_ANON
     if base_i < 0 { _exit(126) }
     u64 base = base_i
-
-    // Pass 2: copy PT_LOAD file contents (anonymous mmap is already zeroed for .bss)
-    i = 0
-    while i < e_phnum {
-        u64 ph = elf_buf + e_phoff + i * e_phentsize
-        if load32(ph + 0) == 1 {
-            u64 p_offset = load64(ph + 8)
-            u64 p_vaddr  = load64(ph + 16)
-            u64 p_filesz = load64(ph + 32)
-            if p_filesz > 0 && p_offset + p_filesz <= elf_len {
-                memcpy(base + p_vaddr, elf_buf + p_offset, p_filesz)
-            }
-        }
-        i = i + 1
-    }
-
-    // Pass 3: flush ARM64 icache & flip PF_X segments to PROT_READ|PROT_EXEC
-    i = 0
-    while i < e_phnum {
-        u64 ph = elf_buf + e_phoff + i * e_phentsize
-        if load32(ph + 0) == 1 {
-            u64 p_flags = load32(ph + 4)
-            u64 p_vaddr = load64(ph + 16)
-            u64 p_memsz = load64(ph + 40)
-            if (p_flags & 1) != 0 && p_memsz > 0 {
-                u64 s0 = pie_align_down(base + p_vaddr, 4096)
-                u64 s1 = pie_align_up(base + p_vaddr + p_memsz, 4096)
-                pie_flush_icache(s0, s1 - s0)
-                if mprotect(s0, s1 - s0, 5) != 0 { // PROT_READ|PROT_EXEC
-                    _exit(125)
-                }
-            }
+    u64 n = pie_tab_count(tab)
+    u64 i = 0
+    while i < n {
+        u64 s = pie_seg(tab, i)
+        u64 flags = pie_seg_flags(s)
+        u64 dst = base + pie_seg_vaddr(s)
+        u64 p0 = pie_align_down(dst, page)
+        u64 p1 = pie_align_up(dst + pie_seg_memsz(s), page)
+        if mprotect(p0, p1 - p0, 3) != 0 { _exit(125) }        // RW while copying; the rest stays zero (.bss)
+        if pie_seg_filesz(s) > 0 { memcpy(dst, elf_buf + pie_seg_off(s), pie_seg_filesz(s)) }
+        if (flags & 1) != 0 { pie_flush_icache(p0, p1 - p0) }
+        u64 prot = 0
+        if (flags & 4) != 0 { prot = prot | 1 }
+        if (flags & 2) != 0 { prot = prot | 3 }
+        if (flags & 1) != 0 { prot = prot | 5 }
+        if prot != 3 {
+            if mprotect(p0, p1 - p0, prot) != 0 { _exit(125) }
         }
         i = i + 1
     }
@@ -147,18 +124,31 @@ fn pie_exec_in_child(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs) {
     store64(sp_new + 8 + argc * 8, 0)
     store64(sp_new + 16 + argc * 8, 0)
 
-    a64_jump_with_stack(sp_new, base + e_entry)
+    a64_jump_with_stack(sp_new, base + pie_tab_entry(tab))
     _exit(124)
 }
 
-// Run a PIE ELF binary in a forked sandbox, capturing combined stdout+stderr.
+fn pie_write_refusal(u64 out, u64 cap, u64 code) -> u64 {
+    u64 n = ic_strcpy(out, "error: this program was not started: ", cap)
+    n = ic_strcat(out, n, pie_err_text(code), cap)
+    return ic_strcat(out, n, "\n", cap)
+}
+
+// Run a PIE ELF binary in a child process, capturing combined stdout+stderr.
 // Writes exit code (0..255, or 128+sig on signal) to *out_exit_box.
 // Returns number of output bytes written to out_buf (always null-terminated).
 fn kr_run_pie_elf(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
                   u64 out_buf, u64 out_cap, u64 timeout_sec, u64 out_exit_box) -> u64 {
     store64(out_exit_box, 127)
     if out_buf != 0 && out_cap > 0 { store8(out_buf, 0) }
-    if elf_buf == 0 || elf_len < 64 { return 0 }
+    u64[PIE_TAB_WORDS] tab
+    u64 page = pie_page_size()
+    u64 bad = pie_validate(elf_buf, elf_len, page, tab)
+    if bad != 0 {
+        store64(out_exit_box, 126)
+        if out_buf == 0 || out_cap < 128 { return 0 }
+        return pie_write_refusal(out_buf, out_cap - 1, bad)
+    }
 
     u32[2] pfd
     store32(pfd + 0, 0)
@@ -180,7 +170,7 @@ fn kr_run_pie_elf(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
         close(pr)
         close(pw)
         if timeout_sec > 0 { alarm(timeout_sec) }
-        pie_exec_in_child(elf_buf, elf_len, argc, argv_ptrs)
+        pie_exec_in_child(elf_buf, tab, page, argc, argv_ptrs)
         _exit(126)
     }
 
@@ -220,7 +210,14 @@ fn kr_run_pie_elf(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
 // into the child's stdin, and kills the child cleanly if g_term_stop_req != 0.
 fn kr_run_pie_elf_interactive(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs, u64 out_exit_box) {
     store64(out_exit_box, 127)
-    if elf_buf == 0 || elf_len < 64 { return }
+    u64[PIE_TAB_WORDS] tab
+    u64 page = pie_page_size()
+    u64 bad = pie_validate(elf_buf, elf_len, page, tab)
+    if bad != 0 {
+        store64(out_exit_box, 126)
+        g_con_len = pie_write_refusal(g_con_buf, 32760, bad)
+        return
+    }
 
     u32[2] in_pfd
     u32[2] out_pfd
@@ -246,7 +243,7 @@ fn kr_run_pie_elf_interactive(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
         dup2(out_w, 1)
         dup2(out_w, 2)
         close(in_r); close(in_w); close(out_r); close(out_w)
-        pie_exec_in_child(elf_buf, elf_len, argc, argv_ptrs)
+        pie_exec_in_child(elf_buf, tab, page, argc, argv_ptrs)
         _exit(126)
     }
 
@@ -254,6 +251,7 @@ fn kr_run_pie_elf_interactive(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
     close(in_r)
     close(out_w)
     fcntl(out_r, 4, 2048)
+    fcntl(in_w, 4, 2048)     // a program that never reads must not block this loop, which also handles STOP
 
     g_con_len       = 0; store8(g_con_buf, 0)
     g_con_scroll    = 0
@@ -268,6 +266,7 @@ fn kr_run_pie_elf_interactive(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
     u32[2] wst
     store32(wst, 0)
     u64 exited = 0
+    u64 tx_done = 0
 
     while g_running != 0 {
         // 1. Drain any available stdout/stderr bytes live into console
@@ -284,9 +283,10 @@ fn kr_run_pie_elf_interactive(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
 
         // 2. Forward any typed terminal line into child stdin
         if g_term_tx_len > 0 {
-            u64 tx_n = g_term_tx_len
-            write(in_w, g_term_tx_buf, tx_n)
-            g_term_tx_len = 0
+            // The UI queues the next line only when this one is gone, so a full pipe just means: try again later
+            i64 wn = write(in_w, g_term_tx_buf + tx_done, g_term_tx_len - tx_done)
+            if wn > 0 { tx_done = tx_done + wn }
+            if tx_done >= g_term_tx_len { tx_done = 0; g_term_tx_len = 0 }
         }
 
         // 3. Handle STOP / Ctrl+C

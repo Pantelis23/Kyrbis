@@ -16,7 +16,7 @@ No Electron, no Qt, no GTK, no `libX11`, no MSVC/MinGW, no Gradle, no Java, no A
 | Linux ARM64 | `kyrbis_arm64` | ~201 KB | Raw X11 wire protocol + native X11 `CLIPBOARD` + scaled ApexSans rasterizer |
 | Windows x86_64 | `kyrbis.exe` | ~220 KB | Direct Win32 GDI + OS clipboard (`--minimal-imports`: `kernel32.dll` only, zero CRT/SDK) |
 | macOS Apple Silicon (ARM64) | `kyrbis_macos_arm64` | ~211 KB | Self-signed Mach-O (`LC_CODE_SIGNATURE` + `DYLD_CHAINED_FIXUPS`) + `Cocoa`/`CALayer` via `objc_msgSend` |
-| Android ARM64 | `Kyrbis.apk` | ~1.1 MB | Stride-aware zero-copy `ANativeWindow` (`6.7 MB` total PSS / `2.5 MB` native heap on Android 5.1.1; `libandroid.so` + `libc.so` only) + bundled `krc_arm64.elf` & `std/*.kr` + interactive PIE sandbox + on-device APK export (Android 5.1–17) |
+| Android ARM64 | `Kyrbis.apk` | ~1.1 MB | Stride-aware zero-copy `ANativeWindow` (`6.7 MB` total PSS / `2.5 MB` native heap on Android 5.1.1; `libandroid.so` + `libc.so` only) + bundled `krc_arm64.elf` & `std/*.kr` + interactive program runner (a child process, not a sandbox) + on-device APK export (Android 5.1–17) |
 
 ## Features
 

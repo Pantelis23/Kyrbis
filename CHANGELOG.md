@@ -2,6 +2,16 @@
 
 All notable changes to **Kyrbis** are documented in this file.
 
+## Unreleased
+
+- **Programs are checked before they run (Android).** The loader used to look at little more than the ELF magic. It now checks the whole file before mapping any of it: class, machine, program header table, every segment's file and memory range (without integer overflow), overlaps, page sharing, W+X, the entry point, and that the program needs no library or relocation. A refused program gives the reason in the console.
+- The program's pages get exactly the access the file asks for, gaps get none, and the kernel's real page size is used (16 KiB devices). The child process no longer inherits the Android runtime's signal handlers or open files.
+- Compiled programs and APKs are built in the app's private storage, never in a project folder on shared storage, where another app could replace them before they run.
+- A program that does not read its input can no longer block the STOP button.
+- **APK export finds `main` with a token scanner** instead of searching for the bytes `fn main(`. Comments and strings are left alone; any spacing works; calls to `main` and `fn_addr("main")` are renamed too. Compiler errors now have the right line numbers. Clear errors replace silent failures: no `main`, more than one, parameters, a full disk, an `import` in `apk_wrapper.kr`.
+- The documentation no longer calls the child process a sandbox: a program you run has the same permissions as Kyrbis.
+- `make check` tests the scanner and the loader on Linux.
+
 ## [v0.8.0] — 2026-12-07
 
 ### Added

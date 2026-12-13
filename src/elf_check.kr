@@ -1,0 +1,129 @@
+// src/elf_check.kr -- checks an ARM64 PIE completely before any of it is mapped (no host calls, no allocation)
+//
+// Every sum is written so that it cannot wrap: `off <= len && n <= len - off`, never `off + n <= len`.
+
+// The table pie_validate fills in: entry, span, number of segments, then 5 words per segment.
+const u64 PIE_MAX_PH    = 64
+const u64 PIE_TAB_WORDS = 323              // 3 + 5 * PIE_MAX_PH
+const u64 PIE_MAX_SPAN  = 0x20000000       // 512 MiB
+
+fn pie_tab_entry(u64 t) -> u64 { return load64(t) }
+fn pie_tab_span(u64 t)  -> u64 { return load64(t + 8) }
+fn pie_tab_count(u64 t) -> u64 { return load64(t + 16) }
+fn pie_seg(u64 t, u64 i) -> u64 { return t + 24 + i * 40 }
+fn pie_seg_vaddr(u64 s)  -> u64 { return load64(s) }
+fn pie_seg_off(u64 s)    -> u64 { return load64(s + 8) }
+fn pie_seg_filesz(u64 s) -> u64 { return load64(s + 16) }
+fn pie_seg_memsz(u64 s)  -> u64 { return load64(s + 24) }
+fn pie_seg_flags(u64 s)  -> u64 { return load64(s + 32) }   // 1 = X, 2 = W, 4 = R
+
+fn pie_align_up(u64 v, u64 a) -> u64 { return (v + a - 1) & (0 - a) }
+fn pie_align_down(u64 v, u64 a) -> u64 { return v & (0 - a) }
+
+fn pie_err_text(u64 code) -> u64 {
+    if code == 1  { return "not a complete ELF file" }
+    if code == 2  { return "not a 64-bit little-endian ELF file" }
+    if code == 3  { return "not an ARM64 program" }
+    if code == 4  { return "not a position-independent executable" }
+    if code == 5  { return "its ELF header is malformed" }
+    if code == 6  { return "its program header table is malformed or outside the file" }
+    if code == 7  { return "a segment lies outside the file" }
+    if code == 8  { return "a segment is smaller in memory than in the file" }
+    if code == 9  { return "a segment's address is out of range" }
+    if code == 10 { return "a segment is misaligned" }
+    if code == 11 { return "a segment is both writable and executable" }
+    if code == 12 { return "its segments overlap, share a page or are out of order" }
+    if code == 13 { return "its entry point is not inside executable code" }
+    if code == 14 { return "its dynamic section is malformed" }
+    if code == 15 { return "it calls library functions (extern fn), which only an exported APK can do" }
+    if code == 16 { return "it uses thread-local storage, which this runner does not support" }
+    if code == 17 { return "it has no loadable segment" }
+    return "unknown error"
+}
+
+// PT_DYNAMIC: this runner links nothing, so a program that needs a library or a relocation must not start.
+fn pie_check_dynamic(u64 buf, u64 len, u64 off, u64 n) -> u64 {
+    if (n & 15) != 0 || (off & 7) != 0 { return 14 }
+    if off > len || n > len - off { return 14 }
+    u64 i = 0
+    while i < n {
+        u64 tag = load64(buf + off + i)
+        u64 val = load64(buf + off + i + 8)
+        if tag == 0 { return 0 }
+        // NEEDED; RELA, REL, JMPREL, RELR; INIT, FINI and their arrays
+        if tag == 1 || tag == 7 || tag == 17 || tag == 23 || tag == 36 { return 15 }
+        if tag == 12 || tag == 13 || tag == 25 || tag == 26 || tag == 32 { return 15 }
+        // Sizes of relocation tables: RELASZ, RELSZ, PLTRELSZ, RELRSZ
+        if (tag == 8 || tag == 18 || tag == 2 || tag == 35) && val != 0 { return 15 }
+        i = i + 16
+    }
+    return 14   // no DT_NULL
+}
+
+// Returns 0 and fills in `tab` (PIE_TAB_WORDS words), or an error code for pie_err_text. `page` is the
+// kernel's page size. Reads only buf[0 .. len).
+fn pie_validate(u64 buf, u64 len, u64 page, u64 tab) -> u64 {
+    store64(tab, 0); store64(tab + 8, 0); store64(tab + 16, 0)
+    if buf == 0 || len < 64 { return 1 }
+    if load8(buf) != 0x7F || load8(buf + 1) != 69 || load8(buf + 2) != 76 || load8(buf + 3) != 70 { return 1 }
+    if load8(buf + 4) != 2 || load8(buf + 5) != 1 { return 2 }
+    if load16(buf + 18) != 183 { return 3 }
+    if load16(buf + 16) != 3 { return 4 }
+    if load8(buf + 6) != 1 || load32(buf + 20) != 1 || load16(buf + 52) != 64 { return 5 }
+
+    u64 entry = load64(buf + 24)
+    u64 phoff = load64(buf + 32)
+    u64 phnum = load16(buf + 56)
+    if load16(buf + 54) != 56 || phnum == 0 || phnum > PIE_MAX_PH { return 6 }
+    if phoff < 64 || (phoff & 7) != 0 || phoff > len || phnum * 56 > len - phoff { return 6 }
+
+    u64 count = 0
+    u64 end = 0          // the first page after the segments so far
+    u64 entry_ok = 0
+    u64 i = 0
+    while i < phnum {
+        u64 ph = buf + phoff + i * 56
+        i = i + 1
+        u64 ptype  = load32(ph)
+        u64 flags  = load32(ph + 4) & 7
+        u64 off    = load64(ph + 8)
+        u64 vaddr  = load64(ph + 16)
+        u64 filesz = load64(ph + 32)
+        u64 memsz  = load64(ph + 40)
+        u64 align  = load64(ph + 48)
+        if ptype == 2 {
+            u64 de = pie_check_dynamic(buf, len, off, filesz)
+            if de != 0 { return de }
+        }
+        if ptype == 7 { return 16 }
+        if ptype != 1 { continue }
+
+        if off > len || filesz > len - off { return 7 }
+        if memsz < filesz { return 8 }
+        if vaddr > PIE_MAX_SPAN || memsz > PIE_MAX_SPAN - vaddr { return 9 }
+        if align > 1 {
+            if (align & (align - 1)) != 0 || ((vaddr - off) & (align - 1)) != 0 { return 10 }
+        }
+        if (flags & 3) == 3 { return 11 }
+        if memsz == 0 { continue }
+        if pie_align_down(vaddr, page) < end { return 12 }
+        end = pie_align_up(vaddr + memsz, page)
+
+        if (flags & 1) != 0 && filesz >= 4 && entry >= vaddr && entry - vaddr <= filesz - 4 && (entry & 3) == 0 {
+            entry_ok = 1
+        }
+        u64 s = pie_seg(tab, count)
+        store64(s, vaddr)
+        store64(s + 8, off)
+        store64(s + 16, filesz)
+        store64(s + 24, memsz)
+        store64(s + 32, flags)
+        count = count + 1
+    }
+    if count == 0 { return 17 }
+    if entry_ok == 0 { return 13 }
+    store64(tab, entry)
+    store64(tab + 8, end)
+    store64(tab + 16, count)
+    return 0
+}
