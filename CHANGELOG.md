@@ -9,8 +9,14 @@ All notable changes to **Kyrbis** are documented in this file.
 - Compiled programs and APKs are built in the app's private storage, never in a project folder on shared storage, where another app could replace them before they run.
 - A program that does not read its input can no longer block the STOP button.
 - **APK export finds `main` with a token scanner** instead of searching for the bytes `fn main(`. Comments and strings are left alone; any spacing works; calls to `main` and `fn_addr("main")` are renamed too. Compiler errors now have the right line numbers. Clear errors replace silent failures: no `main`, more than one, parameters, a full disk, an `import` in `apk_wrapper.kr`.
+- **Your files are no longer replaced at the start.** On Android and Windows every start wrote the example project over `main.kr`, `math_utils.kr` and `apk_wrapper.kr`; on macOS the first save or run did. Kyrbis now opens the project that is there and writes the examples only into an empty folder.
+- **Saving cannot lose a file quietly.** A file that could not be written completely stays marked as unsaved, the status line names it, and nothing is compiled. On Android the old file stays until the new one is complete. Only files with changes are written. A file over 512 KiB, or one that cannot be read completely, is not opened; before, saving could have cut it short.
+- Templates, NEW and RENAME never change another file of that name: they show it, or refuse. A template that was tapped twice used to be added to the file twice.
+- Opening a file that is open with unsaved changes keeps the changes, opening another folder saves them first, and UNDO after closing a tab no longer puts one file's text into another.
+- Android may close and recreate Kyrbis's window at any time. Its two threads went on using the old window and folder names, which could crash it.
+- When an APK cannot be copied to Downloads, Kyrbis says so.
 - The documentation no longer calls the child process a sandbox: a program you run has the same permissions as Kyrbis.
-- **Apps you export on the phone are signed with your own key.** Until now every exported app was signed with one key that is public in KernRift's source, so anyone could make an "update" for it. Kyrbis now makes a key with your first APK and keeps it in its private storage. The new panel FILES > SIGNING KEY shows its fingerprint, copies it to the clipboard (BACK UP) and takes one back (RESTORE).
+- **Apps you export on the phone are signed with your own key.** Until now every exported app was signed with one key that is public in KernRift's source, so anyone could make an "update" for it. Kyrbis now makes a key with your first APK and keeps it in its private storage. The new panel FILES > SIGNING KEY shows its fingerprint, copies the key to the clipboard (BACK UP), marked so that Android does not show it, and takes one back (RESTORE). A key file that was damaged can be replaced by a new key.
   - An app you exported with an earlier version cannot be updated by one exported now: uninstall it first. Uninstalling deletes the app's data.
   - Uninstalling Kyrbis deletes the key. Back it up.
 - `app_name` may have any letters (`"Καφές"`), not only ASCII. Such an app gets a package name with a hash at its end, so two apps do not replace each other.
@@ -19,7 +25,7 @@ All notable changes to **Kyrbis** are documented in this file.
 - On Linux and Windows the console shows what `krc` says about the signing key after an APK export.
 - **Kyrbis itself is signed with a new key, which is not public.** Android will not install this version over an older one: uninstall the old one first. Save your projects before you do; those in the app's own storage are deleted with it.
 - `make apk` needs `KYRBIS_APK_KEY=<file>`.
-- `make check` tests the scanner, the loader and the key store on Linux.
+- `make check` tests the scanner, the loader, projects, APK export and the key store on Linux.
 
 ## [v0.8.0] — 2026-12-07
 

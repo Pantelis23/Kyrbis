@@ -11,28 +11,36 @@ on:
 permissions:
   contents: write
 
+# The compiler that builds Kyrbis and is handed the release key: one fixed KernRift release, started from one fixed binary.
+env:
+  KERNRIFT_REF: v2.12.1
+  SEED_URL: https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
+  SEED_SHA256: c745db1d65264f8b71345e209909a8187807d8121485f53e565668fe2156b676
+
 jobs:
   build:
     name: Build All 5 Targets & Smoke Test
     runs-on: ubuntu-latest
+    # KYRBIS_APK_KEY is a secret of the environment `release`, which only v* tags may use (Settings > Environments)
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'ci' }}
     steps:
       - name: Checkout Kyrbis
         uses: actions/checkout@v4
         with:
           path: Kyrbis
 
-      - name: Checkout KernRift (main)
+      - name: Checkout KernRift
         uses: actions/checkout@v4
         with:
           repository: Heniokhos-Systems/KernRift
-          ref: main
+          ref: ${{ env.KERNRIFT_REF }}
           path: KernRift
 
       - name: Bootstrap krc from KernRift v2.11.0 seed
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64" \
-            -o "$HOME/.local/bin/krc-seed"
+          curl -fsSL "$SEED_URL" -o "$HOME/.local/bin/krc-seed"
+          echo "$SEED_SHA256  $HOME/.local/bin/krc-seed" | sha256sum -c -
           chmod +x "$HOME/.local/bin/krc-seed"
           cd KernRift
           "$HOME/.local/bin/krc-seed" --arch=x86_64 --target=linux src/main.kr -o krc_stage1
@@ -41,27 +49,30 @@ jobs:
           "$HOME/.local/bin/krc" --version
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Check the scanner, the loader and the key store
+      - name: Run the checks
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
           make -C Kyrbis check KERNRIFT_DIR=../KernRift
 
       # Android installs an update only when it is signed with the same key. A release therefore uses the key in the
-      # repository secret; every other build makes a key that is thrown away.
+      # secret, and only if it is the one whose certificate is in assets/apk-signing.sha256; every other build makes a
+      # key that is thrown away.
       - name: Build all 5 Kyrbis targets
         env:
           RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.KYRBIS_APK_KEY || '' }}
         run: |
           KEY="$RUNNER_TEMP/apk.key"
+          trap 'rm -f "$KEY"' EXIT
           case "$GITHUB_REF" in
             refs/tags/v*)
               if [ -z "$RELEASE_KEY" ]; then echo "::error::the KYRBIS_APK_KEY secret is not set"; exit 1; fi
               (umask 077; printf '%s\n' "$RELEASE_KEY" > "$KEY")
-              krc --apk-key-info="$KEY" ;;
+              GOT=$(krc --apk-key-info="$KEY")
+              WANT=$(cat Kyrbis/assets/apk-signing.sha256)
+              if [ "$GOT" != "$WANT" ]; then echo "::error::the key's certificate is $GOT, not $WANT"; exit 1; fi ;;
             *) krc --apk-keygen="$KEY" ;;
           esac
           unset RELEASE_KEY
-          trap 'rm -f "$KEY"' EXIT
           cd Kyrbis
           make all KERNRIFT_DIR=../KernRift KYRBIS_APK_KEY="$KEY"
           ls -lh kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk

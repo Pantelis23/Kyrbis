@@ -10,8 +10,10 @@ import "font_data_24.kr"
 import "fb_renderer.kr"
 import "elf_check.kr"
 import "apk_key.kr"
-import "key_store.kr"
 import "pie_exec.kr"
+import "project.kr"
+import "key_store.kr"
+import "apk_job.kr"
 import "jni_keyboard.kr"
 import "ide_core.kr"
 
@@ -43,6 +45,8 @@ extern fn ANativeActivity_showSoftInput(u64 activity, u64 flags)
 extern fn ANativeActivity_hideSoftInput(u64 activity, u64 flags)
 
 extern fn pthread_create(u64 tid, u64 attr, u64 start_fn, u64 arg) -> i64
+extern fn pthread_mutex_lock(u64 m) -> i32
+extern fn pthread_mutex_unlock(u64 m) -> i32
 extern fn malloc(u64 sz) -> u64
 extern fn free(u64 p)
 extern fn memcpy(u64 dst, u64 src, u64 n) -> u64
@@ -69,8 +73,6 @@ extern fn kill(i32 pid, i32 sig) -> i32
 extern fn _exit(i64 code)
 extern fn mmap(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off) -> i64
 extern fn mprotect(u64 addr, u64 len, i64 prot) -> i64
-extern fn signal(i64 sig, u64 handler) -> u64
-extern fn sigprocmask(i64 how, u64 set, u64 old) -> i64
 extern fn getauxval(u64 key) -> u64
 extern fn usleep(u64 us) -> i64
 extern fn clock_gettime(i64 clkid, u64 ts) -> i64
@@ -85,9 +87,15 @@ fn ide_now_ms() -> u64 {
 }
 
 // ---- Android Shell State ----
+// Android destroys the activity, its window and its input queue when it likes (BACK, a change of the display), and
+// may create new ones in the same process, while the two threads go on. So:
+//   - the render thread uses the three only under g_ui_lock, and the callbacks below take them away under it;
+//   - what outlives an activity (paths, the Java VM, the application context) is copied once.
+static u64[8] g_ui_lock      // a pthread_mutex_t: 40 bytes, all zero = unlocked
+static u64 g_vm        = 0
+static u64 g_app_ctx   = 0   // a global reference to the application context
 static u64 g_activity  = 0
 static u64 g_win       = 0
-static u64 g_win_ready = 0
 static u64 g_iq        = 0
 static u64 g_iq_cur    = 0
 static u64 g_running   = 1
@@ -97,15 +105,7 @@ static u64 g_aw        = 720
 static u64 g_ah        = 1280
 static u64 g_phys_w    = 720
 static u64 g_phys_h    = 1280
-static u64 g_data_dir  = 0
-static u64 g_ext_dir   = 0
-static u64 g_int_dir   = 0   // the app's private files directory; unlike g_data_dir it never changes
 static u64 g_krc_asset = 0
-static u64 g_krc_buf   = 0
-static u64 g_krc_len   = 0
-static u64 g_run_req   = 0
-static u64 g_apk_req   = 0
-static u64 g_key_req   = 0   // 1 = look at the signing key, 2 = take over the one in apk-signing.new
 static u64 g_threads_started = 0
 static u64 g_ide_inited      = 0
 static u64 g_win_cfg         = 0
@@ -122,19 +122,15 @@ fn apk_extract_one_std(u64 amgr, u64 rel) {
     i64 len = AAsset_getLength(a)
     if buf != 0 && len > 0 {
         u8[512] dst
-        u64 dp = ic_strcpy(dst, g_data_dir, 400)
-        dp = ic_strcat(dst, dp, "/std/", 420)
-        ic_strcat(dst, dp, rel, 500)
-        i64 fd = open(dst, 577, 0x1A4)
-        if fd >= 0 { write(fd, buf, len); close(fd) }
+        if proj_path(dst, g_data_dir, apath) == 0 { return }
+        i64 fd = open(dst, 0x80241, 0x1A4)
+        if fd >= 0 { apk_write_all(fd, buf, len); close(fd) }
     }
 }
 
 fn apk_extract_std_lib(u64 amgr) {
-    if amgr == 0 || g_data_dir == 0 { return }
     u8[512] sdir
-    u64 p = ic_strcpy(sdir, g_data_dir, 420)
-    ic_strcat(sdir, p, "/std", 500)
+    if amgr == 0 || proj_path(sdir, g_data_dir, "std") == 0 { return }
     mkdir(sdir, 0x1ED)
     apk_extract_one_std(amgr, "android.kr")
     apk_extract_one_std(amgr, "sha256.kr")
@@ -146,395 +142,11 @@ fn apk_extract_std_lib(u64 amgr) {
     apk_extract_one_std(amgr, "args.kr")
 }
 
-fn apk_scan_dir_rec(u64 base, u64 rel, u64 depth) {
-    u8[512] full
-    u64 fp = ic_strcpy(full, base, 400)
-    if load8(rel) != 0 {
-        fp = ic_strcat(full, fp, "/", 405)
-        ic_strcat(full, fp, rel, 500)
-    }
-    u64 dp = opendir(full)
-    if dp == 0 { return }
-    while 1 == 1 {
-        u64 ent = readdir(dp)
-        if ent == 0 { break }
-        u64 dtype = load8(ent + 18)
-        u64 nm = ent + 19
-        if load8(nm) == 46 { continue }
-        u64 n = ic_strlen(nm)
-        u8[256] sub
-        u64 sp = 0
-        if load8(rel) != 0 {
-            sp = ic_strcpy(sub, rel, 200)
-            sp = ic_strcat(sub, sp, "/", 205)
-        }
-        ic_strcat(sub, sp, nm, 250)
-        if dtype == 4 && depth < 2 {
-            if ic_streq(nm, "std") == 0 && ic_streq(nm, "build") == 0 {
-                apk_scan_dir_rec(base, sub, depth + 1)
-            }
-        } else if ic_is_proj_file(nm, n) != 0 {
-            ide_proj_add(sub)
-        }
-    }
-    closedir(dp)
-}
-
-fn apk_scan_project() {
-    ide_proj_clear()
-    if g_data_dir == 0 { return }
-    apk_scan_dir_rec(g_data_dir, "", 0)
-}
-
-fn apk_save_all_tabs() {
-    if g_data_dir == 0 { return }
-    u8[512] path
-    u64 i = 0
-    while i < ide_tab_count() {
-        u64 p = ic_strcpy(path, g_data_dir, 400)
-        p = ic_strcat(path, p, "/", 405)
-        ic_strcat(path, p, tab_fname(i), 500)
-        i64 fd = open(path, 577, 0x1A4)
-        if fd >= 0 {
-            write(fd, tab_buf(i), tab_len(i))
-            close(fd)
-            tab_set_dirty(i, 0)
-        }
-        i = i + 1
-    }
-    ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150)
-    apk_scan_project()
-}
-
-fn apk_open_disk_file(u64 fname) {
-    if g_data_dir == 0 || fname == 0 { return }
-    u8[512] path
-    u64 p = ic_strcpy(path, g_data_dir, 400)
-    p = ic_strcat(path, p, "/", 405)
-    ic_strcat(path, p, fname, 500)
-    i64 fd = open(path, 0, 0)
-    if fd < 0 { return }
-    i64 sz = lseek(fd, 0, 2)
-    lseek(fd, 0, 0)
-    if sz >= 0 && sz < 524287 {
-        u64 tmp = malloc(sz + 1)
-        u64 got = 0
-        while got < sz {
-            i64 n = read(fd, tmp + got, sz - got)
-            if n <= 0 { break }
-            got = got + n
-        }
-        store8(tmp + got, 0)
-        ide_tab_load_bytes(fname, tmp, got)
-        free(tmp)
-    }
-    close(fd)
-}
-
-fn apk_rename_file(u64 old_nm, u64 new_nm) {
-    if g_data_dir == 0 { return }
-    u8[512] p1
-    u8[512] p2
-    u64 l1 = ic_strcpy(p1, g_data_dir, 400); l1 = ic_strcat(p1, l1, "/", 405); ic_strcat(p1, l1, old_nm, 500)
-    u64 l2 = ic_strcpy(p2, g_data_dir, 400); l2 = ic_strcat(p2, l2, "/", 405); ic_strcat(p2, l2, new_nm, 500)
-    rename(p1, p2)
-    apk_save_all_tabs()
-}
-
-fn apk_delete_file(u64 nm) {
-    if g_data_dir == 0 { return }
-    u8[512] p1
-    u64 l1 = ic_strcpy(p1, g_data_dir, 400); l1 = ic_strcat(p1, l1, "/", 405); ic_strcat(p1, l1, nm, 500)
-    unlink(p1)
-    apk_scan_project()
-}
-
-fn apk_wrapper_error(u64 code) -> u64 {
-    if code == 1 { return "error: APK export: this program has no `fn main()`\n" }
-    if code == 2 { return "error: APK export: this program defines `main` more than once\n" }
-    if code == 3 { return "error: APK export: the name `_user_main` is reserved for the wrapper; rename your function\n" }
-    if code == 7 { return "error: APK export: `main` takes parameters, but an app starts it without any\n" }
-    if code == 4 { return "error: APK export: out of memory\n" }
-    if code == 8 { return "error: APK export: apk_wrapper.kr has an import; put it in your program instead (imports must come first)\n" }
-    if code == 6 { return "error: APK export: cannot read apk_wrapper.kr (missing, unreadable or larger than 512 KiB)\n" }
-    return "error: APK export: cannot write the generated source file\n"
-}
-
-// Appends apk_wrapper.kr, from its open tab or else from the project. Returns 0, or a code for apk_wrapper_error.
-fn apk_append_wrapper(i64 fd) -> u64 {
-    u64 wbuf = 0
-    u64 wlen = 0
-    u64 heap = 0
-    i64 wtab = ide_tab_find("apk_wrapper.kr")
-    if wtab >= 0 {
-        wbuf = tab_buf(wtab)
-        wlen = tab_len(wtab)
-    } else {
-        u8[512] wpath
-        u64 wp = ic_strcpy(wpath, g_data_dir, 400)
-        ic_strcat(wpath, wp, "/apk_wrapper.kr", 500)
-        i64 wfd = open(wpath, 0, 0)
-        if wfd < 0 { return 6 }
-        heap = malloc(524288)                  // a tab holds no more either
-        if heap == 0 { close(wfd); return 4 }
-        i64 rn = 1
-        while rn > 0 && wlen < 524288 {
-            rn = read(wfd, heap + wlen, 524288 - wlen)
-            if rn > 0 { wlen = wlen + rn }
-        }
-        close(wfd)
-        if rn != 0 { free(heap); return 6 }    // a read error, or the file is too large
-        wbuf = heap
-    }
-    u64 rc = 0
-    if kr_has_import(wbuf, wlen) != 0 { rc = 8 }
-    else if apk_write_all(fd, wbuf, wlen) == 0 { rc = 5 }
-    if heap != 0 { free(heap) }
-    return rc
-}
-
-// Writes the user's program, with `main` renamed to `_user_main` so that its return does not end the process,
-// followed by the wrapper. The program comes first, so the compiler's line numbers are the user's.
-// Returns 0, or a code for apk_wrapper_error.
-fn apk_write_cli_wrapper(u64 out_path, u64 user_buf, u64 user_len, u64 app_lbl) -> u64 {
-    u64 nbuf = malloc(user_len * 3 + 64)
-    if nbuf == 0 { return 4 }
-    u64[1] nlen
-    u64 rc = kr_rename_main(user_buf, user_len, nbuf, nlen)
-    if rc != 0 { free(nbuf); return rc }
-
-    i64 fd = open(out_path, 577, 0x1A4)
-    if fd < 0 { free(nbuf); return 5 }
-    u64 h2 = "\n\n// Added by Kyrbis: the app's name and apk_wrapper.kr\nfn _kyrbis_app_name() -> u64 { return \""
-    u64 h3 = "\" }\n\n"
-    u64 ok = apk_write_all(fd, nbuf, load64(nlen))
-    free(nbuf)
-    if ok != 0 { ok = apk_write_all(fd, h2, ic_strlen(h2)) }
-    if ok != 0 { ok = apk_write_all(fd, app_lbl, ic_strlen(app_lbl)) }
-    if ok != 0 { ok = apk_write_all(fd, h3, ic_strlen(h3)) }
-    if ok == 0 { rc = 5 } else { rc = apk_append_wrapper(fd) }
-    if close(fd) != 0 && rc == 0 { rc = 5 }
-    return rc
-}
-
 fn apk_compile_run_thread(u64 arg) -> u64 {
     u64 comp_out = malloc(16384)
-    u64 run_out  = malloc(32768)
-    u8[512] src_path
-    u8[512] elf_path
-    u64[8] argv_krc
-    u64[2] argv_prog
-
-    while g_running != 0 {
-        if g_key_req != 0 && g_krc_len >= 64 {
-            g_run_busy = 1
-            apk_key_job(g_key_req, comp_out, 16380)
-            g_key_req  = 0
-            g_run_busy = 0
-            continue
-        }
-        if g_run_req == 0 && g_apk_req == 0 { usleep(12000); continue }
-        u64 do_apk = g_apk_req
-        g_run_req   = 0
-        g_apk_req   = 0
-        g_run_busy  = 1
-        g_run_state = 1
-        g_con_scroll = 0
-
-        if g_krc_buf == 0 || g_krc_len < 64 {
-            g_con_len = ic_strcpy(g_con_buf, "error: bundled krc_arm64.elf asset not loaded\n", 32760)
-            g_run_state = 3; g_run_busy = 0; continue
-        }
-
-        // Save ALL open tabs so multi-file `import "..."` resolves latest edits!
-        apk_save_all_tabs()
-
-        if do_apk != 0 {
-            // On-device standalone APK export!
-            u64 atab = ide_tab_active()
-            u64 src_tab = atab
-            u64 is_native = 0
-            if kr_count_fn(tab_buf(atab), tab_len(atab), "ANativeActivity_onCreate", 24) != 0 { is_native = 1 }
-            if is_native == 0 { src_tab = ide_pick_entry_tab() }
-
-            u8[64] app_lbl
-            u8[64] apk_slug
-            u8[64] pkg_slug
-            u8[96] apk_fname
-            u8[128] arg_pkg
-            u8[128] arg_lbl
-            ide_extract_app_name(tab_buf(src_tab), tab_len(src_tab), app_lbl, 63)
-            ide_sanitize_slug(app_lbl, apk_slug, 48, 0)
-            ide_sanitize_slug(app_lbl, pkg_slug, 48, 1)
-            u64 fp = ic_strcpy(apk_fname, apk_slug, 80)
-            ic_strcat(apk_fname, fp, ".apk", 95)
-            u64 pp = ic_strcpy(arg_pkg, "--apk-pkg=org.heniokhos.", 60)
-            ic_strcat(arg_pkg, pp, pkg_slug, 127)
-            u64 lp = ic_strcpy(arg_lbl, "--apk-label=", 32)
-            ic_strcat(arg_lbl, lp, app_lbl, 127)
-
-            u64 wmode = ide_extract_apk_wrapper(tab_buf(src_tab), tab_len(src_tab))
-            u64 use_wrap = 0
-            if wmode == 1 { use_wrap = 1 }
-            else if wmode == 2 && is_native == 0 { use_wrap = 1 }
-
-            u64 p = ic_strcpy(src_path, g_data_dir, 400)
-            p = ic_strcat(src_path, p, "/", 405)
-            if use_wrap == 0 {
-                ic_strcat(src_path, p, tab_fname(src_tab), 500)
-            } else {
-                // CLI fn main() program -> wrap with editable apk_wrapper.kr!
-                ic_strcat(src_path, p, "_kyrbis_apk_entry.kr", 500)
-                u64 wrc = apk_write_cli_wrapper(src_path, tab_buf(src_tab), tab_len(src_tab), app_lbl)
-                if wrc != 0 {
-                    g_con_len = ic_strcpy(g_con_buf, apk_wrapper_error(wrc), 32760)
-                    g_run_exit = 1; g_run_state = 3; g_run_busy = 0; continue
-                }
-            }
-
-            // Build into app internal dir, then publish to public Downloads/Kyrbis/ via MediaStore!
-            p = ic_strcpy(elf_path, g_int_dir, 400)
-            p = ic_strcat(elf_path, p, "/", 405)
-            ic_strcat(elf_path, p, apk_fname, 500)
-
-            // Every app is signed with the user's own key, made with the first one
-            u8[512] key_file
-            u8[540] arg_key
-            u64 key_made = 0
-            u64 ks = apk_key_exists()
-            if ks == 0 {
-                if apk_key_make(comp_out, 16380) != 0 {
-                    g_con_len = ic_strcpy(g_con_buf, comp_out, 32760)
-                    g_run_exit = 1; g_run_state = 3; g_run_busy = 0; continue
-                }
-                key_made = 1
-            }
-            if ks == 2 || key_path(g_int_dir, "/apk-signing.key", key_file, 512) == 0 {
-                g_con_len = ic_strcpy(g_con_buf, "error: the signing key cannot be read; see FILES > SIGNING KEY\n", 32760)
-                g_run_exit = 1; g_run_state = 3; g_run_busy = 0; continue
-            }
-            p = ic_strcpy(arg_key, "--apk-key=", 20)
-            ic_strcat(arg_key, p, key_file, 540)
-
-            u64[13] argv_apk
-            store64(argv_apk + 0,  "krc")
-            store64(argv_apk + 8,  "--emit=apk")
-            store64(argv_apk + 16, "--arch=arm64")
-            store64(argv_apk + 24, "--target=android")
-            store64(argv_apk + 32, "--apk-min-sdk=21")
-            store64(argv_apk + 40, "--apk-v1")
-            store64(argv_apk + 48, arg_pkg)
-            store64(argv_apk + 56, arg_lbl)
-            store64(argv_apk + 64, arg_key)
-            store64(argv_apk + 72, src_path)
-            store64(argv_apk + 80, "-o")
-            store64(argv_apk + 88, elf_path)
-
-            u64[1] a_exit
-            u64 t0 = ide_now_ms()
-            u64 alen = kr_run_pie_elf(g_krc_buf, g_krc_len, 12, argv_apk, comp_out, 16380, 20, a_exit)
-            g_comp_ms = ide_now_ms() - t0
-            g_run_ms  = 0
-            u64 arc = load64(a_exit)
-            g_run_exit = arc
-            if arc != 0 {
-                if alen == 0 { g_con_len = ic_strcpy(g_con_buf, "APK build failed.\n", 32760) }
-                else { memcpy(g_con_buf, comp_out, alen + 1); g_con_len = alen }
-                g_run_state = 3
-                ide_parse_console_error()
-                apk_log("On-device APK build failed")
-            } else {
-                u64 pub_ok = apk_export_to_downloads(elf_path, apk_fname)
-                u64 cp = ic_strcpy(g_con_buf, "SIGNED ANDROID APK BUILT ON DEVICE!\n", 32760)
-                if pub_ok != 0 {
-                    cp = ic_strcat(g_con_buf, cp, "Saved to: Downloads/Kyrbis/", 32760)
-                    cp = ic_strcat(g_con_buf, cp, apk_fname, 32760)
-                    cp = ic_strcat(g_con_buf, cp, "\n(Open My Files -> Downloads -> Kyrbis to install!)\n", 32760)
-                } else {
-                    cp = ic_strcat(g_con_buf, cp, "Output: ", 32760)
-                    cp = ic_strcat(g_con_buf, cp, elf_path, 32760)
-                    cp = ic_strcat(g_con_buf, cp, "\n", 32760)
-                }
-                if key_made != 0 {
-                    cp = ic_strcat(g_con_buf, cp, "\nThis is your first APK, so Kyrbis made your signing key.\nBACK IT UP NOW: FILES > SIGNING KEY.\nWithout it you cannot update your apps after a reinstall\nor from a new phone.\n\n", 32760)
-                }
-                if alen > 0 { cp = ic_strcat(g_con_buf, cp, comp_out, 32760) }
-                g_con_len = cp
-                g_run_state = 2
-                apk_log("On-device APK build SUCCEEDED!")
-            }
-            g_run_busy = 0
-            continue
-        }
-        u64 entry_tab = ide_pick_entry_tab()
-        u64 p = ic_strcpy(src_path, g_data_dir, 400)
-        p = ic_strcat(src_path, p, "/", 405)
-        ic_strcat(src_path, p, tab_fname(entry_tab), 500)
-
-        // Always in private storage: the project may be on shared storage, where another app could replace the
-        // program between the compile and the run, and it would then run with Kyrbis's permissions
-        p = ic_strcpy(elf_path, g_int_dir, 420)
-        ic_strcat(elf_path, p, "/ide_out.elf", 500)
-
-        store64(argv_krc + 0,  "krc")
-        store64(argv_krc + 8,  "--arch=arm64")
-        store64(argv_krc + 16, "--target=android")
-        store64(argv_krc + 24, src_path)
-        store64(argv_krc + 32, "-o")
-        store64(argv_krc + 40, elf_path)
-
-        u64[1] c_exit
-        u64 t0 = ide_now_ms()
-        u64 clen = kr_run_pie_elf(g_krc_buf, g_krc_len, 6, argv_krc, comp_out, 16380, 15, c_exit)
-        g_comp_ms = ide_now_ms() - t0
-        u64 crc = load64(c_exit)
-
-        if crc != 0 {
-            if clen == 0 { g_con_len = ic_strcpy(g_con_buf, "Compiler failed with no output.\n", 32760) }
-            else { memcpy(g_con_buf, comp_out, clen + 1); g_con_len = clen }
-            g_run_exit = crc; g_run_state = 3
-            ide_parse_console_error()
-            g_run_busy = 0
-            apk_log("Multi-file compile failed")
-            continue
-        }
-
-        i64 efd = open(elf_path, 0, 0)
-        if efd < 0 {
-            g_con_len = ic_strcpy(g_con_buf, "error: compiled ELF missing\n", 32760)
-            g_run_state = 3; g_run_busy = 0; continue
-        }
-        i64 esz = lseek(efd, 0, 2)
-        lseek(efd, 0, 0)
-        u64 ebuf = 0
-        if esz > 0 && esz <= 268435456 { ebuf = malloc(esz) }
-        if ebuf == 0 {
-            close(efd)
-            g_con_len = ic_strcpy(g_con_buf, "error: cannot load the compiled program\n", 32760)
-            g_run_state = 3; g_run_busy = 0; continue
-        }
-        u64 egot = 0
-        while egot < esz {
-            i64 rn = read(efd, ebuf + egot, esz - egot)
-            if rn <= 0 { break }
-            egot = egot + rn
-        }
-        close(efd)
-
-        store64(argv_prog + 0, "prog")
-        u64[1] r_exit
-        u64 rt0 = ide_now_ms()
-        kr_run_pie_elf_interactive(ebuf, egot, 1, argv_prog, r_exit)
-        g_run_ms = ide_now_ms() - rt0
-        free(ebuf)
-
-        g_run_exit = load64(r_exit)
-        if g_con_len == 0 { g_con_len = ic_strcpy(g_con_buf, "(program produced no stdout)\n", 32760) }
-        if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 4 }
-        g_run_busy = 0
-        apk_log("Multi-file Compile+Run completed!")
+    while g_running != 0 && comp_out != 0 {
+        if job_do(comp_out) == 0 { usleep(12000) }
     }
-    free(comp_out); free(run_out)
     return 0
 }
 
@@ -580,8 +192,7 @@ fn apk_poll_input() {
 // ---- Publish built APK to public Downloads/Kyrbis/ via Android MediaStore (no Android/data block!) ----
 
 fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
-    if g_activity == 0 { return 0 }
-    i64 fd = open(src_path, 0, 0)
+    i64 fd = open(src_path, 0x80000, 0)
     if fd < 0 { return 0 }
     i64 fsz = lseek(fd, 0, 2)
     lseek(fd, 0, 0)
@@ -595,11 +206,11 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
         got = got + n
     }
     close(fd)
-    if got == 0 { free(fbuf); return 0 }
+    if got != fsz { free(fbuf); return 0 }
 
     u64 ok = 0
-    u64 vm = load64(g_activity + 8)
-    u64 clazz = load64(g_activity + 24)
+    u64 vm = g_vm
+    u64 clazz = g_app_ctx
     if vm != 0 && clazz != 0 {
         u64 vt = load64(vm)
         u64[1] ebox
@@ -619,6 +230,7 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
                 u64 fn_new_str    = load64(t + 167 * 8)
                 u64 fn_new_barr   = load64(t + 176 * 8)
                 u64 fn_set_breg   = load64(t + 208 * 8)
+                u64 fn_exc_check  = load64(t + 228 * 8)
 
                 u64[3] args
                 u64 acls   = call_ptr(fn_get_cls, env, clazz)
@@ -666,10 +278,16 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
                                         if m_wr != 0 && jba != 0 {
                                             call_ptr(fn_set_breg, env, jba, 0, got, fbuf)
                                             store64(args + 0, jba)
+                                            // Each of the three throws when the storage is full
                                             call_ptr(fn_call_voi_a, env, os, m_wr, args)
-                                            if m_fl != 0 { call_ptr(fn_call_voi_a, env, os, m_fl, 0) }
+                                            if (call_ptr(fn_exc_check, env) & 0xFF) == 0 {
+                                                ok = 1
+                                                if m_fl != 0 { call_ptr(fn_call_voi_a, env, os, m_fl, 0) }
+                                                if (call_ptr(fn_exc_check, env) & 0xFF) != 0 { ok = 0 }
+                                            }
+                                            call_ptr(fn_exc_clear, env)
                                             if m_cl != 0 { call_ptr(fn_call_voi_a, env, os, m_cl, 0) }
-                                            ok = 1
+                                            if (call_ptr(fn_exc_check, env) & 0xFF) != 0 { ok = 0 }
                                         }
                                     }
                                 }
@@ -696,8 +314,7 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
                 if wn <= 0 { break }
                 sent = sent + wn
             }
-            close(ofd)
-            if sent == got { ok = 1 }
+            if close(ofd) == 0 && sent == got { ok = 1 }
         }
     }
     free(fbuf)
@@ -727,15 +344,15 @@ fn apk_ensure_jlooper(u64 env) {
 fn apk_os_clip_copy() {
     if g_clip_len == 0 { return }
     store8(g_clip_buf + g_clip_len, 0)
-    apk_os_clip_set(g_clip_buf)
+    apk_os_clip_set(g_clip_buf, 0)
 }
 
-// Puts a zero-terminated text on the OS clipboard; 1 when Android took it.
-fn apk_os_clip_set(u64 text) -> u64 {
-    if g_activity == 0 { return 0 }
+// Puts a zero-terminated text on the OS clipboard; 1 when Android took it. `secret` = 1: Android 13 and later must not
+// show it on the screen, and keyboards should not keep it.
+fn apk_os_clip_set(u64 text, u64 secret) -> u64 {
     u64 ok = 0
-    u64 vm = load64(g_activity + 8)
-    u64 clazz = load64(g_activity + 24)
+    u64 vm = g_vm
+    u64 clazz = g_app_ctx
     if vm == 0 || clazz == 0 { return 0 }
     u64 vt = load64(vm)
     u64[1] ebox
@@ -753,7 +370,9 @@ fn apk_os_clip_set(u64 text) -> u64 {
     u64 fn_call_voi_a = load64(t + 63 * 8)
     u64 fn_get_smid   = load64(t + 113 * 8)
     u64 fn_call_so_a  = load64(t + 116 * 8)
+    u64 fn_new_obj_a  = load64(t + 30 * 8)
     u64 fn_new_str    = load64(t + 167 * 8)
+    u64 fn_exc_check  = load64(t + 228 * 8)
 
     u64[2] args
     u64 acls = call_ptr(fn_get_cls, env, clazz)
@@ -769,12 +388,37 @@ fn apk_os_clip_set(u64 text) -> u64 {
                 store64(args + 8, call_ptr(fn_new_str, env, text))
                 u64 cd = call_ptr(fn_call_so_a, env, cd_cls, m_npt, args)
                 if cd != 0 {
+                    if secret != 0 {
+                        // cd.getDescription().setExtras({IS_SENSITIVE: true}); setExtras is there from Android 7 on
+                        u64 m_gd = call_ptr(fn_get_mid, env, cd_cls, "getDescription", "()Landroid/content/ClipDescription;")
+                        u64 desc = 0
+                        if m_gd != 0 { desc = call_ptr(fn_call_obj_a, env, cd, m_gd, 0) }
+                        u64 pb_cls = call_ptr(fn_find_cls, env, "android/os/PersistableBundle")
+                        if desc != 0 && pb_cls != 0 {
+                            u64 m_se = call_ptr(fn_get_mid, env, call_ptr(fn_get_cls, env, desc), "setExtras", "(Landroid/os/PersistableBundle;)V")
+                            call_ptr(fn_exc_clear, env)
+                            u64 m_pi = call_ptr(fn_get_mid, env, pb_cls, "<init>", "()V")
+                            u64 m_pb = call_ptr(fn_get_mid, env, pb_cls, "putBoolean", "(Ljava/lang/String;Z)V")
+                            call_ptr(fn_exc_clear, env)
+                            if m_se != 0 && m_pi != 0 && m_pb != 0 {
+                                u64 pb = call_ptr(fn_new_obj_a, env, pb_cls, m_pi, 0)
+                                if pb != 0 {
+                                    store64(args + 0, call_ptr(fn_new_str, env, "android.content.extra.IS_SENSITIVE"))
+                                    store64(args + 8, 1)
+                                    call_ptr(fn_call_voi_a, env, pb, m_pb, args)
+                                    store64(args + 0, pb)
+                                    call_ptr(fn_call_voi_a, env, desc, m_se, args)
+                                }
+                            }
+                        }
+                        call_ptr(fn_exc_clear, env)
+                    }
                     u64 cm_cls = call_ptr(fn_get_cls, env, cm)
                     u64 m_spc = call_ptr(fn_get_mid, env, cm_cls, "setPrimaryClip", "(Landroid/content/ClipData;)V")
                     if m_spc != 0 {
                         store64(args + 0, cd)
                         call_ptr(fn_call_voi_a, env, cm, m_spc, args)
-                        if (call_ptr(load64(t + 228 * 8), env) & 0xFF) == 0 { ok = 1 }   // ExceptionCheck
+                        if (call_ptr(fn_exc_check, env) & 0xFF) == 0 { ok = 1 }
                     }
                 }
             }
@@ -788,9 +432,9 @@ fn apk_os_clip_set(u64 text) -> u64 {
 // The text on the OS clipboard, to g_clip_buf and g_clip_len; 0 when there is none.
 fn apk_os_clip_fetch() -> u64 {
     u64 ok = 0
-    if g_activity != 0 {
-        u64 vm = load64(g_activity + 8)
-        u64 clazz = load64(g_activity + 24)
+    if g_app_ctx != 0 {
+        u64 vm = g_vm
+        u64 clazz = g_app_ctx
         if vm != 0 && clazz != 0 {
             u64 vt = load64(vm)
             u64[1] ebox
@@ -867,45 +511,6 @@ fn apk_os_clip_fetch() -> u64 {
     return ok
 }
 
-fn apk_os_clip_paste() {
-    apk_os_clip_fetch()
-    ide_paste_now()
-}
-
-// ---- The signing key (see apk_key.kr and key_store.kr) ----
-
-// On the render thread, which can use the clipboard.
-fn apk_key_refresh() {
-    u64 e = apk_key_exists()
-    if e == 0 { g_key_state = 1; store8(g_key_fp, 0); return }
-    if e == 2 { g_key_state = 3; store8(g_key_fp, 0); return }
-    if g_key_state != 2 || load8(g_key_fp) == 0 { g_key_state = 0; g_key_req = 1 }
-}
-
-fn apk_key_backup() {
-    u8[65] hex
-    u64 ok = 0
-    if apk_key_read(hex) != 0 { ok = apk_os_clip_set(hex) }
-    ic_memset(hex, 0, 65)
-    if ok != 0 { ic_strcpy(g_status_msg, "KEY COPIED: PASTE IT INTO A SAFE PLACE NOW", 150) }
-    else { ic_strcpy(g_status_msg, "THE KEY COULD NOT BE COPIED", 150) }
-}
-
-fn apk_key_restore() {
-    if g_run_busy != 0 || g_key_req != 0 || g_apk_req != 0 { ic_strcpy(g_status_msg, "BUSY: TRY AGAIN WHEN THE PROGRAM HAS ENDED", 150); return }
-    u8[65] hex
-    u64 ok = 0
-    if apk_os_clip_fetch() != 0 {
-        ok = key_from_text(g_clip_buf, g_clip_len, hex)
-        if ok != 0 { ic_memset(g_clip_buf, 0, g_clip_len); g_clip_len = 0 }   // not for the editor's own paste
-    }
-    if ok == 0 { ic_strcpy(g_status_msg, "NO KEY ON THE CLIPBOARD (64 HEX CHARACTERS)", 150); return }
-    ok = apk_key_stage(hex)
-    ic_memset(hex, 0, 65)
-    if ok == 0 { ic_strcpy(g_status_msg, "THE KEY COULD NOT BE SAVED", 150); return }
-    g_key_req = 2
-}
-
 fn apk_search_disk_project() {
     u64 q = g_req_search
     u64 qlen = ic_strlen(q)
@@ -918,10 +523,8 @@ fn apk_search_disk_project() {
         u64 fnm = g_proj_pool + fi * 128
         if ide_tab_find(fnm) < 0 {
             u8[512] path
-            u64 pp = ic_strcpy(path, g_data_dir, 360)
-            pp = ic_strcat(path, pp, "/", 368)
-            ic_strcat(path, pp, fnm, 508)
-            i64 fd = open(path, 0, 0)
+            i64 fd = 0 - 1
+            if proj_path(path, g_data_dir, fnm) != 0 { fd = open(path, 0x80000, 0) }
             if fd >= 0 {
                 i64 n = read(fd, tmp, 524287)
                 close(fd)
@@ -971,42 +574,32 @@ fn apk_render_thread(u64 arg) -> u64 {
     u64[8] nbuf
 
     while g_running != 0 {
+        ALooper_pollOnce(0, 0, 0, 0)
+        pthread_mutex_lock(g_ui_lock)
         if g_iq != g_iq_cur {
-            if g_iq_cur != 0 { AInputQueue_detachLooper(g_iq_cur) }
-            g_iq_cur = g_iq
+            g_iq_cur = g_iq                                    // the old one was detached by on_iq_destroyed
             if g_iq_cur != 0 { AInputQueue_attachLooper(g_iq_cur, looper, 1, 0, 0) }
         }
-        ALooper_pollOnce(0, 0, 0, 0)
         apk_poll_input()
+        pthread_mutex_unlock(g_ui_lock)
 
         // Dispatch pending actions from ide_core
         u64 act = g_act_flags
         g_act_flags = 0
-        if (act & 2)  != 0 { apk_save_all_tabs() }
-        if (act & 16) != 0 { apk_scan_project() }
-        if (act & 8)  != 0 {
-            apk_open_disk_file(g_req_open_fname)
-            if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
-        }
-        if (act & 32)  != 0 { apk_rename_file(g_req_old_fname, g_req_new_fname) }
-        if (act & 64)  != 0 { apk_delete_file(g_req_del_fname) }
-        if (act & 128) != 0 { g_data_dir = g_req_dir_path; apk_scan_project() }
-        if (act & 256) != 0 { apk_os_clip_copy() }
-        if (act & 512) != 0 { apk_os_clip_paste() }
-        if (act & 2048) != 0 { apk_search_disk_project() }
-        if (act & 4096) != 0 { apk_key_refresh() }
-        if (act & 8192) != 0 { apk_key_backup() }
-        if (act & 16384) != 0 { apk_key_restore() }
+        apk_actions(act)
         if (act & 4)  != 0 {
             g_kb_open = 1 - g_kb_open
-            if g_kb_open != 0 { ANativeActivity_showSoftInput(g_activity, 2) }
-            else { ANativeActivity_hideSoftInput(g_activity, 0) }
+            pthread_mutex_lock(g_ui_lock)
+            if g_activity != 0 {
+                if g_kb_open != 0 { ANativeActivity_showSoftInput(g_activity, 2) }
+                else { ANativeActivity_hideSoftInput(g_activity, 0) }
+            }
+            pthread_mutex_unlock(g_ui_lock)
         }
-        if (act & 1024) != 0 { g_apk_req = 1 }
-        if (act & 1)    != 0 { g_run_req = 1 }
 
+        pthread_mutex_lock(g_ui_lock)
         u64 win = g_win
-        if win == 0 { usleep(16000); continue }
+        if win == 0 { pthread_mutex_unlock(g_ui_lock); usleep(16000); continue }
 
         // Configure pixel format ONCE per ANativeWindow (0, 0 = keep native surface size;
         // never triggers a setBuffersGeometry -> onNativeWindowResized feedback loop!)
@@ -1074,34 +667,66 @@ fn apk_render_thread(u64 arg) -> u64 {
             }
             ANativeWindow_unlockAndPost(win)
         }
+        pthread_mutex_unlock(g_ui_lock)
         usleep(16000)
     }
     return 0
 }
 
-fn on_win_created(u64 a, u64 w)   { g_win = w }
-fn on_win_destroyed(u64 a, u64 w) { g_win = 0; g_win_cfg = 0 }
+// Android may free the window, the queue and the activity as soon as these return.
+fn on_win_created(u64 a, u64 w)   { pthread_mutex_lock(g_ui_lock); g_win = w; pthread_mutex_unlock(g_ui_lock) }
+fn on_win_destroyed(u64 a, u64 w) {
+    pthread_mutex_lock(g_ui_lock)
+    if g_win == w { g_win = 0 }
+    g_win_cfg = 0
+    pthread_mutex_unlock(g_ui_lock)
+}
 fn on_win_resized(u64 a, u64 w)   { }
-fn on_iq_created(u64 a, u64 q)    { g_iq = q }
-fn on_iq_destroyed(u64 a, u64 q)  { g_iq = 0 }
-fn on_destroy(u64 a)              { g_win = 0; g_win_ready = 0; g_iq = 0 }
+fn on_iq_created(u64 a, u64 q)    { pthread_mutex_lock(g_ui_lock); g_iq = q; pthread_mutex_unlock(g_ui_lock) }
+fn on_iq_destroyed(u64 a, u64 q)  {
+    pthread_mutex_lock(g_ui_lock)
+    if g_iq_cur == q { AInputQueue_detachLooper(q); g_iq_cur = 0 }
+    if g_iq == q { g_iq = 0 }
+    pthread_mutex_unlock(g_ui_lock)
+}
+fn on_destroy(u64 a) {
+    pthread_mutex_lock(g_ui_lock)
+    if g_activity == a { g_activity = 0 }                      // a new activity may be there already
+    pthread_mutex_unlock(g_ui_lock)
+}
+
+// The Java VM and the application context, which last as long as the process. On the UI thread, in onCreate.
+fn apk_keep_context(u64 activity) {
+    u64 env   = load64(activity + 16)
+    u64 clazz = load64(activity + 24)
+    if g_app_ctx != 0 || env == 0 || clazz == 0 { return }
+    u64 t = load64(env)
+    u64 fn_exc_clear  = load64(t + 17 * 8)
+    u64 fn_new_gref   = load64(t + 21 * 8)
+    u64 fn_get_cls    = load64(t + 31 * 8)
+    u64 fn_get_mid    = load64(t + 33 * 8)
+    u64 fn_call_obj_a = load64(t + 36 * 8)
+    u64 m = call_ptr(fn_get_mid, env, call_ptr(fn_get_cls, env, clazz), "getApplicationContext", "()Landroid/content/Context;")
+    if m != 0 {
+        u64 ctx = call_ptr(fn_call_obj_a, env, clazz, m, 0)
+        if ctx != 0 { g_vm = load64(activity + 8); g_app_ctx = call_ptr(fn_new_gref, env, ctx) }
+    }
+    call_ptr(fn_exc_clear, env)
+}
 
 @export
 fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
     apk_log("Kyrbis ANativeActivity_onCreate!")
+    pthread_mutex_lock(g_ui_lock)
     g_activity  = activity
-    g_running   = 1
-    g_win       = 0
-    g_win_ready = 0
-    g_iq        = 0
-    g_data_dir  = load64(activity + 32)
-    g_int_dir   = load64(activity + 32)
-    g_ext_dir   = load64(activity + 40)
+    pthread_mutex_unlock(g_ui_lock)
+    apk_keep_context(activity)
 
     if g_ide_inited == 0 {
         g_ide_inited = 1
         ide_core_init(1) // mobile mode
-        apk_save_all_tabs()
+        ic_strcpy(g_int_dir, load64(activity + 32), 512)
+        apk_open_project(g_int_dir)                            // with the templates, when nothing is there yet
     }
 
     if g_krc_buf == 0 {

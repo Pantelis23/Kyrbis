@@ -20,7 +20,8 @@ static u64 g_kb_open   = 0
 static u64 g_files_ui  = 0
 // Signing key panel (Android): 0 = closed, 1 = key and buttons, 2 = warning before BACK UP, 3 = warning before RESTORE
 static u64 g_key_ui    = 0
-static u64 g_key_state = 0 // 0 = not looked yet, 1 = no key, 2 = there is a key, 3 = there is one but it cannot be used
+static u64 g_key_state = 0 // 0 = not looked yet, 1 = no key, 2 = there is a key, 3 = there is one but it cannot be used,
+                            // 4 = there is one, and krc is busy; 5 = there is one, and krc did not start
 static u8[65] g_key_fp     // SHA-256 of its certificate, 64 hex characters; "" = not known
 static u64 g_sel_mode  = 0 // mobile touch-selection mode (1 = tap/drag selects instead of scrolling)
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
@@ -137,9 +138,11 @@ static i64 g_err_line   = 0 // 1-based, 0 = none
 //   512 = OS_CLIP_PASTE (shell populates g_clip_buf and calls ide_paste_now())
 //   1024 = BUILD_APK (compile + sign standalone Android APK from project)
 //   2048 = PROJECT_SEARCH (g_req_search -> shell greps disk .kr files into console)
-//   4096  = KEY_INFO (shell sets g_key_state and g_key_fp)
+//   4096  = MAKE (desktop)
 //   8192  = KEY_BACKUP (shell puts the signing key on the OS clipboard)
 //   16384 = KEY_RESTORE (shell takes the signing key from the OS clipboard)
+//   32768 = KEY_INFO (shell sets g_key_state and g_key_fp)
+//   65536 = KEY_NEW (shell puts a damaged key file aside and makes a new key)
 static u64 g_act_flags         = 0
 static u64 g_req_open_fname    = 0 // 128B
 static u64 g_req_old_fname     = 0 // 128B
@@ -279,11 +282,20 @@ fn ide_tab_find(u64 name) -> i64 {
     return 0 - 1
 }
 
+// An undo step is kept with the number of its tab, so it must not outlive that tab.
+fn ide_undo_forget() { g_undo_pos = 0; g_undo_top = 0 }
+
 fn ide_tab_alloc_slot(u64 name) -> u64 {
     i64 ex = ide_tab_find(name)
     if ex >= 0 { g_tab_cur = ex; return ex }
     u64 idx = g_tab_cnt
-    if idx >= 12 { idx = g_tab_cur } else { g_tab_cnt = g_tab_cnt + 1 }
+    if idx >= 12 {
+        // All are in use: take the place of one without unsaved changes, if there is one
+        idx = g_tab_cur
+        u64 i = 0
+        while i < 12 && tab_dirty(idx) != 0 { if tab_dirty(i) == 0 { idx = i } i = i + 1 }
+        ide_undo_forget()
+    } else { g_tab_cnt = g_tab_cnt + 1 }
     u64 tp = tab_ptr(idx)
     if load64(tp + 0) == 0 {
         store64(tp + 0,  ide_mem_alloc(524288))
@@ -301,6 +313,15 @@ fn ide_tab_alloc_slot(u64 name) -> u64 {
     return idx
 }
 
+// 1 = the file is open with unsaved changes: show those, do not read the file over them.
+fn ide_tab_keep(u64 name) -> u64 {
+    i64 t = ide_tab_find(name)
+    if t < 0 { return 0 }
+    if tab_dirty(t) == 0 { return 0 }
+    g_tab_cur = t
+    return 1
+}
+
 fn ide_tab_load_bytes(u64 name, u64 data, u64 len) {
     u64 idx = ide_tab_alloc_slot(name)
     u64 buf = tab_buf(idx)
@@ -316,6 +337,7 @@ fn ide_tab_load_bytes(u64 name, u64 data, u64 len) {
 }
 
 fn ide_tab_add_line(u64 idx, u64 line) {
+    if idx >= 12 { return }                     // a template whose file exists already: see ide_tpl_slot
     u64 buf = tab_buf(idx)
     u64 len = tab_len(idx)
     u64 n = ic_strlen(line)
@@ -331,6 +353,7 @@ fn ide_tab_add_line(u64 idx, u64 line) {
 
 fn ide_tab_close(u64 idx) {
     if g_tab_cnt <= 1 || idx >= g_tab_cnt { return }
+    ide_undo_forget()
     u64 old_buf = tab_buf(idx)
     u64 old_fn  = tab_fname(idx)
     u64 i = idx
@@ -344,6 +367,101 @@ fn ide_tab_close(u64 idx) {
     tab_set_len(last, 0)
     g_tab_cnt = g_tab_cnt - 1
     if g_tab_cur >= g_tab_cnt { g_tab_cur = g_tab_cnt - 1 }
+}
+
+// ---- Saving and opening a project (the shell does the file access) ----
+
+// Saves every tab with unsaved changes through the shell's ide_host_save(name, buf, len), which returns 1 when the
+// whole file is written. Returns how many could not be saved; those stay marked as unsaved.
+fn ide_save_tabs() -> u64 {
+    u64 failed = 0
+    u64 sp = 0
+    u64 i = 0
+    while i < g_tab_cnt {
+        if tab_dirty(i) != 0 {
+            if ide_host_save(tab_fname(i), tab_buf(i), tab_len(i)) != 0 { tab_set_dirty(i, 0) }
+            else {
+                if failed == 0 {
+                    sp = ic_strcpy(g_status_msg, "COULD NOT SAVE ", 150)
+                    ic_strcat(g_status_msg, sp, tab_fname(i), 150)
+                }
+                failed = failed + 1
+            }
+        }
+        i = i + 1
+    }
+    if failed == 0 { ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150) }
+    return failed
+}
+
+// The same before a compile: the files on the disk are what krc reads. 0 = say why in the console, and do not compile.
+fn ide_save_for_run() -> u64 {
+    if ide_save_tabs() == 0 { return 1 }
+    u64 p = ic_strcpy(g_con_buf, "error: ", 32760)
+    p = ic_strcat(g_con_buf, p, g_status_msg, 32760)
+    g_con_len = ic_strcat(g_con_buf, p, " (is the disk full?); nothing was started\n", 32760)
+    g_run_exit = 1
+    g_run_state = 3
+    g_run_busy = 0
+    return 0
+}
+
+// 1 = the project has a file of this name: an open tab, or one that the last look at the folder found.
+fn ide_name_taken(u64 name) -> u64 {
+    if ide_tab_find(name) >= 0 { return 1 }
+    u64 i = 0
+    while i < g_proj_cnt {
+        if ic_streq(g_proj_pool + i * 128, name) != 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Shows a file of the project: its tab, or else the shell is asked to open it.
+fn ide_show_file(u64 name) {
+    i64 t = ide_tab_find(name)
+    if t >= 0 { g_tab_cur = t; return }
+    ic_strcpy(g_req_open_fname, name, 124)
+    g_act_flags = g_act_flags | 8
+}
+
+// When the shell has listed a project folder: closes the tabs and returns the file to open first (main.kr, else a .kr
+// file, else any), or 0 when the folder has no files. Then the shell saves the open tabs there.
+fn ide_project_pick() -> u64 {
+    if g_proj_cnt == 0 {
+        u64 t = 0
+        while t < g_tab_cnt { tab_set_dirty(t, 1); t = t + 1 }
+        return 0
+    }
+    g_tab_cnt = 0
+    g_tab_cur = 0
+    g_act_flags = 0           // a template asks to be saved
+    ide_undo_forget()
+    u64 pick = g_proj_pool
+    u64 has_kr = 0
+    u64 i = 0
+    while i < g_proj_cnt {
+        u64 fnm = g_proj_pool + i * 128
+        u64 n = ic_strlen(fnm)
+        if ic_streq(fnm, "main.kr") != 0 || ic_ends_with(fnm, n, "/main.kr") != 0 { pick = fnm; break }
+        if has_kr == 0 && ic_ends_with(fnm, n, ".kr") != 0 { pick = fnm; has_kr = 1 }
+        i = i + 1
+    }
+    return pick
+}
+
+// After that file was opened: there is always a tab, also when it could not be read (the shell has said so).
+fn ide_project_opened() {
+    if g_tab_cnt != 0 { return }
+    u8[32] nm
+    u64 k = 1
+    while k < 1000 {
+        u64 p = ic_append_u64(nm, ic_strcpy(nm, "new_", 30), k, 30)
+        ic_strcat(nm, p, ".kr", 30)
+        if ide_name_taken(nm) == 0 { break }
+        k = k + 1
+    }
+    ide_tab_alloc_slot(nm)
 }
 
 fn ide_tab_has_main(u64 idx) -> u64 {
@@ -373,6 +491,10 @@ fn ic_utf8_len(u64 s, u64 n) -> u64 {
     if c >= 0xE0 && c <= 0xEF { k = 3 }
     if c >= 0xF0 && c <= 0xF4 { k = 4 }
     if k > n { return 0 }
+    // What has a shorter form, half a surrogate pair, and what is past the last character: krc refuses them too
+    u64 d = 0x80
+    if k > 1 { d = load8(s + 1) }
+    if (c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F) { return 0 }
     u64 i = 1
     while i < k {
         if (load8(s + i) & 0xC0) != 0x80 { return 0 }
@@ -901,9 +1023,22 @@ fn ic_redo() {
 
 // ---- Templates & Initialization ----
 
+// A new tab for a template's file. A file of that name in the project is shown instead and is not changed: then the
+// result is no tab, and ide_tab_add_line and ide_tpl_done do nothing with it.
+fn ide_tpl_slot(u64 name) -> u64 {
+    if ide_name_taken(name) != 0 {
+        ide_show_file(name)
+        u64 sp = ic_strcpy(g_status_msg, name, 100)
+        ic_strcat(g_status_msg, sp, " EXISTS ALREADY: NOT CHANGED", 150)
+        return 255
+    }
+    return ide_tab_alloc_slot(name)
+}
+fn ide_tpl_done(u64 idx) { if idx < 12 { tab_set_dirty(idx, 1) } }
+
 fn ide_load_template(u64 which) {
     if which == 0 {
-        u64 t1 = ide_tab_alloc_slot("math_utils.kr")
+        u64 t1 = ide_tpl_slot("math_utils.kr")
         ide_tab_add_line(t1, "// Helper module imported by main.kr")
         ide_tab_add_line(t1, "fn sum_squares(u64 n) -> u64 {")
         ide_tab_add_line(t1, "    u64 sum = 0")
@@ -928,13 +1063,13 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t1, "    }")
         ide_tab_add_line(t1, "    return b")
         ide_tab_add_line(t1, "}")
-        tab_set_dirty(t1, 1)
+        ide_tpl_done(t1)
 
-        u64 t2 = ide_tab_alloc_slot("apk_wrapper.kr")
+        u64 t2 = ide_tpl_slot("apk_wrapper.kr")
         ide_fill_apk_wrapper_tab(t2)
-        tab_set_dirty(t2, 1)
+        ide_tpl_done(t2)
 
-        u64 t0 = ide_tab_alloc_slot("main.kr")
+        u64 t0 = ide_tpl_slot("main.kr")
         ide_tab_add_line(t0, "// Multi-File KernRift Project")
         ide_tab_add_line(t0, "import \"math_utils.kr\"")
         ide_tab_add_line(t0, "const u64 apk_wrapper = 1 // 1=wrap with apk_wrapper.kr, 0=off")
@@ -1020,13 +1155,13 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t0, "    dealloc(err_box)")
         ide_tab_add_line(t0, "    return 0")
         ide_tab_add_line(t0, "}")
-        tab_set_dirty(t0, 1)
-        g_tab_cur = t0
-        g_act_flags = g_act_flags | 2
+        ide_tpl_done(t0)
+        if t0 < 12 { g_tab_cur = t0 }
+        if t0 < 12 || t1 < 12 || t2 < 12 { g_act_flags = g_act_flags | 2 }
         return
     }
     if which == 1 {
-        u64 t = ide_tab_alloc_slot("primes.kr")
+        u64 t = ide_tpl_slot("primes.kr")
         ide_tab_add_line(t, "// Prime Counter up to 10,000")
         ide_tab_add_line(t, "fn is_prime(u64 n) -> u64 {")
         ide_tab_add_line(t, "    if n < 2 { return 0 }")
@@ -1054,11 +1189,11 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t, "    println_str(\" us)\")")
         ide_tab_add_line(t, "    return 0")
         ide_tab_add_line(t, "}")
-        tab_set_dirty(t, 1)
+        ide_tpl_done(t)
         return
     }
     if which == 3 {
-        u64 t = ide_tab_alloc_slot("android_app.kr")
+        u64 t = ide_tpl_slot("android_app.kr")
         ide_tab_add_line(t, "// Standalone Pure-KernRift Android GUI APK (tap [APK] to build!)")
         ide_tab_add_line(t, "extern fn ANativeWindow_setBuffersGeometry(u64 w, i32 width, i32 height, i32 fmt) -> i32")
         ide_tab_add_line(t, "extern fn ANativeWindow_lock(u64 w, u64 out_buf, u64 dirty) -> i32")
@@ -1088,10 +1223,10 @@ fn ide_load_template(u64 which) {
         ide_tab_add_line(t, "    u64 cbs = load64(act + 0)")
         ide_tab_add_line(t, "    if cbs != 0 { store64(cbs + 56, fn_addr(\"on_win\")); store64(cbs + 72, fn_addr(\"on_win\")) }")
         ide_tab_add_line(t, "}")
-        tab_set_dirty(t, 1)
+        ide_tpl_done(t)
         return
     }
-    u64 t = ide_tab_alloc_slot("memory.kr")
+    u64 t = ide_tpl_slot("memory.kr")
     ide_tab_add_line(t, "// Heap Allocation & Raw Memory")
     ide_tab_add_line(t, "fn main() -> u64 {")
     ide_tab_add_line(t, "    u64 buf = alloc(64)")
@@ -1111,7 +1246,7 @@ fn ide_load_template(u64 which) {
     ide_tab_add_line(t, "    println(total)")
     ide_tab_add_line(t, "    return 0")
     ide_tab_add_line(t, "}")
-    tab_set_dirty(t, 1)
+    ide_tpl_done(t)
 }
 
 fn ide_core_init(u64 is_mobile) {
@@ -1947,6 +2082,7 @@ fn ic_prompt_submit() {
         // Rename active tab + file on disk
         u64 old_name = tab_fname(g_tab_cur)
         if ic_streq(old_name, g_prompt_buf) != 0 { return }
+        if ide_name_taken(g_prompt_buf) != 0 { ic_strcpy(g_status_msg, "THERE IS A FILE OF THAT NAME ALREADY", 150); return }
         ic_strcpy(g_req_old_fname, old_name, 124)
         ic_strcpy(g_req_new_fname, g_prompt_buf, 124)
         ic_strcpy(old_name, g_prompt_buf, 124)
@@ -1956,6 +2092,7 @@ fn ic_prompt_submit() {
         ic_strcat(g_status_msg, 11, g_prompt_buf, 150)
     } else if mode == 2 {
         // Create named file
+        if ide_name_taken(g_prompt_buf) != 0 { ide_show_file(g_prompt_buf); return }
         u64 nt = ide_tab_alloc_slot(g_prompt_buf)
         ide_tab_add_line(nt, "// KernRift module")
         ide_tab_add_line(nt, "")
@@ -3019,7 +3156,41 @@ fn ic_draw_code_line(i64 x0, i64 base_y, u64 s, u64 len, i64 cur_col, u64 show_c
 fn ic_key_x() -> i64 { return 36 }
 fn ic_key_y() -> i64 { return ic_bar_y() + 66 }
 fn ic_key_w() -> i64 { return g_cw - 72 }
-fn ic_key_h() -> i64 { return 330 }
+fn ic_key_h() -> i64 { if g_cw < 600 { return 460 } return 330 }     // room for the lines that wrap
+fn ic_key_bw() -> i64 {                                               // a button: three fit side by side
+    i64 b = (ic_key_w() - 60) / 3
+    if b > 130 { return 130 }
+    return b
+}
+
+// Draws `txt` in lines of at most `w` pixels, broken at blanks; returns the y of the line after it.
+fn ic_text_wrap(i64 x, i64 y, i64 w, u64 txt, u64 blob, u64 rgb) -> i64 {
+    u8[128] ln
+    u64 s = txt
+    while 1 == 1 {
+        u64 fit = 0                                                   // what fits, up to a blank or the end
+        u64 i = 0
+        while 1 == 1 {
+            u64 c = load8(s + i)
+            if c == 0 || c == 32 || i == 127 {
+                store8(ln + i, 0)
+                i64 tw = kr_fb_measure_text(blob, ln, 256)
+                if tw > w && fit > 0 { break }
+                fit = i
+                if c == 0 || i == 127 { break }
+            }
+            store8(ln + i, c)
+            i = i + 1
+        }
+        store8(ln + fit, 0)
+        ic_text_clip(x, y, x + w, ln, blob, 256, rgb)
+        y = y + 26
+        s = s + fit
+        while load8(s) == 32 { s = s + 1 }
+        if load8(s) == 0 || fit == 0 { return y }
+    }
+    return y
+}
 
 fn ic_key_button(i64 x, i64 y, i64 w, u64 txt, u64 rgb) {
     u64 blob = fd16_blob()
@@ -3037,7 +3208,11 @@ fn ic_key_render(u64 blob, u64 big) {
     u64 title = "APP SIGNING KEY"
     if g_key_ui == 2 { title = "COPY THE KEY TO THE CLIPBOARD?" }
     if g_key_ui == 3 { title = "RESTORE A KEY?" }
-    ic_text(x + 18, y + 33, title, big, 256, 0xE6EDF3)
+    if g_key_ui == 4 { title = "MAKE A NEW KEY?" }
+    u64 tscale = 256
+    i64 tw = kr_fb_measure_text(big, title, 256)
+    if tw > w - 30 { tscale = 256 * (w - 30) / tw }
+    ic_text(x + 18, y + 33, title, big, tscale, 0xE6EDF3)
 
     u64[7] t
     u64 i = 0
@@ -3053,6 +3228,11 @@ fn ic_key_render(u64 blob, u64 big) {
             t[5] = "or you can restore one that you saved."
         } else if g_key_state == 3 {
             t[4] = "The key file cannot be used. Restore the key you saved."
+            t[5] = "If you have none, you can make a new one."
+        } else if g_key_state == 4 {
+            t[4] = "A program is running: its end is needed to check the key."
+        } else if g_key_state == 5 {
+            t[4] = "The key could not be checked. Close this and try again."
         } else if g_key_state == 2 {
             t[4] = "Certificate SHA-256:"
             if load8(g_key_fp) != 0 {
@@ -3065,8 +3245,13 @@ fn ic_key_render(u64 blob, u64 big) {
     } else if g_key_ui == 2 {
         t[0] = "Whoever has the key can make updates that replace your apps."
         t[1] = "Paste it into a safe place, such as a password manager."
-        t[3] = "Your keyboard and other apps may read the clipboard, so copy"
-        t[4] = "something else when you are done."
+        t[3] = "Your keyboard and other apps may read the clipboard, and the"
+        t[4] = "phone may show it on the screen. Copy something else when"
+        t[5] = "you are done."
+    } else if g_key_ui == 4 {
+        t[0] = "Apps signed with the old key cannot be updated with a new one:"
+        t[1] = "they must be uninstalled first, which deletes their data."
+        t[3] = "The damaged file is kept beside the new one."
     } else {
         t[0] = "First copy the key you saved, 64 characters, to the clipboard."
         if g_key_state != 1 {
@@ -3075,40 +3260,48 @@ fn ic_key_render(u64 blob, u64 big) {
             t[4] = "If you still need it, go back and use BACK UP first."
         }
     }
+    i64 ly = y + 80
     i = 0
     while i < 7 {
-        ic_text_clip(x + 18, y + 80 + i * 26, x + w - 12, t[i], blob, 256, 0xC9D1D9)
+        if load8(t[i]) == 0 { ly = ly + 26 } else { ly = ic_text_wrap(x + 18, ly, w - 30, t[i], blob, 0xC9D1D9) }
         i = i + 1
     }
     i64 b = y + h - 45
+    i64 bw = ic_key_bw()
+    i64 rx = x + w - 18 - bw
     if g_key_ui == 1 {
-        if g_key_state == 2 { ic_key_button(x + 18, b, 130, "BACK UP", 0x238636) }
-        ic_key_button(x + 160, b, 130, "RESTORE", 0x1F6FEB)
-        ic_key_button(x + w - 128, b, 110, "CLOSE", 0x30363D)
+        if g_key_state == 2 || g_key_state > 3 { ic_key_button(x + 18, b, bw, "BACK UP", 0x238636) }
+        if g_key_state == 3 { ic_key_button(x + 18, b, bw, "NEW KEY", 0xB62324) }
+        ic_key_button(x + 30 + bw, b, bw, "RESTORE", 0x1F6FEB)
+        ic_key_button(rx, b, bw, "CLOSE", 0x30363D)
     } else {
-        if g_key_ui == 2 { ic_key_button(x + 18, b, 130, "COPY KEY", 0x238636) }
-        else if g_key_state == 1 { ic_key_button(x + 18, b, 130, "RESTORE", 0x1F6FEB) }
-        else { ic_key_button(x + 18, b, 130, "REPLACE", 0xB62324) }
-        ic_key_button(x + w - 128, b, 110, "BACK", 0x30363D)
+        if g_key_ui == 2 { ic_key_button(x + 18, b, bw, "COPY KEY", 0x238636) }
+        else if g_key_ui == 4 { ic_key_button(x + 18, b, bw, "NEW KEY", 0xB62324) }
+        else if g_key_state == 1 { ic_key_button(x + 18, b, bw, "RESTORE", 0x1F6FEB) }
+        else { ic_key_button(x + 18, b, bw, "REPLACE", 0xB62324) }
+        ic_key_button(rx, b, bw, "BACK", 0x30363D)
     }
 }
 
 fn ic_key_click(i64 px, i64 py) {
-    i64 x = ic_key_x(); i64 y = ic_key_y(); i64 w = ic_key_w(); i64 h = ic_key_h()
+    i64 x = ic_key_x(); i64 y = ic_key_y(); i64 w = ic_key_w(); i64 h = ic_key_h(); i64 bw = ic_key_bw()
     if px < x || px > x + w || py < y || py > y + h { g_key_ui = 0; return }
     if py < y + h - 52 { return }
-    u64 left  = 0; if px >= x + 18 && px <= x + 148 { left = 1 }
-    u64 mid   = 0; if px >= x + 160 && px <= x + 290 { mid = 1 }
-    u64 right = 0; if px >= x + w - 128 && px <= x + w - 18 { right = 1 }
+    u64 left  = 0; if px >= x + 18 && px <= x + 18 + bw { left = 1 }
+    u64 mid   = 0; if px >= x + 30 + bw && px <= x + 30 + bw * 2 { mid = 1 }
+    u64 right = 0; if px >= x + w - 18 - bw && px <= x + w - 18 { right = 1 }
     if g_key_ui == 1 {
         if right != 0 { g_key_ui = 0; return }
-        if left != 0 && g_key_state == 2 { g_key_ui = 2; return }
+        if left != 0 && (g_key_state == 2 || g_key_state > 3) { g_key_ui = 2; return }
+        if left != 0 && g_key_state == 3 { g_key_ui = 4; return }
         if mid != 0 && g_key_state != 0 { g_key_ui = 3 }
         return
     }
     if right != 0 { g_key_ui = 1; return }
     if left != 0 {
-        if g_key_ui == 2 { g_act_flags = g_act_flags | 8192 } else { g_act_flags = g_act_flags | 16384 }
+        if g_key_ui == 2 { g_act_flags = g_act_flags | 8192 }
+        else if g_key_ui == 4 { g_act_flags = g_act_flags | 65536 }
+        else { g_act_flags = g_act_flags | 16384 }
         g_key_ui = 0
     }
 }
@@ -3955,7 +4148,7 @@ fn ide_core_click(i64 x, i64 y) {
         if x >= mx + mw - 154 && x <= mx + mw - 14 && y >= my + 231 && y <= my + 262 {
             g_files_ui = 0
             g_key_ui = 1
-            g_act_flags = g_act_flags | 4096
+            g_act_flags = g_act_flags | 32768
             return
         }
         if x >= mx + mw - 102 && y <= my + 50 {
@@ -3977,7 +4170,9 @@ fn ide_core_click(i64 x, i64 y) {
                 if x >= mx + mw - 64 {
                     ic_strcpy(g_req_del_fname, fnm, 124)
                     i64 ti = ide_tab_find(fnm)
-                    if ti >= 0 && g_tab_cnt > 1 { ide_tab_close(ti) }
+                    if ti >= 0 {
+                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1) }    // the last tab stays
+                    }
                     g_act_flags = g_act_flags | 64
                     return
                 }
@@ -4040,7 +4235,9 @@ fn ide_core_click(i64 x, i64 y) {
                 if x >= sidew - 28 {
                     ic_strcpy(g_req_del_fname, fnm, 124)
                     i64 ti = ide_tab_find(fnm)
-                    if ti >= 0 && g_tab_cnt > 1 { ide_tab_close(ti) }
+                    if ti >= 0 {
+                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1) }    // the last tab stays
+                    }
                     g_act_flags = g_act_flags | 64
                     return
                 }

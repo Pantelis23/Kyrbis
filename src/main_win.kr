@@ -139,35 +139,38 @@ fn win_scan_project() {
     dealloc(fdata)
 }
 
-fn win_save_all_tabs() {
-    w64_c2(p_CreateDirA, "workspace", 0)
+// 1 = the whole file is written.
+fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
     u8[512] path
     u64[8] args
     u32[2] written
-    u64 i = 0
-    while i < ide_tab_count() {
-        u64 p = ic_strcpy(path, "workspace\\", 400)
-        ic_strcat(path, p, tab_fname(i), 500)
-        store64(args + 0,  path)
-        store64(args + 8,  0x40000000) // GENERIC_WRITE
-        store64(args + 16, 0)
-        store64(args + 24, 0)
-        store64(args + 32, 2)          // CREATE_ALWAYS
-        store64(args + 40, 0x80)       // FILE_ATTRIBUTE_NORMAL
-        store64(args + 48, 0)
-        u64 h = w64_call(p_CreateFileA, args, 7)
-        if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
-            w64_c5(p_WriteFile, h, tab_buf(i), tab_len(i), written, 0)
-            w64_c1(p_CloseHandle, h)
-            tab_set_dirty(i, 0)
-        }
-        i = i + 1
-    }
-    ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150)
+    u64 p = ic_strcpy(path, "workspace\\", 400)
+    ic_strcat(path, p, name, 500)
+    store64(args + 0,  path)
+    store64(args + 8,  0x40000000) // GENERIC_WRITE
+    store64(args + 16, 0)
+    store64(args + 24, 0)
+    store64(args + 32, 2)          // CREATE_ALWAYS
+    store64(args + 40, 0x80)       // FILE_ATTRIBUTE_NORMAL
+    store64(args + 48, 0)
+    u64 h = w64_call(p_CreateFileA, args, 7)
+    if h == 0 || h == 0xFFFFFFFFFFFFFFFF { return 0 }
+    store32(written, 0)
+    u64 ok = 1
+    if (w64_c5(p_WriteFile, h, buf, len, written, 0) & 0xFFFFFFFF) == 0 || load32(written) != len { ok = 0 }
+    w64_c1(p_CloseHandle, h)
+    return ok
+}
+
+fn win_save_all_tabs() -> u64 {
+    w64_c2(p_CreateDirA, "workspace", 0)
+    u64 failed = ide_save_tabs()
     win_scan_project()
+    return failed
 }
 
 fn win_open_disk_file(u64 fname) {
+    if ide_tab_keep(fname) != 0 { return }
     u8[512] path
     u64 p = ic_strcpy(path, "workspace\\", 400)
     ic_strcat(path, p, fname, 500)
@@ -179,20 +182,32 @@ fn win_open_disk_file(u64 fname) {
     store64(args + 32, 3)          // OPEN_EXISTING
     store64(args + 40, 0x80)
     store64(args + 48, 0)
+    u64 why = "COULD NOT OPEN "
     u64 h = w64_call(p_CreateFileA, args, 7)
-    if h == 0 || h == 0xFFFFFFFFFFFFFFFF { return }
-    u64 sz = w64_c2(p_GetFileSize, h, 0)
-    if sz < 524287 {
-        u64 tmp = alloc(sz + 1)
-        u32[2] got
-        store32(got, 0)
-        w64_c5(p_ReadFile, h, tmp, sz, got, 0)
-        u64 n = load32(got)
-        store8(tmp + n, 0)
-        ide_tab_load_bytes(fname, tmp, n)
-        dealloc(tmp)
+    if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
+        u64 sz = w64_c2(p_GetFileSize, h, 0) & 0xFFFFFFFF
+        if sz >= 524287 { why = "TOO LARGE (512 KIB IS THE MOST): " }
+        else {
+            u64 tmp = alloc(sz + 1)
+            u32[2] got
+            store32(got, 0)
+            u64 ok = w64_c5(p_ReadFile, h, tmp, sz, got, 0) & 0xFFFFFFFF
+            // Half a file in a tab would be saved over the whole one
+            if ok != 0 && load32(got) == sz { ide_tab_load_bytes(fname, tmp, sz); why = 0 }
+            dealloc(tmp)
+        }
+        w64_c1(p_CloseHandle, h)
     }
-    w64_c1(p_CloseHandle, h)
+    if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
+}
+
+// The workspace folder's main file; the template is written there only when the folder has no files.
+fn win_open_workspace() {
+    win_scan_project()
+    u64 pick = ide_project_pick()
+    if pick == 0 { win_save_all_tabs(); return }
+    win_open_disk_file(pick)
+    ide_project_opened()
 }
 
 fn win_rename_file(u64 old_nm, u64 new_nm) {
@@ -378,7 +393,8 @@ fn win_write_label(u64 name) -> u64 {
 
 fn win_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
-    win_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    win_scan_project()
     u64 atab = ide_tab_active()
     u8[64] app_lbl
     u8[64] apk_slug
@@ -425,7 +441,8 @@ fn win_compile_and_run() {
     g_run_busy = 1
     g_run_state = 1
     g_con_scroll = 0
-    win_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    win_scan_project()
 
     u64 entry = ide_pick_entry_tab()
     u8[512] cmd
@@ -465,7 +482,8 @@ fn win_run_make() {
     g_run_busy = 1
     g_run_state = 1
     g_con_scroll = 0
-    win_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    win_scan_project()
     u64[1] m_exit
     u64 t0 = ide_now_ms()
     u64 mlen = win_run_cmd("make -C workspace", g_con_buf, 32760, m_exit)
@@ -483,7 +501,7 @@ fn main() -> u64 {
     if win_init_apis() < 0 { return 1 }
     win_ide_init_k32()
     ide_core_init(0) // desktop mode
-    win_save_all_tabs()
+    win_open_workspace()
 
     u64 win_w = 1280
     u64 win_h = 820

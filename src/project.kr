@@ -1,0 +1,145 @@
+// src/project.kr -- the project folder on Android: list, open, save, rename, delete
+//
+// Everything here runs on the render thread, which owns the tabs.
+
+static u8[512] g_int_dir    // the app's private files folder; it never changes
+static u8[512] g_data_dir   // the open project's folder: g_int_dir, or one the user chose
+
+// <dir>/<name>; 0 when that does not fit: a path cut short would name another file.
+fn proj_path(u64 out512, u64 dir, u64 name) -> u64 {
+    if load8(dir) == 0 || ic_strlen(dir) + ic_strlen(name) + 2 > 512 { return 0 }
+    u64 p = ic_strcpy(out512, dir, 512)
+    p = ic_strcat(out512, p, "/", 512)
+    ic_strcat(out512, p, name, 512)
+    return 1
+}
+
+// write() until everything is out; 0 when the file system refuses (disk full, ...).
+fn apk_write_all(i64 fd, u64 buf, u64 n) -> u64 {
+    u64 done = 0
+    while done < n {
+        i64 w = write(fd, buf + done, n - done)
+        if w <= 0 { return 0 }
+        done = done + w
+    }
+    return 1
+}
+
+// Makes a rename in `dir` last through a power cut. Some file systems cannot; the rename itself is done.
+fn apk_sync_dir(u64 dir) {
+    i64 fd = open(dir, 0x80000, 0)                        // O_CLOEXEC
+    if fd >= 0 { fsync(fd); close(fd) }
+}
+
+// Writes a new file beside the old one and renames it over that, so a full disk or a crash leaves the old one.
+fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
+    u8[512] path
+    u8[512] tmp
+    if proj_path(path, g_data_dir, name) == 0 || ic_strlen(path) + 5 > 512 { return 0 }
+    ic_strcat(tmp, ic_strcpy(tmp, path, 512), ".tmp", 512)
+    i64 fd = open(tmp, 0x80241, 0x1A4)                    // O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0644
+    if fd < 0 { return 0 }
+    u64 ok = apk_write_all(fd, buf, len)
+    if fsync(fd) != 0 { ok = 0 }
+    if close(fd) != 0 { ok = 0 }
+    if ok != 0 { if rename(tmp, path) != 0 { ok = 0 } }
+    if ok == 0 { unlink(tmp) }
+    return ok
+}
+
+fn apk_scan_dir_rec(u64 base, u64 rel, u64 depth) {
+    u8[512] full
+    if load8(rel) == 0 { ic_strcpy(full, base, 512) } else if proj_path(full, base, rel) == 0 { return }
+    u64 dp = opendir(full)
+    if dp == 0 { return }
+    while 1 == 1 {
+        u64 ent = readdir(dp)
+        if ent == 0 { break }
+        u64 dtype = load8(ent + 18)
+        u64 nm = ent + 19
+        if load8(nm) == 46 { continue }
+        u64 n = ic_strlen(nm)
+        u8[256] sub
+        u64 sp = 0
+        if ic_strlen(rel) + n + 1 > 123 { continue }                                  // longer than a tab's name
+        if load8(rel) != 0 {
+            sp = ic_strcpy(sub, rel, 200)
+            sp = ic_strcat(sub, sp, "/", 205)
+        }
+        ic_strcat(sub, sp, nm, 250)
+        if dtype == 4 && depth < 2 {
+            if ic_streq(nm, "std") == 0 && ic_streq(nm, "build") == 0 { apk_scan_dir_rec(base, sub, depth + 1) }
+        } else if ic_streq(sub, "_kyrbis_apk_entry.kr") == 0 && ic_is_proj_file(nm, n) != 0 {
+            ide_proj_add(sub)
+        }
+    }
+    closedir(dp)
+}
+
+fn apk_scan_project() {
+    ide_proj_clear()
+    if load8(g_data_dir) != 0 { apk_scan_dir_rec(g_data_dir, "", 0) }
+}
+
+fn apk_save_all_tabs() -> u64 {
+    u64 failed = ide_save_tabs()
+    apk_scan_project()
+    return failed
+}
+
+fn apk_open_disk_file(u64 fname) {
+    if ide_tab_keep(fname) != 0 { return }
+    u8[512] path
+    if proj_path(path, g_data_dir, fname) == 0 { return }
+    u64 why = "COULD NOT OPEN "
+    i64 fd = open(path, 0x80000, 0)
+    if fd >= 0 {
+        i64 sz = lseek(fd, 0, 2)
+        lseek(fd, 0, 0)
+        if sz >= 524287 { why = "TOO LARGE (512 KIB IS THE MOST): " }
+        else if sz >= 0 {
+            u64 tmp = malloc(sz + 1)
+            u64 got = 0
+            while tmp != 0 && got < sz {
+                i64 n = read(fd, tmp + got, sz - got)
+                if n <= 0 { break }
+                got = got + n
+            }
+            // Half a file in a tab would be saved over the whole one
+            if tmp != 0 && got == sz { ide_tab_load_bytes(fname, tmp, got); why = 0 }
+            if tmp != 0 { free(tmp) }
+        }
+        close(fd)
+    }
+    if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
+}
+
+// Opens the folder `dir`: its main file, or, when it is empty, the open tabs are saved there.
+fn apk_open_project(u64 dir) {
+    if dir != g_data_dir { ic_strcpy(g_data_dir, dir, 512) }
+    apk_scan_project()
+    u64 pick = ide_project_pick()
+    if pick == 0 { apk_save_all_tabs(); return }
+    apk_open_disk_file(pick)
+    ide_project_opened()
+}
+
+// The user's OPEN DIR: what is open now is saved first, where it belongs.
+fn apk_change_project(u64 dir) {
+    if apk_save_all_tabs() == 0 { apk_open_project(dir) }
+}
+
+fn apk_rename_file(u64 old_nm, u64 new_nm) {
+    u8[512] p1
+    u8[512] p2
+    if proj_path(p1, g_data_dir, old_nm) == 0 || proj_path(p2, g_data_dir, new_nm) == 0 { return }
+    rename(p1, p2)
+    apk_save_all_tabs()
+}
+
+fn apk_delete_file(u64 nm) {
+    u8[512] p1
+    if proj_path(p1, g_data_dir, nm) == 0 { return }
+    unlink(p1)
+    apk_scan_project()
+}

@@ -1,0 +1,355 @@
+// src/apk_job.kr -- what the two threads do together: RUN, APK export and the signing key
+//
+// The render thread owns the tabs. It saves them, copies what the job needs and then hands the job over; the compile
+// thread never looks at a tab. g_run_busy is 1 from before the hand-over until the job is done, and only one job
+// exists at a time.
+
+const u64 JOB_RUN      = 1
+const u64 JOB_APK      = 2
+const u64 JOB_KEY_LOOK = 3
+const u64 JOB_KEY_TAKE = 4
+const u64 JOB_KEY_NEW  = 5
+
+static u64 g_job        = 0   // what the compile thread is to do next
+static u64 g_job_src    = 0   // a copy of the program's main file ...
+static u64 g_job_len    = 0
+static u8[128] g_job_name     // ... its name in the project ...
+static u8[512] g_job_dir      // ... and the project's folder
+static u64 g_job_native = 0   // 1 = it is a NativeActivity itself
+
+// The last step of a hand-over: everything stored before it is visible to the other thread first.
+fn job_give(u64 kind) { a64_dsb_ish(); g_job = kind }
+
+fn job_error(u64 text) {
+    g_con_len = ic_strcpy(g_con_buf, text, 32760)
+    g_run_exit = 1
+    g_run_state = 3
+}
+
+// RUN and APK, on the render thread.
+fn job_start(u64 kind) {
+    if g_run_busy != 0 { return }
+    g_run_busy = 1
+    g_run_state = 1
+    g_con_scroll = 0
+    if g_krc_buf == 0 || g_krc_len < 64 { job_error("error: bundled krc_arm64.elf asset not loaded\n"); g_run_busy = 0; return }
+    if ide_save_for_run() == 0 { return }
+    apk_scan_project()
+    u64 t = ide_tab_active()
+    g_job_native = 0
+    if kind == JOB_APK {
+        if kr_count_fn(tab_buf(t), tab_len(t), "ANativeActivity_onCreate", 24) != 0 { g_job_native = 1 }
+    }
+    if g_job_native == 0 { t = ide_pick_entry_tab() }
+    if g_job_src != 0 { free(g_job_src) }
+    g_job_len = tab_len(t)
+    g_job_src = malloc(g_job_len + 1)
+    if g_job_src == 0 { job_error("error: out of memory\n"); g_run_busy = 0; return }
+    ic_memcpy(g_job_src, tab_buf(t), g_job_len)
+    store8(g_job_src + g_job_len, 0)
+    ic_strcpy(g_job_name, tab_fname(t), 128)
+    ic_strcpy(g_job_dir, g_data_dir, 512)
+    job_give(kind)
+}
+
+// ---- The wrapper around a program with fn main() ----
+
+fn apk_wrapper_error(u64 code) -> u64 {
+    if code == 1 { return "error: APK export: this program has no `fn main()`\n" }
+    if code == 2 { return "error: APK export: this program defines `main` more than once\n" }
+    if code == 3 { return "error: APK export: the name `_user_main` is reserved for the wrapper; rename your function\n" }
+    if code == 7 { return "error: APK export: `main` takes parameters, but an app starts it without any\n" }
+    if code == 4 { return "error: APK export: out of memory\n" }
+    if code == 8 { return "error: APK export: apk_wrapper.kr has an import; put it in your program instead (imports must come first)\n" }
+    if code == 6 { return "error: APK export: cannot read apk_wrapper.kr (missing, unreadable or larger than 512 KiB)\n" }
+    return "error: APK export: cannot write the generated source file\n"
+}
+
+// Appends the project's apk_wrapper.kr. Returns 0, or a code for apk_wrapper_error.
+fn apk_append_wrapper(i64 fd) -> u64 {
+    u8[512] wpath
+    if proj_path(wpath, g_job_dir, "apk_wrapper.kr") == 0 { return 6 }
+    i64 wfd = open(wpath, 0x80000, 0)
+    if wfd < 0 { return 6 }
+    u64 wbuf = malloc(524288)                  // a tab holds no more either
+    if wbuf == 0 { close(wfd); return 4 }
+    u64 wlen = 0
+    i64 rn = 1
+    while rn > 0 && wlen < 524288 {
+        rn = read(wfd, wbuf + wlen, 524288 - wlen)
+        if rn > 0 { wlen = wlen + rn }
+    }
+    close(wfd)
+    u64 rc = 0
+    if rn != 0 { rc = 6 }                      // a read error, or the file is too large
+    else if kr_has_import(wbuf, wlen) != 0 { rc = 8 }
+    else if apk_write_all(fd, wbuf, wlen) == 0 { rc = 5 }
+    free(wbuf)
+    return rc
+}
+
+// Writes the user's program, with `main` renamed to `_user_main` so that its return does not end the process,
+// followed by the wrapper. The program comes first, so the compiler's line numbers are the user's.
+// Returns 0, or a code for apk_wrapper_error.
+fn apk_write_cli_wrapper(u64 out_path, u64 app_lbl) -> u64 {
+    u64 nbuf = malloc(g_job_len * 3 + 64)
+    if nbuf == 0 { return 4 }
+    u64[1] nlen
+    u64 rc = kr_rename_main(g_job_src, g_job_len, nbuf, nlen)
+    if rc != 0 { free(nbuf); return rc }
+
+    i64 fd = open(out_path, 0x80241, 0x1A4)
+    if fd < 0 { free(nbuf); return 5 }
+    u64 h2 = "\n\n// Added by Kyrbis: the app's name and apk_wrapper.kr\nfn _kyrbis_app_name() -> u64 { return \""
+    u64 h3 = "\" }\n\n"
+    u64 ok = apk_write_all(fd, nbuf, load64(nlen))
+    free(nbuf)
+    if ok != 0 { ok = apk_write_all(fd, h2, ic_strlen(h2)) }
+    if ok != 0 { ok = apk_write_all(fd, app_lbl, ic_strlen(app_lbl)) }
+    if ok != 0 { ok = apk_write_all(fd, h3, ic_strlen(h3)) }
+    if ok == 0 { rc = 5 } else { rc = apk_append_wrapper(fd) }
+    if close(fd) != 0 && rc == 0 { rc = 5 }
+    return rc
+}
+
+// ---- The jobs, on the compile thread ----
+
+fn job_apk(u64 comp_out) {
+    u8[64] app_lbl
+    u8[64] apk_slug
+    u8[64] pkg_slug
+    u8[96] apk_fname
+    u8[128] arg_pkg
+    u8[128] arg_lbl
+    u8[512] src_path
+    u8[512] apk_path
+    u8[512] key_file
+    u8[540] arg_key
+    ide_extract_app_name(g_job_src, g_job_len, app_lbl, 63)
+    ide_sanitize_slug(app_lbl, apk_slug, 48, 0)
+    ide_sanitize_slug(app_lbl, pkg_slug, 48, 1)
+    ic_strcat(apk_fname, ic_strcpy(apk_fname, apk_slug, 80), ".apk", 95)
+    ic_strcat(arg_pkg, ic_strcpy(arg_pkg, "--apk-pkg=org.heniokhos.", 60), pkg_slug, 127)
+    ic_strcat(arg_lbl, ic_strcpy(arg_lbl, "--apk-label=", 32), app_lbl, 127)
+
+    u64 wmode = ide_extract_apk_wrapper(g_job_src, g_job_len)
+    u64 use_wrap = 0
+    if wmode == 1 || (wmode == 2 && g_job_native == 0) { use_wrap = 1 }
+    u64 src_name = g_job_name
+    if use_wrap != 0 { src_name = "_kyrbis_apk_entry.kr" }
+    // Built in private storage, then published to Downloads/Kyrbis
+    if proj_path(src_path, g_job_dir, src_name) == 0 || proj_path(apk_path, g_int_dir, apk_fname) == 0 {
+        job_error("error: APK export: the project's path is too long\n")
+        return
+    }
+    if use_wrap != 0 {
+        u64 wrc = apk_write_cli_wrapper(src_path, app_lbl)
+        if wrc != 0 { job_error(apk_wrapper_error(wrc)); return }
+    }
+
+    // Every app is signed with the user's own key, made with the first one
+    u64 key_made = 0
+    u64 ks = apk_key_exists()
+    if ks == 0 {
+        if apk_key_make(comp_out, 16380) != 0 { job_error(comp_out); return }
+        key_made = 1
+    }
+    if ks == 2 || key_path(g_int_dir, "/apk-signing.key", key_file, 512) == 0 {
+        job_error("error: the signing key cannot be read; see FILES > SIGNING KEY\n")
+        return
+    }
+    ic_strcat(arg_key, ic_strcpy(arg_key, "--apk-key=", 20), key_file, 540)
+
+    u64[12] av
+    store64(av + 0,  "krc")
+    store64(av + 8,  "--emit=apk")
+    store64(av + 16, "--arch=arm64")
+    store64(av + 24, "--target=android")
+    store64(av + 32, "--apk-min-sdk=21")
+    store64(av + 40, "--apk-v1")
+    store64(av + 48, arg_pkg)
+    store64(av + 56, arg_lbl)
+    store64(av + 64, arg_key)
+    store64(av + 72, src_path)
+    store64(av + 80, "-o")
+    store64(av + 88, apk_path)
+
+    u64[1] a_exit
+    u64 t0 = ide_now_ms()
+    u64 alen = kr_run_pie_elf(g_krc_buf, g_krc_len, 12, av, comp_out, 16380, 30, a_exit)
+    g_comp_ms = ide_now_ms() - t0
+    g_run_ms  = 0
+    g_run_exit = load64(a_exit)
+    if g_run_exit != 0 {
+        if alen == 0 { ic_strcpy(comp_out, "APK build failed.\n", 16380) }
+        g_con_len = ic_strcpy(g_con_buf, comp_out, 32760)
+        g_run_state = 3
+        ide_parse_console_error()
+        return
+    }
+    u64 cp = 0
+    u64 st = 2
+    if apk_export_to_downloads(apk_path, apk_fname) != 0 {
+        cp = ic_strcpy(g_con_buf, "SIGNED ANDROID APK BUILT ON DEVICE!\nSaved to: Downloads/Kyrbis/", 32760)
+        cp = ic_strcat(g_con_buf, cp, apk_fname, 32760)
+        cp = ic_strcat(g_con_buf, cp, "\n(Open My Files -> Downloads -> Kyrbis to install!)\n", 32760)
+    } else {
+        cp = ic_strcpy(g_con_buf, "error: the APK was built, but it could not be copied to Downloads/Kyrbis\n(is the phone full?)\n", 32760)
+        g_run_exit = 1
+        st = 3
+    }
+    if key_made != 0 {
+        cp = ic_strcat(g_con_buf, cp, "\nThis is your first APK, so Kyrbis made your signing key.\nBACK IT UP NOW: FILES > SIGNING KEY.\nWithout it you cannot update your apps after a reinstall\nor from a new phone.\n\n", 32760)
+    }
+    if alen > 0 { cp = ic_strcat(g_con_buf, cp, comp_out, 32760) }
+    g_con_len = cp
+    g_run_state = st
+}
+
+fn job_run(u64 comp_out) {
+    u8[512] src_path
+    u8[512] elf_path
+    // Always in private storage: the project may be on shared storage, where another app could replace the
+    // program between the compile and the run, and it would then run with Kyrbis's permissions
+    if proj_path(src_path, g_job_dir, g_job_name) == 0 || proj_path(elf_path, g_int_dir, "ide_out.elf") == 0 {
+        job_error("error: the project's path is too long\n")
+        return
+    }
+    u64[6] av
+    store64(av + 0,  "krc")
+    store64(av + 8,  "--arch=arm64")
+    store64(av + 16, "--target=android")
+    store64(av + 24, src_path)
+    store64(av + 32, "-o")
+    store64(av + 40, elf_path)
+
+    u64[1] code
+    u64 t0 = ide_now_ms()
+    u64 clen = kr_run_pie_elf(g_krc_buf, g_krc_len, 6, av, comp_out, 16380, 30, code)
+    g_comp_ms = ide_now_ms() - t0
+    if load64(code) != 0 {
+        if clen == 0 { ic_strcpy(comp_out, "Compiler failed with no output.\n", 16380) }
+        job_error(comp_out)
+        g_run_exit = load64(code)
+        ide_parse_console_error()
+        return
+    }
+
+    i64 efd = open(elf_path, 0x80000, 0)
+    if efd < 0 { job_error("error: compiled ELF missing\n"); return }
+    i64 esz = lseek(efd, 0, 2)
+    lseek(efd, 0, 0)
+    u64 ebuf = 0
+    if esz > 0 && esz <= 268435456 { ebuf = malloc(esz) }
+    u64 egot = 0
+    while ebuf != 0 && egot < esz {
+        i64 rn = read(efd, ebuf + egot, esz - egot)
+        if rn <= 0 { break }
+        egot = egot + rn
+    }
+    close(efd)
+    if ebuf == 0 { job_error("error: cannot load the compiled program\n"); return }
+
+    u64[1] argv_prog
+    store64(argv_prog + 0, "prog")
+    u64 rt0 = ide_now_ms()
+    kr_run_pie_elf_interactive(ebuf, egot, 1, argv_prog, code)
+    g_run_ms = ide_now_ms() - rt0
+    free(ebuf)
+
+    g_run_exit = load64(code)
+    if g_con_len == 0 { g_con_len = ic_strcpy(g_con_buf, "(program produced no stdout)\n", 32760) }
+    if g_run_exit == 0 { g_run_state = 2 } else { g_run_state = 4 }
+}
+
+// Does the job that was handed over, if there is one.
+fn job_do(u64 comp_out) -> u64 {
+    u64 kind = g_job
+    if kind == 0 { return 0 }
+    a64_dsb_ish()
+    g_job = 0
+    store8(comp_out, 0)
+    if kind == JOB_RUN { job_run(comp_out) }
+    if kind == JOB_APK { job_apk(comp_out) }
+    if kind == JOB_KEY_LOOK { apk_key_look(comp_out, 16380) }
+    if kind == JOB_KEY_TAKE { apk_key_take(comp_out, 16380) }
+    if kind == JOB_KEY_NEW { apk_key_renew(comp_out, 16380) }
+    a64_dsb_ish()
+    g_run_busy = 0
+    return kind
+}
+
+// ---- The signing key panel, on the render thread (see apk_key.kr and key_store.kr) ----
+
+fn apk_key_refresh() {
+    u64 e = apk_key_exists()
+    if e == 0 { g_key_state = 1; store8(g_key_fp, 0); return }
+    if e == 2 { g_key_state = 3; store8(g_key_fp, 0); return }
+    if g_key_state == 2 && load8(g_key_fp) != 0 { return }
+    if g_krc_buf == 0 || g_krc_len < 64 { g_key_state = 5; return }
+    if g_run_busy != 0 { g_key_state = 4; return }
+    g_key_state = 0
+    g_run_busy = 1
+    job_give(JOB_KEY_LOOK)
+}
+
+fn apk_key_backup() {
+    u8[65] hex
+    u64 ok = 0
+    if apk_key_read(hex) != 0 { ok = apk_os_clip_set(hex, 1) }
+    ic_memset(hex, 0, 65)
+    if ok != 0 { ic_strcpy(g_status_msg, "KEY COPIED: PASTE IT INTO A SAFE PLACE NOW", 150) }
+    else { ic_strcpy(g_status_msg, "THE KEY COULD NOT BE COPIED", 150) }
+}
+
+fn apk_key_busy() -> u64 {
+    if g_run_busy == 0 { return 0 }
+    ic_strcpy(g_status_msg, "BUSY: TRY AGAIN WHEN THE PROGRAM HAS ENDED", 150)
+    return 1
+}
+
+fn apk_key_restore() {
+    if apk_key_busy() != 0 { return }
+    u8[65] hex
+    u64 ok = 0
+    if apk_os_clip_fetch() != 0 {
+        ok = key_from_text(g_clip_buf, g_clip_len, hex)
+        if ok != 0 { ic_memset(g_clip_buf, 0, g_clip_len); g_clip_len = 0 }   // not for the editor's own paste
+    }
+    if ok == 0 { ic_strcpy(g_status_msg, "NO KEY ON THE CLIPBOARD (64 HEX CHARACTERS)", 150); return }
+    g_run_busy = 1                                             // before the file: the compile thread uses it too
+    ok = apk_key_stage(hex)
+    ic_memset(hex, 0, 65)
+    if ok == 0 { g_run_busy = 0; ic_strcpy(g_status_msg, "THE KEY COULD NOT BE SAVED", 150); return }
+    job_give(JOB_KEY_TAKE)
+}
+
+fn apk_key_new() {
+    if apk_key_busy() != 0 { return }
+    g_run_busy = 1
+    job_give(JOB_KEY_NEW)
+}
+
+// What ide_core asked for, on the render thread; the keyboard (4) is the shell's.
+fn apk_actions(u64 act) {
+    if (act & 2)  != 0 { apk_save_all_tabs() }
+    if (act & 16) != 0 { apk_scan_project() }
+    if (act & 8)  != 0 {
+        apk_open_disk_file(g_req_open_fname)
+        if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+    }
+    if (act & 32)    != 0 { apk_rename_file(g_req_old_fname, g_req_new_fname) }
+    if (act & 64)    != 0 { apk_delete_file(g_req_del_fname) }
+    if (act & 128)   != 0 { apk_change_project(g_req_dir_path) }
+    if (act & 256)   != 0 { apk_os_clip_copy() }
+    if (act & 512)   != 0 { apk_os_clip_fetch(); ide_paste_now() }
+    if (act & 2048)  != 0 { apk_search_disk_project() }
+    if (act & 4096)  != 0 { ic_strcpy(g_status_msg, "THERE IS NO MAKE ON ANDROID", 150) }
+    if (act & 8192)  != 0 { apk_key_backup() }
+    if (act & 16384) != 0 { apk_key_restore() }
+    if (act & 65536) != 0 { apk_key_new() }
+    if (act & 1024)  != 0 { job_start(JOB_APK) }
+    if (act & 1)     != 0 { job_start(JOB_RUN) }
+    // Also while the panel is open and the program that was in the way has ended
+    if (act & 32768) != 0 || (g_key_ui != 0 && g_key_state == 4 && g_run_busy == 0) { apk_key_refresh() }
+}

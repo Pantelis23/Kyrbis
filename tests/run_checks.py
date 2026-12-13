@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Host checks for the token scanner and the ELF check: `make check` (Linux x86_64, needs only krc)."""
-import os, shutil, struct, subprocess, sys, tempfile
+"""Host checks: `make check` (Linux x86_64; needs krc, and qemu-aarch64 for the Android parts)."""
+import ctypes, hashlib, os, re, shutil, struct, subprocess, sys, tempfile, threading, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KRC = os.environ.get("KRC", "krc")
@@ -9,12 +9,18 @@ fails = 0
 total = 0
 
 
-def check(name, got, want):
+def check(name, got, want=True):
     global fails, total
     total += 1
     if got != want:
         fails += 1
         print(f"FAIL {name}\n  want {want!r}\n  got  {got!r}")
+
+
+def skip(what):
+    """A missing tool skips checks on a developer's machine; in CI it is a failure."""
+    print("SKIPPED: " + what)
+    if os.environ.get("CI"): check("nothing is skipped in CI", what, "")
 
 
 def krc(*args):
@@ -43,7 +49,10 @@ def main():
         scan(tmp, run)
         names(tmp, run)
         keys(tmp, run)
+        threads(tmp)
+        jni()
         elf(tmp, run)
+        app(tmp)
         fork_build(tmp)
     print(f"{total - fails}/{total} checks passed")
     sys.exit(1 if fails else 0)
@@ -108,6 +117,7 @@ def scan(tmp, run):
 
     for name, text, want in [
         ("import", 'fn a() { }\nimport "x.kr"', 1),
+        ("import inside a function", 'fn f() { import "x" }', 0),
         ("no import", '// import "x"\nfn f() { g("import") }\nfn important() { }', 0),
     ]:
         open(src, "wb").write(text.encode())
@@ -182,6 +192,11 @@ def mutants(good):
         ("dynamic without an end", ph(3, "filesz", 16), 14),
         ("needs a library", put("<Q", dyn, 1), 15),
         ("has relocations", put("<Q", dyn, 7), 15),
+        ("has REL relocations", put("<Q", dyn, 17), 15),
+        ("has PLT relocations", put("<Q", dyn, 23), 15),
+        ("has RELR relocations", put("<Q", dyn, 36), 15),
+        ("has an init function", put("<Q", dyn, 12), 15),
+        ("has init functions", put("<Q", dyn, 25), 15),
         ("thread-local storage", ph(1, "type", 7), 16),
         ("no segment", both(ph(2, "type", 0), ph(4, "type", 0)), 17),
     ]
@@ -222,17 +237,16 @@ def elf(tmp, run):
     check("elf: 200000 random changes", (r.returncode, b"BAD" in r.stdout), (0, False))
 
     loader(tmp, out, good)
-    key_store(tmp)
 
 
 def loader(tmp, out, good):
     """The whole loader, as an ARM64 program under qemu: it starts the program above and catches its output."""
     if not shutil.which("qemu-aarch64"):
-        print("SKIPPED: the loader rows need qemu-aarch64")
+        skip("the loader checks need qemu-aarch64")
         return
     host = os.path.join(tmp, "host")
     build("loader_host.kr", "arm64", host)
-    go = lambda f, *a: subprocess.run(["qemu-aarch64", host, f, *a], capture_output=True, timeout=60)
+    go = lambda f, *a: subprocess.run(["timeout", "60", "qemu-aarch64", host, f, *a], capture_output=True)
     src, p = os.path.join(tmp, "q.kr"), os.path.join(tmp, "q.elf")
 
     def prog(text):
@@ -252,6 +266,14 @@ def loader(tmp, out, good):
     check("loader: no inherited descriptors", r.returncode, 0)
     r = go(prog("fn main() -> u64 { u8[16] b; u64 n = read(0, b, 16); write(1, b, n); return n }"), "-i")
     check("loader: interactive: a typed line arrives", (r.stdout, r.returncode), (b"abc\n", 4))
+    # rt_sigaction and rt_sigprocmask say what the program started with: nothing ignored, nothing blocked
+    r = go(prog("fn main() -> u64 { u64 n = 0; u64 s = 1; u64[4] a\n while s <= 64 {\n"
+                " if syscall_raw(134, s, 0, a, 8, 0, 0) == 0 { if a[0] != 0 { n = n + 1 } } s = s + 1 }\n"
+                " a[0] = 1; syscall_raw(135, 0, 0, a, 8, 0, 0); if a[0] != 0 { n = n + 100 } return n }"))
+    check("loader: no inherited signal handling", r.returncode, 0)
+    late = lambda f, *a: subprocess.run(["timeout", "20", "qemu-aarch64", host, f, *a], capture_output=True)
+    r = late(prog("fn main() -> u64 { u64[2] t; t[0] = 1; t[1] = 0; while 1 == 1 { syscall_raw(101, t, 0, 0, 0, 0, 0) } return 0 }"), "-f")
+    check("loader: STOP ends a program that never reads its input", (r.stdout, r.returncode), (b"\n[Stopped]\n", 137))
     b = bytearray(good)
     ph(2, "flags", 7)(b)
     open(p, "wb").write(b)
@@ -286,7 +308,9 @@ def names(tmp, run):
         a = "".join(c for c in n if c.isascii())
         check(f"name: {n}", app(n), [b, ((a or "app") + fnv(b)).encode(), ((a or "app").lower() + fnv(b)).encode()])
     check("name: two Greek names, two packages", app("Καφές")[2] != app("Τσάι")[2], True)
-    for n, want in ((b"a\xffb", b"ab"), (b"a\xce", b"a"), (b"\xe5\x86", b"MyApp"), (b"a\x7f/\\b\tc", b"abc")):
+    for n, want in ((b"a\xe0\x80\x80b", b"ab"), (b"a\xed\xa0\x80b", b"ab"), (b"a\xf0\x80\x80\x80b", b"ab"),
+                    (b"a\xf4\x90\x80\x80b", b"ab"), (b"\xed\x9f\xbf", b"\xed\x9f\xbf"), (b"\xf4\x8f\xbf\xbf", b"\xf4\x8f\xbf\xbf"),
+                    (b"a\xffb", b"ab"), (b"a\xce", b"a"), (b"\xe5\x86", b"MyApp"), (b"a\x7f/\\b\tc", b"abc")):
         check(f"name: dropped bytes in {n}", app(n)[0], want)
     check("name: file ends inside a character", got(b'app_name = "ab\xce')[0], b"ab")
     for k in range(50, 70):
@@ -324,76 +348,337 @@ def keys(tmp, run):
     check("key path: just fits", path("/" + "d" * 26 + "/files", "/k"), (1, "/" + "d" * 26 + "/no_backup/k"))
     for d in ("", "/", "files", "/files", "/" + "d" * 40 + "/files", "/" + "d" * 27 + "/files"):
         check(f"key path: refused {d!r}", path(d, "/k"), (0, ""))
-    for w in ("720", "1280", "2400"):
+    for w in ("480", "540", "599", "600", "720", "1280", "2400"):
         r = run("ui", w)
         check(f"key panel, {w} wide", (r.stdout, r.returncode), (b"ok\n", 0))
 
 
-def key_store(tmp):
-    """Making, checking, replacing and copying the key, with krc itself as an ARM64 program."""
+class App:
+    """tests/app_host.kr with krc itself as an ARM64 program, in a folder laid out as Android's."""
+    def __init__(self, tmp, kelf):
+        self.host, self.kelf = os.path.join(tmp, "ahost"), kelf
+        self.dir = os.path.join(tmp, "app")
+        self.files, self.nb, self.out = (os.path.join(self.dir, d) for d in ("files", "no_backup", "out"))
+        self.reset()
+
+    def reset(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.files)
+        os.makedirs(self.out)
+
+    def go(self, *steps, elf=None):
+        r = subprocess.run(["timeout", "60", "qemu-aarch64", self.host, elf or self.kelf, self.files, *steps], capture_output=True)
+        text = r.stdout.decode(errors="replace").splitlines()
+        return text if r.returncode == 0 else [r.returncode, *text]
+
+    def put(self, name, text):
+        p = name if os.path.isabs(name) else os.path.join(self.files, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(text)
+        return p
+
+    def get(self, name):
+        p = os.path.join(self.files, name)
+        return open(p).read() if os.path.exists(p) else None
+
+
+RUN, SAVE, APK, MAKE, BACKUP, RESTORE, INFO, NEWKEY = "act=1", "act=2", "act=1024", "act=4096", "act=8192", "act=16384", "act=32768", "act=65536"
+
+
+def app(tmp):
     src = os.path.join(os.path.dirname(STD), "src/main.kr")
     if not shutil.which("qemu-aarch64") or not os.path.exists(src):
-        print("SKIPPED: the key file rows need qemu-aarch64 and the KernRift source beside std/")
+        skip("the project, export and key checks need qemu-aarch64 and the KernRift source beside std/")
         return
-    host, kelf = os.path.join(tmp, "khost"), os.path.join(tmp, "krc.elf")
-    build("key_host.kr", "arm64", host)
+    kelf = os.path.join(tmp, "krc.elf")
     krc("--arch=arm64", "--target=android", src, "-o", kelf)
-    app = os.path.join(tmp, "app")
-    files, nb = os.path.join(app, "files"), os.path.join(app, "no_backup")
-    os.makedirs(files)
-    key, new = os.path.join(nb, "apk-signing.key"), os.path.join(nb, "apk-signing.new")
+    a = App(tmp, kelf)
+    build("app_host.kr", "arm64", a.host)
+    project(a)
+    jobs(a)
+    key_store(tmp, a)
 
-    def go(*steps, elf=kelf):
-        r = subprocess.run(["qemu-aarch64", host, elf, files, *steps], capture_output=True, timeout=120)
-        return r.stdout.decode().splitlines() if r.returncode == 0 else [r.returncode]
+
+def project(a):
+    """Opening, saving and naming files: nothing may overwrite what is on the disk unasked."""
+    r = a.go("start", "tabs", "status")
+    tpl = {n: a.get(n) for n in ("main.kr", "math_utils.kr", "apk_wrapper.kr")}
+    check("project: an empty folder gets the template", ([len(v or "") > 100 for v in tpl.values()], len(r)), ([True] * 3, 4))
+    a.put("main.kr", "// mine\nfn main() { }\n")
+    os.remove(os.path.join(a.files, "math_utils.kr"))
+    r = a.go("start", "tabs", SAVE, "files")
+    check("project: a restart opens main.kr and changes nothing", (r, a.get("main.kr"), a.get("apk_wrapper.kr") == tpl["apk_wrapper.kr"]),
+          ([">main.kr 22 0", *r[1:]], "// mine\nfn main() { }\n", True))
+    check("project: the listing, in any order", sorted(r[1:]), ["apk_wrapper.kr", "main.kr"])
+
+    new = a.put(os.path.join(a.dir, "new"), "// edited\n")
+    check("project: an edit is saved", (a.go("start", f"tab=main.kr={new}", SAVE, "tabs", "status"), a.get("main.kr")),
+          ([">main.kr 10 0", "SAVED ALL OPEN TABS"], "// edited\n"))
+    check("project: no temporary file stays", sorted(os.listdir(a.files)), ["apk_wrapper.kr", "main.kr"])
+    big = a.put(os.path.join(a.dir, "big"), "// longer than it was\n" * 100)
+    r = a.go("start", f"tab=main.kr={big}", "full", SAVE, "tabs", "status", RUN, "con", "state", "do")
+    check("project: a full disk leaves the old file, the tab stays unsaved, and nothing is compiled",
+          (r, a.get("main.kr"), sorted(os.listdir(a.files))),
+          ([">main.kr 2200 1", "COULD NOT SAVE main.kr", "error: COULD NOT SAVE main.kr (is the disk full?); nothing was started",
+            "run 3 exit 1", "job 0 busy 0"], "// edited\n", ["apk_wrapper.kr", "main.kr"]))
+
+    # a file that changed on the disk: only tabs with edits are written
+    a.put("lib.kr", "// lib\n")
+    r = a.go("start", "open=lib.kr", f"tab=main.kr={new}", "open=main.kr", "tabs", "open=lib.kr", SAVE)
+    check("project: opening a file that has unsaved edits keeps them", r, [">main.kr 10 1", "lib.kr 7 0"][:2])
+    r = a.go("start", "tpl=0", "tpl=0", "tabs", "status")
+    check("project: a template does not touch files that exist", (r[0], r[-1], a.get("main.kr")),
+          (">main.kr 10 0", "main.kr EXISTS ALREADY: NOT CHANGED", "// edited\n"))
+    one = a.go("start", "tpl=1", "tabs")
+    check("project: the same template twice is the same tab", (a.go("start", "tpl=1", "tpl=1", "tabs"), "primes.kr" in one[1]), (one, True))
+    r = a.go("start", "new=lib.kr", "tabs")
+    check("project: NEW with the name of a file opens it", (r, a.get("lib.kr")), (["main.kr 10 0", ">lib.kr 7 0"], "// lib\n"))
+    r = a.go("start", "rename=lib.kr", "tabs", "status")
+    check("project: a rename does not replace a file", (r, a.get("lib.kr")), ([">main.kr 10 0", "THERE IS A FILE OF THAT NAME ALREADY"], "// lib\n"))
+    r = a.go("start", "open=lib.kr", "rename=sub.kr", "tabs")
+    check("project: a rename", (r, a.get("lib.kr"), a.get("sub.kr")), (["main.kr 10 0", ">sub.kr 7 0"], None, "// lib\n"))
+    check("project: delete", ("sub.kr" in a.go("start", "files"), a.go("start", "del=sub.kr", "files").count("sub.kr"), a.get("sub.kr")), (True, 0, None))
+
+    a.put("huge.kr", "/" * 524287)
+    r = a.go("start", "open=huge.kr", "tabs", "status", SAVE)
+    check("project: a file that is too large is not opened", (r, len(a.get("huge.kr"))), ([">main.kr 10 0", "TOO LARGE (512 KIB IS THE MOST): huge.kr"], 524287))
+    a.put("main.kr", "/" * 524287)
+    r = a.go("start", "tabs", "status", SAVE)
+    check("project: nor is it replaced at the start", (r, len(a.get("main.kr"))), ([">new_1.kr 0 0", "TOO LARGE (512 KIB IS THE MOST): main.kr"], 524287))
+    a.put("main.kr", "// edited\n")
+
+    # another folder
+    other = os.path.join(a.dir, "other")
+    a.put(other + "/src/main.kr", "// other\n")
+    a.put(other + "/a.kr", "// a\n")
+    r = a.go("start", f"tab=main.kr={big}", "dir=" + other, "tabs", SAVE)
+    check("project: OPEN DIR saves here, then shows that folder", (r, len(a.get("main.kr")), open(other + "/src/main.kr").read(), os.path.exists(other + "/main.kr")),
+          ([">src/main.kr 9 0"], 2200, "// other\n", False))
+    long = os.path.join(a.dir, "d" * 250)
+    check("project: a folder whose name is cut short is not written to", (a.go("start", "dir=" + long, "tabs")[-1][:1], os.path.exists(long)), (">", False))
+    # undo after a tab was closed must not put one file's text into another
+    r = a.go("start", "type=a b", "undo", "tabs", "type=a b", "new=z.kr", "close=main.kr", "undo", "tabs")
+    size = len(a.get("main.kr"))
+    check("project: undo, and none after a tab was closed", (r[0], [x.split()[:2] for x in r[1:]]), (f">main.kr {size - 3} 1", [[">z.kr", "20"]]))
+    r = a.go("start", "type=a b", "dir=" + other, "undo", "tabs")
+    check("project: nor after another folder was opened", r, [">src/main.kr 9 0"])
+    a.put("main.kr", "// edited\n")
+    check("project: a saved file is on the disk", a.go("start", "syncs", "type=ab", SAVE, "syncs"), ["syncs 0", "syncs 1"])
+    a.reset()
+
+
+def manifest(apk):
+    """The strings of a binary AndroidManifest.xml."""
+    x = zipfile.ZipFile(apk).read("AndroidManifest.xml")
+    count, _, _, start, _ = struct.unpack_from("<IIIII", x, 16)
+    out = []
+    for o in struct.unpack_from(f"<{count}I", x, 36):
+        n, = struct.unpack_from("<H", x, 8 + start + o)
+        out.append(x[10 + start + o:10 + start + o + 2 * n].decode("utf-16-le"))
+    return out
+
+
+def jobs(a):
+    """RUN and APK, from the tabs to the exported file."""
+    a.go("start")
+    prog = lambda t: a.put(os.path.join(a.dir, "prog"), t)
+    p = prog('import "math_utils.kr"\nfn main() -> u64 { println(sum_squares(3)); return 7 }\n')
+    r = a.go("start", f"tab=main.kr={p}", RUN, "do", "con", "state", "do")
+    check("run: an edit that was not saved, with an import", r, ["job 1 busy 0", "14", "run 4 exit 7", "job 0 busy 0"])
+    r = a.go("start", "tpl=1", f"tab=main.kr={p}", RUN, "close=main.kr", "do", "con")
+    check("run: what was asked for, also when the tabs change meanwhile", r, ["job 1 busy 0", "14"])
+    r = a.go("start", f"tab=main.kr={prog('fn main() { nope() }')}", RUN, "do", "state", "con")
+    check("run: a compile error", (r[1], "undefined function" in "".join(r)), ("run 3 exit 1", True))
+    check("run: only one job at a time", a.go("start", "busy=1", RUN, "busy=0", "do"), ["job 0 busy 0"])
+    check("run: make", a.go("start", MAKE, "status"), ["THERE IS NO MAKE ON ANDROID"])
+    r = a.go("start", RUN, "do", "state", elf=prog("not an ELF file" * 10))
+    check("run: krc does not start", r[1], "run 3 exit 126")
+    check("run: no krc", a.go("start", RUN, "con", "state", elf=prog("x")), ["error: bundled krc_arm64.elf asset not loaded", "run 3 exit 1"])
+
+    cli = 'import "math_utils.kr"\nfn main() -> u64 { u64 app_name = "Καφές 2"; println(sum_squares(3)); return 0 }\n'
+    r = a.go("start", f"tab=main.kr={prog(cli)}", APK, "do", "state", "con", "key")
+    out = os.listdir(a.out)
+    check("export: built, and the first key is announced", (r[:3], "BACK IT UP NOW: FILES > SIGNING KEY." in r, len(out)),
+          (["job 2 busy 0", "run 2 exit 0", "SIGNED ANDROID APK BUILT ON DEVICE!"], True, 1))
+    check("export: the file's name", out, ["2" + fnv("Καφές 2".encode()) + ".apk"])
+    key = os.path.join(a.nb, "apk-signing.key")
+    fp = subprocess.run([KRC, "--apk-key-info=" + key], capture_output=True, text=True).stdout.strip()
+    check("export: the panel knows the new key", r[-1], fp)
+    if out:
+        apk = os.path.join(a.out, out[0])
+        cert = signer(apk)
+        check("export: the APK holds that certificate", hashlib.sha256(cert).hexdigest(), fp)
+        m = manifest(apk)
+        so = zipfile.ZipFile(apk).read("lib/arm64-v8a/libmain.so")
+        check("export: name and package", (m[23], m[18]), ("Καφές 2", "org.heniokhos.a2" + fnv("Καφές 2".encode())))
+        check("export: the wrapper is in it", b"ANativeActivity_onCreate" in so and "Καφές 2".encode() in so)
+        check("export: v1 and v2 signatures", "META-INF/CERT.EC" in zipfile.ZipFile(apk).namelist() and b"APK Sig Block 42" in open(apk, "rb").read())
+    check("export: the generated file is no project file", ("_kyrbis_apk_entry.kr" in a.go("start", "files"), a.get("main.kr")), (False, cli))
+    before = open(key).read()
+    r = a.go("start", APK, "do", "state", "con")
+    check("export: the same key again, without the announcement", (r[1], "BACK IT UP" in "".join(r), open(key).read()), ("run 2 exit 0", False, before))
+    r = a.go("start", "noexport", APK, "do", "state", "con")
+    check("export: cannot be copied to Downloads", (r[1], r[2][:25]), ("run 3 exit 1", "error: the APK was built,"))
+    r = a.go("start", "tpl=3", APK, "do", "state")
+    native = [n for n in os.listdir(a.out) if n not in out]
+    check("export: a NativeActivity is exported without the wrapper", (r[1], len(native), a.get("_kyrbis_apk_entry.kr") is not None), ("run 2 exit 0", 1, True))
+    for what, text, msg in (("no main", "fn x() { }\n", "has no `fn main()`"), ("parameters", "fn main(u64 a) { }\n", "takes parameters")):
+        r = a.go("start", f"tab=main.kr={prog(text)}", APK, "do", "state", "con")
+        check(f"export: {what}", (r[1], msg in r[2]), ("run 3 exit 1", True))
+    a.put("main.kr", cli)
+    if os.getuid() != 0:
+        os.chmod(key, 0)
+        r = a.go("start", APK, "do", "state", "con")
+        check("export: a key that cannot be read is not replaced", (r[1], "cannot be read" in r[2], os.listdir(a.nb)), ("run 3 exit 1", True, ["apk-signing.key"]))
+        os.chmod(key, 0o600)
+    check("export: the key is as it was", open(key).read(), before)
+    os.remove(os.path.join(a.files, "apk_wrapper.kr"))
+    r = a.go("start", APK, "do", "con")
+    check("export: no wrapper file", "cannot read apk_wrapper.kr" in r[1], True)
+    a.reset()
+
+
+def signer(apk):
+    b = open(apk, "rb").read()
+    cd, = struct.unpack_from("<I", b, b.rfind(b"PK\5\6") + 16)
+    size, = struct.unpack_from("<Q", b, cd - 24)
+    v = b[cd - size - 8 + 20:]
+    lp = lambda b, o=0: (b[o + 4:o + 4 + struct.unpack_from("<I", b, o)[0]], o + 4 + struct.unpack_from("<I", b, o)[0])
+    sd = lp(lp(lp(v)[0])[0])[0]
+    return lp(lp(sd, lp(sd)[1])[0])[0]
+
+
+def key_store(tmp, a):
+    """Making, checking, replacing and copying the key."""
+    key, new, nb, go = os.path.join(a.nb, "apk-signing.key"), os.path.join(a.nb, "apk-signing.new"), a.nb, a.go
+    clip = lambda text: open(os.path.join(a.dir, "clip"), "w").write(text)
 
     def info(path):                            # what the krc of this machine says about the key
         r = subprocess.run([KRC, "--apk-key-info=" + path], capture_output=True, timeout=60)
         return r.stdout.decode().strip()
 
-    def clip(text):
-        open(os.path.join(files, "clip"), "w").write(text)
-
-    check("key store: no key", go("x", "b"), ["exists 0", "none"])
-    fp = go("m")
+    check("key: none yet", go(INFO, "key", BACKUP, "status", "do"), ["key 1 exists 0", "", "THE KEY COULD NOT BE COPIED", "job 0 busy 0"])
+    fp = go("make")
     first = open(key).read()
-    check("key store: made", (fp, len(first), os.listdir(nb)), ([info(key)], 65, ["apk-signing.key"]))
-    check("key store: only for the user", (os.stat(key).st_mode & 0o777, os.stat(nb).st_mode & 0o777), (0o600, 0o700))
-    check("key store: used again", go("x", "i", "b"), ["exists 1", "state 2", *fp, first.strip()])
+    check("key: made", (fp, len(first), os.listdir(nb)), ([info(key)], 65, ["apk-signing.key"]))
+    check("key: only for the user", (os.stat(key).st_mode & 0o777, os.stat(nb).st_mode & 0o777), (0o600, 0o700))
+    check("key: looked at", go(INFO, "do", "key"), ["job 3 busy 0", "key 2 exists 1", *fp])
+    check("key: looked at once", go(INFO, "do", INFO, "do"), ["job 3 busy 0", "job 0 busy 0"])
+    check("key: copied, and marked as a secret", go(BACKUP, "status"), ["copied, secret 1", first.strip(), "KEY COPIED: PASTE IT INTO A SAFE PLACE NOW"])
+    check("key: while a program runs", go("busy=1", INFO, "key", RESTORE, "status", NEWKEY, "status", "busy=0", "do", "panel=1", "act=0", "do", "key"),
+          ["key 4 exists 1", "", *["BUSY: TRY AGAIN WHEN THE PROGRAM HAS ENDED"] * 2, "job 0 busy 0", "job 3 busy 0", "key 2 exists 1", *fp])
+    r = go("make")
+    check("key: one that exists is never made again", (r, open(key).read(), os.listdir(nb)),
+          (["error: there is a signing key already; it was not replaced", ""], first, ["apk-signing.key"]))
+    os.remove(key)
+    r = go("intruder", "make")
+    check("key: nor one that appeared while krc was making it", (r[0][:37], open(key).read(), os.listdir(nb)),
+          ("error: there is a signing key already", "precious", ["apk-signing.key"]))
+    open(key, "w").write(first)
 
     other = "%064X" % 0x1234567890ABCDEF
     for what, bad in (("zero", "0" * 64), ("too large", "f" * 64)):
         clip(bad)
-        r = go("i", "t", "i")
-        check(f"key store: {what} refused, fingerprint kept", (r[2], r[3][:37], r[-1]),
-              ("run state 3", "error: this is not a usable signing k", *fp))
-        check(f"key store: {what}: the old key is untouched", (open(key).read(), os.listdir(nb)), (first, ["apk-signing.key"]))
+        r = go(INFO, "do", RESTORE, "do", "state", "con", "key")
+        check(f"key: {what} refused, fingerprint kept", (r[1:3], r[3][:37], r[-1]),
+              (["job 4 busy 0", "run 3 exit 0"], "error: this is not a usable signing k", *fp))
+        check(f"key: {what}: the old key is untouched", (open(key).read(), os.listdir(nb)), (first, ["apk-signing.key"]))
+    for what, text in (("no key", "hello"), ("half a key", other[:40])):
+        clip(text)
+        check(f"key: {what} on the clipboard", (go(RESTORE, "status", "do"), open(key).read()),
+              (["NO KEY ON THE CLIPBOARD (64 HEX CHARACTERS)", "job 0 busy 0"], first))
     clip(other)
-    r = go("t", "i", "b")
+    r = go(RESTORE, "do", "state", "con", INFO, "do", "key")
     ofp = info(key)
-    check("key store: restored", (r[:4], r[-1], open(key).read(), os.listdir(nb)),
-          (["run state 2", "SIGNING KEY RESTORED", "Certificate SHA-256:", ofp], other, other + "\n", ["apk-signing.key"]))
-    check("key store: another key, another identity", ofp != fp[0] and len(ofp) == 64, True)
+    check("key: restored", (r[:5], r[-1], open(key).read(), os.listdir(nb)),
+          (["job 4 busy 0", "run 2 exit 0", "SIGNING KEY RESTORED", "Certificate SHA-256:", ofp], ofp, other + "\n", ["apk-signing.key"]))
+    check("key: another key, another identity", ofp != fp[0] and len(ofp) == 64, True)
+    check("key: on the disk, and so is its name", go("syncs", RESTORE, "syncs", "do", "syncs"), ["syncs 0", "syncs 1", "job 4 busy 0", "syncs 1"])
+    check("key: nothing comes between the new key and the check", (go(RESTORE, RUN, "do", "do"), go(INFO, RUN, "do", "do"), go(NEWKEY, RUN, "do", "do")),
+          (["job 4 busy 0", "job 0 busy 0"], ["job 3 busy 0", "job 0 busy 0"], ["job 5 busy 0", "job 0 busy 0"]))
+    check("key: staged for the user only", (go(RESTORE), os.stat(new).st_mode & 0o777), ([], 0o600))
 
     open(new, "w").write("left from a crash")
     os.remove(key)
-    check("key store: a half-written file from a crash does no harm", (go("x", "m")[0], os.listdir(nb)), ("exists 0", ["apk-signing.key"]))
+    check("key: a half-written file from a crash does no harm", (len(go("make")[0]), os.listdir(nb)), (64, ["apk-signing.key"]))
     saved = open(key).read()
     open(key, "w").write(saved[:40])
-    check("key store: a damaged key is not used", go("i", "b"), ["state 3", "", "none"])
+    r = go(INFO, "do", "key", BACKUP, "status")
+    check("key: a damaged key is not used", r, ["job 3 busy 0", "key 3 exists 1", "", "THE KEY COULD NOT BE COPIED"])
+    r = go(NEWKEY, "do", "state", "con", "key")
+    made = open(key).read()
+    check("key: a new one after damage, and the damaged file is kept", (r[:4], r[-1], open(os.path.join(nb, "apk-signing.bad01")).read(), sorted(os.listdir(nb))),
+          (["job 5 busy 0", "run 2 exit 0", "NEW SIGNING KEY MADE", "Certificate SHA-256:"], info(key), saved[:40], ["apk-signing.bad01", "apk-signing.key"]))
+    r = go(NEWKEY, "do", "con")
+    check("key: a good key is not replaced by NEW KEY", (r[1], open(key).read()), ("The signing key is in order; it was not replaced.", made))
+    open(key, "w").write("")
+    check("key: an empty file too, under the next name", (go(NEWKEY, "do")[0], sorted(os.listdir(nb))),
+          ("job 5 busy 0", ["apk-signing.bad01", "apk-signing.bad02", "apk-signing.key"]))
+    for n in ("1", "2"): os.remove(os.path.join(nb, "apk-signing.bad0" + n))
     open(key, "w").write(saved)
     if os.getuid() != 0:
         os.chmod(key, 0)
-        check("key store: an unreadable key is not a missing one", go("x"), ["exists 2"])
+        check("key: one that cannot be read is not a missing one", go(INFO, "key")[0], "key 3 exists 2")
         os.chmod(key, 0o600)
+        clip(other)
         os.chmod(nb, 0o500)
-        check("key store: folder not writable", (go("t"), open(key).read()), (["not staged"], saved))
+        check("key: folder not writable", (go(RESTORE, "status", "do"), open(key).read()), (["THE KEY COULD NOT BE SAVED", "job 0 busy 0"], saved))
         os.chmod(nb, 0o700)
+    check("key: full disk", (go("full", RESTORE, "status", "do"), open(key).read(), os.listdir(nb)),
+          (["THE KEY COULD NOT BE SAVED", "job 0 busy 0"], saved, ["apk-signing.key"]))
     broken = os.path.join(tmp, "broken.elf")
-    open(broken, "wb").write(open(kelf, "rb").read()[:5000])
+    open(broken, "wb").write(open(a.kelf, "rb").read()[:5000])
+    r = go(INFO, "do", "key", NEWKEY, "do", "con", elf=broken)
+    check("key: krc does not start: a good key is not called damaged, nor put aside", (r[1], r[-1], open(key).read(), os.listdir(nb)),
+          ("key 5 exists 1", "error: the signing key could not be checked; nothing was changed", saved, ["apk-signing.key"]))
     os.remove(key)
-    r = go("m", "x", elf=broken)
-    check("key store: krc does not start", (r[0][:36], r[-1], os.listdir(nb)), ("error: this program was not started:", "exists 0", []))
+    r = go("make", "key", elf=broken)
+    check("key: krc does not start", (r[0][:36], r[-2], os.listdir(nb)), ("error: this program was not started:", "key 0 exists 0", []))
+
+
+def threads(tmp):
+    """The render thread scans on every frame while the compile thread scans too."""
+    text = open(os.path.join(ROOT, "src/kr_scan.kr")).read()
+    for n in ("kr_count_fn", "kr_rename_main"): text = text.replace(f"fn {n}(", f"@export\nfn {n}(", 1)
+    src, so = os.path.join(tmp, "scan.kr"), os.path.join(tmp, "scan.so")
+    open(src, "w").write(text)
+    krc("--emit=so", "--arch=x86_64", "--target=linux", src, "-o", so)
+    lib = ctypes.CDLL(so)
+    for f in (lib.kr_count_fn, lib.kr_rename_main): f.restype = ctypes.c_uint64
+    prog = b'// x\nfn helper() { f"{main()}" }\nfn main() { helper() }\n' * 1 + b"fn f() { { } }\n" * 400
+    want = ctypes.create_string_buffer(len(prog) * 3 + 64)
+    n = ctypes.c_uint64()
+    lib.kr_rename_main(prog, ctypes.c_uint64(len(prog)), want, ctypes.byref(n))
+    want, stop, bad = want.raw[:n.value], threading.Event(), []
+
+    def other():
+        while not stop.is_set():
+            if lib.kr_count_fn(prog, ctypes.c_uint64(len(prog)), b"main", ctypes.c_uint64(4)) != 1: bad.append("count")
+
+    t = threading.Thread(target=other)
+    t.start()
+    for _ in range(3000):
+        out, n = ctypes.create_string_buffer(len(prog) * 3 + 64), ctypes.c_uint64()
+        rc = lib.kr_rename_main(prog, ctypes.c_uint64(len(prog)), out, ctypes.byref(n))
+        if rc != 0 or out.raw[:n.value] != want: bad.append(rc)
+    stop.set()
+    t.join()
+    check("scan: two threads at once", (bad[:5], b"_user_main" in want), ([], True))
+
+
+# The places of JNI's functions in its table, from the JNI specification
+JNI = dict(fn_find_cls=6, fn_exc_clear=17, fn_new_gref=21, fn_new_obj_a=30, fn_get_cls=31, fn_get_mid=33, fn_call_obj_a=36,
+           fn_call_boo_a=39, fn_call_int_a=51, fn_call_voi_a=63, fn_get_smid=113, fn_call_so_a=116, fn_call_sv_a=143,
+           fn_new_str=167, fn_get_utf=169, fn_rel_utf=170, fn_new_barr=176, fn_set_breg=208, fn_exc_check=228)
+
+
+def jni():
+    for name in ("main_ide_apk.kr", "jni_keyboard.kr"):
+        text = open(os.path.join(ROOT, "src", name)).read()
+        rows = re.findall(r"u64 (\w+)\s*= load64\(t \+ (\d+) \* 8\)", text)
+        check(f"jni: {name}: every function at its place", [r for r in rows if JNI.get(r[0]) != int(r[1])], [])
+        check(f"jni: {name}: nothing else reads the table", (len(rows) > 5, len(re.findall(r"load64\(t \+", text)) - len(rows)), (True, 0))
+        check(f"jni: {name}: the VM's table", set(re.findall(r"load64\((?:vt|vm_tbl) \+ (\d+) \* 8\)", text)), {"4", "5"})
 
 
 def fork_build(tmp):

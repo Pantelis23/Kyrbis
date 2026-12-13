@@ -58,12 +58,13 @@ fn pie_page_size() -> u64 {
 // The child starts the program by jumping to it, without execve, so it must drop by hand what execve would have
 // dropped: the signal handlers and blocked signals of the Android runtime, and every descriptor but 0, 1 and 2.
 fn pie_drop_inherited() {
+    // The raw calls: the runtime puts its own signal() and sigaction() before libc's, and for the signals it has
+    // claimed (SIGSEGV, ...) they change nothing.
+    u64[4] none                                            // the kernel's sigaction: SIG_DFL, no flags, empty mask
+    none[0] = 0; none[1] = 0; none[2] = 0; none[3] = 0
     u64 sig = 1
-    while sig < 32 { signal(sig, 0); sig = sig + 1 }       // SIG_DFL; 9 and 19 cannot be changed
-    u64[16] none
-    u64 i = 0
-    while i < 16 { none[i] = 0; i = i + 1 }
-    sigprocmask(2, none, 0)                                // SIG_SETMASK
+    while sig <= 64 { syscall_raw(134, sig, none, 0, 8, 0, 0); sig = sig + 1 }   // 9 and 19 cannot be changed
+    syscall_raw(135, 2, none, 0, 8, 0, 0)                  // rt_sigprocmask, SIG_SETMASK
     // The raw close: bionic's own close() aborts on a descriptor that belongs to a runtime object
     u64 fd = 3
     while fd < 32768 { syscall_raw(57, fd, 0, 0, 0, 0, 0); fd = fd + 1 }

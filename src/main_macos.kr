@@ -80,40 +80,61 @@ fn mac_scan_project() {
     closedir(dp)
 }
 
-fn mac_save_all_tabs() {
-    mkdir(g_mac_proj_dir, 0x1ED)
+// 1 = the whole file is written. It is written in place, so its permissions and links stay as they are.
+fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
     u8[512] path
-    u64 i = 0
-    while i < ide_tab_count() {
-        mac_join_path(path, g_mac_proj_dir, tab_fname(i))
-        // Darwin O_WRONLY|O_CREAT|O_TRUNC = 0x0601
-        i64 fd = open(path, 0x0601, 0x1A4)
-        if fd >= 0 {
-            write(fd, tab_buf(i), tab_len(i))
-            close(fd)
-            tab_set_dirty(i, 0)
-        }
-        i = i + 1
+    mac_join_path(path, g_mac_proj_dir, name)
+    // Darwin O_WRONLY|O_CREAT|O_TRUNC = 0x0601
+    i64 fd = open(path, 0x0601, 0x1A4)
+    if fd < 0 { return 0 }
+    u64 done = 0
+    while done < len {
+        i64 n = write(fd, buf + done, len - done)
+        if n <= 0 { break }
+        done = done + n
     }
-    ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150)
+    if close(fd) != 0 { return 0 }
+    if done == len { return 1 }
+    return 0
+}
+
+fn mac_save_all_tabs() -> u64 {
+    mkdir(g_mac_proj_dir, 0x1ED)
+    u64 failed = ide_save_tabs()
     mac_scan_project()
+    return failed
 }
 
 fn mac_open_disk_file(u64 fname) {
+    if ide_tab_keep(fname) != 0 { return }
     u8[512] path
     mac_join_path(path, g_mac_proj_dir, fname)
+    u64 why = "COULD NOT OPEN "
     i64 fd = open(path, 0, 0)
-    if fd < 0 { return }
-    u64 tmp = alloc(524288)
-    if tmp != 0 {
-        i64 n = read(fd, tmp, 524287)
-        if n >= 0 {
-            store8(tmp + n, 0)
-            ide_tab_load_bytes(fname, tmp, n)
+    if fd >= 0 {
+        u64 tmp = alloc(524288)
+        u64 got = 0
+        i64 n = 1
+        while n > 0 && got < 524287 {
+            n = read(fd, tmp + got, 524287 - got)
+            if n > 0 { got = got + n }
         }
+        // Half a file in a tab would be saved over the whole one
+        if n == 0 { ide_tab_load_bytes(fname, tmp, got); why = 0 }
+        else if n > 0 { why = "TOO LARGE (512 KIB IS THE MOST): " }
         dealloc(tmp)
+        close(fd)
     }
-    close(fd)
+    if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
+}
+
+// The workspace folder's main file; the template is written there only when the folder has no files.
+fn mac_open_workspace() {
+    mac_scan_project()
+    u64 pick = ide_project_pick()
+    if pick == 0 { mac_save_all_tabs(); return }
+    mac_open_disk_file(pick)
+    ide_project_opened()
 }
 
 // ---- macOS NSPasteboard Clipboard ----
@@ -171,7 +192,8 @@ fn mac_compile_and_run() {
     g_run_busy = 1
     g_run_state = 1
     g_con_scroll = 0
-    mac_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    mac_scan_project()
     u64 entry = ide_pick_entry_tab()
     u8[512] cmd
     u64 p = ic_strcpy(cmd, "krc --arch=arm64 --target=macos ", 400)
@@ -212,7 +234,8 @@ fn mac_run_make() {
     g_run_busy = 1
     g_run_state = 1
     g_con_scroll = 0
-    mac_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    mac_scan_project()
     u8[512] cmd
     u64 p = ic_strcpy(cmd, "/usr/bin/make -C ", 400)
     p = ic_strcat(cmd, p, g_mac_proj_dir, 490)
@@ -347,7 +370,7 @@ fn main() -> i64 {
     mkdir(g_mac_proj_dir, 0x1ED)
 
     ide_core_init(0)
-    mac_scan_project()
+    mac_open_workspace()
 
     // 2. Initialize NSApplication
     u64 app = call_ptr(p_objc_msgSend, mac_cls("NSApplication"), mac_sel("sharedApplication"))

@@ -30,7 +30,7 @@ No Electron, no Qt, no GTK, no `libX11`, no MSVC/MinGW, no Gradle, no Java, no A
 
 Android installs an update only when it is signed with the same key as the app on the phone. The apps you export are signed with your own key:
 
-- **On Android** Kyrbis makes it with your first APK and keeps it in its private storage, outside Android's cloud backup. **FILES > SIGNING KEY** shows the fingerprint; **BACK UP** copies the key to the clipboard and **RESTORE** takes one from there. Uninstalling Kyrbis or clearing its data deletes the key, so back it up.
+- **On Android** Kyrbis makes it with your first APK and keeps it in its private storage, outside Android's cloud backup. **FILES > SIGNING KEY** shows the fingerprint; **BACK UP** copies the key to the clipboard and **RESTORE** takes one from there. Uninstalling Kyrbis or clearing its data deletes the key, so back it up. If the file is damaged and you have no copy, **NEW KEY** makes another one and keeps the damaged file.
 - **On Linux and Windows** `krc` makes it and says where it is (`~/.config/kernrift/apk-signing.key`, `%APPDATA%\KernRift\apk-signing.key`). The file holds the same 64 characters that BACK UP and RESTORE use, so one key can serve all your machines.
 
 A program that you run in Kyrbis has Kyrbis's own permissions: it can read your projects **and your signing key**. Run only code you trust.

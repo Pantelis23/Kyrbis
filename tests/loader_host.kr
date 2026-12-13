@@ -1,6 +1,8 @@
 // tests/loader_host.kr -- src/pie_exec.kr as an ARM64 Linux program, for run_checks.py:
 //   loader_host <program.elf>      runs it, prints what it printed, exits with its exit code
 //   loader_host <program.elf> -i   the same through the interactive runner, which is sent the line "abc"
+//   loader_host <program.elf> -f   the same, with more input than a pipe holds, and then STOP
+// Before that it ignores and blocks signals, as the Android runtime does.
 // The libc functions it uses on Android are plain system calls here.
 import "../src/elf_check.kr"
 import "../src/pie_exec.kr"
@@ -20,7 +22,15 @@ fn kill(i32 pid, i32 sig) -> i32 { return sc(129, pid, sig, 0, 0, 0, 0) }
 fn alarm(u64 s) -> u64 { return 0 }
 // The interactive loop sleeps while the program is quiet: the moment to play a user typing one line
 static u64 typed = 0
+static u64 flood = 0
 fn usleep(u64 us) -> i64 {
+    if flood != 0 && g_term_active != 0 {
+        // Lines that nobody reads: 400 * 500 bytes are more than a pipe holds. Then the user presses STOP.
+        flood = flood + 1
+        if g_term_tx_len == 0 { memset(g_term_tx_buf, 120, 500); g_term_tx_len = 500 }
+        if flood > 400 { g_term_stop_req = 1 }
+        return 0
+    }
     if typed == 0 && g_term_active != 0 {
         typed = 1
         memcpy(g_term_tx_buf, "abc\n", 4)
@@ -30,8 +40,6 @@ fn usleep(u64 us) -> i64 {
     ts[0] = 0; ts[1] = us * 1000
     return sc(101, ts, 0, 0, 0, 0, 0)
 }
-fn signal(i64 sig, u64 h) -> u64 { return 0 }
-fn sigprocmask(i64 how, u64 set, u64 old) -> i64 { return sc(135, how, set, old, 8, 0, 0) }
 fn getauxval(u64 key) -> u64 { return 4096 }
 
 // What ide_core.kr provides
@@ -59,6 +67,12 @@ fn ic_strcat(u64 d, u64 o, u64 s, u64 cap) -> u64 {
 fn ic_strcpy(u64 d, u64 s, u64 cap) -> u64 { return ic_strcat(d, 0, s, cap) }
 
 fn main() -> u64 {
+    u64[4] ign
+    ign[0] = 1; ign[1] = 0; ign[2] = 0; ign[3] = 0
+    u64 sig = 1
+    while sig <= 64 { if sig != 17 { sc(134, sig, ign, 0, 8, 0, 0) } sig = sig + 1 }     // not SIGCHLD: waitpid needs it
+    ign[0] = 0x7FFFFFFF
+    sc(135, 0, ign, 0, 8, 0, 0)
     u64 fd = file_open(sys_arg(1), 0)
     u64 n = file_size(fd)
     u64 b = alloc(n)
@@ -68,6 +82,7 @@ fn main() -> u64 {
     av[0] = "prog"
     u64[1] code
     if sys_argc() > 2 {
+        if load8(sys_arg(2) + 1) == 'f' { flood = 1 }
         g_con_buf = alloc(32768); g_term_in_buf = alloc(512); g_term_tx_buf = alloc(512)
         kr_run_pie_elf_interactive(b, n, 1, av, code)
         if code[0] == 126 { write(1, g_con_buf, g_con_len) }

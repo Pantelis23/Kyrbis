@@ -364,48 +364,59 @@ fn lx_scan_project() {
     lx_scan_dir_rec(g_proj_dir, "", 0)
 }
 
-fn lx_save_all_tabs() {
-    lx_mkdir(g_proj_dir, 0x1ED)
+// 1 = the whole file is written. It is written in place, so its permissions and links stay as they are.
+fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
     u8[512] path
-    u64 i = 0
-    while i < ide_tab_count() {
-        u64 p = ic_strcpy(path, g_proj_dir, 400)
-        p = ic_strcat(path, p, "/", 405)
-        ic_strcat(path, p, tab_fname(i), 500)
-        i64 fd = lx_open(path, 577, 0x1A4) // O_WRONLY|O_CREAT|O_TRUNC
-        if fd >= 0 {
-            lx_write(fd, tab_buf(i), tab_len(i))
-            lx_close(fd)
-            tab_set_dirty(i, 0)
-        }
-        i = i + 1
+    u64 p = ic_strcpy(path, g_proj_dir, 400)
+    p = ic_strcat(path, p, "/", 405)
+    ic_strcat(path, p, name, 500)
+    i64 fd = lx_open(path, 577, 0x1A4) // O_WRONLY|O_CREAT|O_TRUNC
+    if fd < 0 { return 0 }
+    u64 done = 0
+    while done < len {
+        i64 n = lx_write(fd, buf + done, len - done)
+        if n <= 0 { break }
+        done = done + n
     }
-    ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150)
+    lx_close(fd)
+    if done == len { return 1 }
+    return 0
+}
+
+fn lx_save_all_tabs() -> u64 {
+    lx_mkdir(g_proj_dir, 0x1ED)
+    u64 failed = ide_save_tabs()
     lx_scan_project()
+    return failed
 }
 
 fn lx_open_disk_file(u64 fname) {
+    if ide_tab_keep(fname) != 0 { return }
     u8[512] path
     u64 p = ic_strcpy(path, g_proj_dir, 400)
     p = ic_strcat(path, p, "/", 405)
     ic_strcat(path, p, fname, 500)
+    u64 why = "COULD NOT OPEN "
     i64 fd = lx_open(path, 0, 0)
-    if fd < 0 { return }
-    i64 sz = lx_lseek(fd, 0, 2)
-    lx_lseek(fd, 0, 0)
-    if sz >= 0 && sz < 524287 {
-        u64 tmp = alloc(sz + 1)
-        u64 got = 0
-        while got < sz {
-            i64 n = lx_read(fd, tmp + got, sz - got)
-            if n <= 0 { break }
-            got = got + n
+    if fd >= 0 {
+        i64 sz = lx_lseek(fd, 0, 2)
+        lx_lseek(fd, 0, 0)
+        if sz >= 524287 { why = "TOO LARGE (512 KIB IS THE MOST): " }
+        else if sz >= 0 {
+            u64 tmp = alloc(sz + 1)
+            u64 got = 0
+            while got < sz {
+                i64 n = lx_read(fd, tmp + got, sz - got)
+                if n <= 0 { break }
+                got = got + n
+            }
+            // Half a file in a tab would be saved over the whole one
+            if got == sz { ide_tab_load_bytes(fname, tmp, got); why = 0 }
+            dealloc(tmp)
         }
-        store8(tmp + got, 0)
-        ide_tab_load_bytes(fname, tmp, got)
-        dealloc(tmp)
+        lx_close(fd)
     }
-    lx_close(fd)
+    if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
 }
 
 fn lx_rename_file(u64 old_nm, u64 new_nm) {
@@ -488,7 +499,8 @@ fn lx_os_clip_paste() {
 
 fn lx_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
-    lx_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    lx_scan_project()
     u64 atab = ide_tab_active()
     u8[64] app_lbl
     u8[64] apk_slug
@@ -551,7 +563,8 @@ fn lx_compile_and_run() {
     g_run_busy = 1
     g_run_state = 1
     g_con_scroll = 0
-    lx_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    lx_scan_project()
 
     u64 entry = ide_pick_entry_tab()
     u8[512] src_path
@@ -632,7 +645,8 @@ fn lx_run_make() {
     g_run_busy = 1
     g_run_state = 1
     g_con_scroll = 0
-    lx_save_all_tabs()
+    if ide_save_for_run() == 0 { return }
+    lx_scan_project()
     u8[300] krc_arg
     u64 kp = ic_strcpy(krc_arg, "KRC=", 20)
     ic_strcat(krc_arg, kp, g_krc_bin, 295)
@@ -786,30 +800,11 @@ fn lx_open_project_dir(u64 dir) {
     ic_strcpy(g_proj_dir, dir, 250)
     lx_mkdir(g_proj_dir, 0x1ED)
     lx_scan_project()
-    if g_proj_cnt > 0 {
-        // Clear default template tabs and pending save flag so we never pollute an existing repo
-        g_tab_cnt = 0
-        g_tab_cur = 0
-        g_act_flags = 0
-        // Open main.kr if present, else first .kr file, else first project file
-        u64 pick = g_proj_pool
-        u64 has_kr = 0
-        u64 i = 0
-        while i < g_proj_cnt {
-            u64 fnm = g_proj_pool + i * 128
-            if ic_streq(fnm, "main.kr") != 0 || ic_ends_with(fnm, ic_strlen(fnm), "/main.kr") != 0 {
-                pick = fnm; break
-            }
-            if has_kr == 0 && ic_ends_with(fnm, ic_strlen(fnm), ".kr") != 0 {
-                pick = fnm; has_kr = 1
-            }
-            i = i + 1
-        }
-        lx_open_disk_file(pick)
-        lx_refresh_git()
-    } else {
-        lx_save_all_tabs()
-    }
+    u64 pick = ide_project_pick()
+    if pick == 0 { lx_save_all_tabs(); return }
+    lx_open_disk_file(pick)
+    ide_project_opened()
+    lx_refresh_git()
 }
 
 fn main() -> u64 {
@@ -892,7 +887,7 @@ fn main() -> u64 {
         }
         if (act & 32)  != 0 { lx_rename_file(g_req_old_fname, g_req_new_fname); lx_refresh_git() }
         if (act & 64)  != 0 { lx_delete_file(g_req_del_fname); lx_refresh_git() }
-        if (act & 128)  != 0 { lx_open_project_dir(g_req_dir_path) }
+        if (act & 128)  != 0 { if lx_save_all_tabs() == 0 { lx_open_project_dir(g_req_dir_path) } }
         if (act & 256)  != 0 { lx_os_clip_copy() }
         if (act & 512)  != 0 { lx_os_clip_paste() }
         if (act & 1024) != 0 { lx_build_apk() }

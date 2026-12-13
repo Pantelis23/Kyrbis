@@ -20,9 +20,10 @@ import "std/args.kr"
 fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
 fn ide_mem_free(u64 p) { dealloc(p) }
 fn ide_now_ms() -> u64 { return 0 }
+fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 { return 1 }
 
 fn panel_is(u64 what, u64 ui, u64 act) {
-    if g_key_ui != ui || (g_act_flags & 0x7000) != act { println(f"BAD {what}: panel {g_key_ui}, actions {g_act_flags & 0x7000}"); exit(1) }
+    if g_key_ui != ui || (g_act_flags & 0x1F000) != act { println(f"BAD {what}: panel {g_key_ui}, actions {g_act_flags & 0x1F000}"); exit(1) }
     g_act_flags = 0
 }
 fn panel_open() {
@@ -53,28 +54,32 @@ fn panel(u64 w) -> u64 {
     }
     i64 y = ic_key_y() + ic_key_h() - 30
     i64 l = 60
-    i64 r = w - 36 - 70
+    i64 r = w - 36 - 40
+    i64 mid = w / 2                                // in the middle button only where the three fill the panel
+    if w >= 600 { mid = 230 }
     u64 st = 0
-    while st < 4 {
+    while st < 6 {
         g_key_state = st
         if st == 2 { ic_strcpy(g_key_fp, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 65) } else { store8(g_key_fp, 0) }
         u64 k = 0
-        while k < 4 { g_key_ui = k; ide_core_render(fb, w, h); k = k + 1 }
+        while k < 5 { g_key_ui = k; ide_core_render(fb, w, h); k = k + 1 }
         g_key_ui = 0; g_files_ui = 1; ide_core_render(fb, w, h)
 
-        panel_open();                        panel_is("open", 1, 4096)
+        panel_open();                        panel_is("open", 1, 32768)
         ide_core_click(r, y);                panel_is("close", 0, 0)
         panel_open(); g_act_flags = 0
         ide_core_click(l, y)
-        if st == 2 { panel_is("back up", 2, 0); ide_core_click(r, y); panel_is("back", 1, 0)
+        if st == 2 || st > 3 { panel_is("back up", 2, 0); ide_core_click(r, y); panel_is("back", 1, 0)
                      ide_core_click(l, y); ide_core_click(l, y); panel_is("copy", 0, 8192) }
+        else if st == 3 { panel_is("new key", 4, 0); ide_core_click(r, y); panel_is("back", 1, 0)
+                          ide_core_click(l, y); ide_core_click(l, y); panel_is("make it", 0, 65536) }
         else { panel_is("no key to back up", 1, 0) }
         panel_open(); g_act_flags = 0
-        ide_core_click(230, y)
+        ide_core_click(mid, y)
         if st == 0 { panel_is("restore before the key is looked up", 1, 0) }
-        else { panel_is("restore", 3, 0); ide_core_click(230, y); panel_is("between the buttons", 3, 0)
+        else { panel_is("restore", 3, 0); ide_core_click(mid, y); panel_is("between the buttons", 3, 0)
                ide_core_click(r, y); panel_is("back", 1, 0)
-               ide_core_click(230, y); ide_core_click(l, y); panel_is("replace", 0, 16384) }
+               ide_core_click(mid, y); ide_core_click(l, y); panel_is("replace", 0, 16384) }
         panel_open(); g_act_flags = 0
         u64 before = tab_len(g_tab_cur)
         ide_core_key(120, 0)
@@ -82,6 +87,13 @@ fn panel(u64 w) -> u64 {
         ide_core_click(5, y);                panel_is("outside", 0, 0)
         st = st + 1
     }
+    // Wrapped text: every word is drawn, no line is wider than asked
+    u64 t = "Whoever has the key can make updates that replace your apps."
+    i64 whole = kr_fb_measure_text(fd16_blob(), t, 256)
+    if ic_text_wrap(0, 100, whole, t, fd16_blob(), 0) != 126 { println("BAD wrap: one line"); return 1 }
+    if ic_text_wrap(0, 100, whole - 1, t, fd16_blob(), 0) != 152 { println("BAD wrap: two lines"); return 1 }
+    if ic_text_wrap(0, 100, whole / 3, t, fd16_blob(), 0) < 178 { println("BAD wrap: more lines"); return 1 }
+    if ic_text_wrap(0, 100, 5, t, fd16_blob(), 0) < 126 { println("BAD wrap: too narrow"); return 1 }
     println("ok")
     return 0
 }

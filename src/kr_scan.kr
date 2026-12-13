@@ -2,25 +2,30 @@
 //
 // Follows KernRift's own src/lexer.kr: `//` comments (there are no block comments), "..." and '...' literals
 // with backslash escapes, and f"..." strings, whose {expression} parts are code.
+//
+// Two threads scan at the same time on Android, so nothing here is global: each scan has its state in an array of
+// the function that started it, passed along as `ks`.
 
-static u64 ks_buf   = 0
-static u64 ks_len   = 0
-static u64 ks_pos   = 0
-static u64 ks_start = 0   // the last token: its first byte ...
-static u64 ks_tlen  = 0   // ... and its length
-static u64 ks_fs    = 0   // how many f-strings we are inside the {expression} of
-static u64[32] ks_fdepth  // per open f-string: the braces open in its expression
+const u64 KS_BUF   = 0
+const u64 KS_LEN   = 8
+const u64 KS_POS   = 16
+const u64 KS_START = 24   // the last token: its first byte ...
+const u64 KS_TLEN  = 32   // ... and its length
+const u64 KS_FS    = 40   // how many f-strings we are inside the {expression} of
+const u64 KS_FDEPTH = 48  // 32 words, per open f-string: the braces open in its expression
+const u64 KS_WORDS = 38
 
 // Token kinds: 0 = end, 1 = identifier or keyword, 2 = one byte of punctuation, 3 = literal (or a part of one),
 // 4 = one byte of punctuation inside an f-string expression
 
-fn ks_open(u64 buf, u64 len) {
-    ks_buf = buf; ks_len = len; ks_pos = 0; ks_start = 0; ks_tlen = 0; ks_fs = 0
+fn ks_open(u64 ks, u64 buf, u64 len) {
+    store64(ks + KS_BUF, buf); store64(ks + KS_LEN, len); store64(ks + KS_POS, 0)
+    store64(ks + KS_START, 0); store64(ks + KS_TLEN, 0); store64(ks + KS_FS, 0)
 }
 
-fn ks_at(u64 p) -> u64 {
-    if p >= ks_len { return 0 }
-    return load8(ks_buf + p)
+fn ks_at(u64 ks, u64 p) -> u64 {
+    if p >= load64(ks + KS_LEN) { return 0 }
+    return load8(load64(ks + KS_BUF) + p)
 }
 
 fn ks_id0(u64 c) -> u64 {
@@ -33,80 +38,87 @@ fn ks_id(u64 c) -> u64 {
     return 0
 }
 
-// From inside an f-string's text: go on to its closing quote, or to just after a `{` that opens an expression.
-fn ks_fstr_text() {
-    while ks_pos < ks_len {
-        u64 c = ks_at(ks_pos)
-        if c == 92 { ks_pos = ks_pos + 2; continue }
-        if c == 34 { ks_pos = ks_pos + 1; return }
+// From inside an f-string's text at `pos`: the place after its closing quote, or after a `{` that opens an expression.
+fn ks_fstr_text(u64 ks, u64 pos) -> u64 {
+    u64 len = load64(ks + KS_LEN)
+    while pos < len {
+        u64 c = ks_at(ks, pos)
+        if c == 92 { pos = pos + 2; continue }
+        if c == 34 { return pos + 1 }
         if c == 123 {
-            if ks_at(ks_pos + 1) == 123 { ks_pos = ks_pos + 2; continue }
-            ks_pos = ks_pos + 1
-            if ks_fs >= 32 { ks_pos = ks_len; return }
-            ks_fdepth[ks_fs] = 1
-            ks_fs = ks_fs + 1
-            return
+            if ks_at(ks, pos + 1) == 123 { pos = pos + 2; continue }
+            u64 fs = load64(ks + KS_FS)
+            if fs >= 32 { return len }
+            store64(ks + KS_FDEPTH + fs * 8, 1)
+            store64(ks + KS_FS, fs + 1)
+            return pos + 1
         }
-        ks_pos = ks_pos + 1
+        pos = pos + 1
     }
+    return pos
 }
 
-fn ks_next() -> u64 {
-    while ks_pos < ks_len {
-        u64 w = ks_at(ks_pos)
-        if w == 32 || w == 9 || w == 13 || w == 10 { ks_pos = ks_pos + 1; continue }
-        if w == 47 && ks_at(ks_pos + 1) == 47 {
-            while ks_pos < ks_len && ks_at(ks_pos) != 10 { ks_pos = ks_pos + 1 }
+fn ks_next(u64 ks) -> u64 {
+    u64 len = load64(ks + KS_LEN)
+    u64 pos = load64(ks + KS_POS)
+    while pos < len {
+        u64 w = ks_at(ks, pos)
+        if w == 32 || w == 9 || w == 13 || w == 10 { pos = pos + 1; continue }
+        if w == 47 && ks_at(ks, pos + 1) == 47 {
+            while pos < len && ks_at(ks, pos) != 10 { pos = pos + 1 }
             continue
         }
         break
     }
-    ks_start = ks_pos
-    ks_tlen = 0
-    if ks_pos >= ks_len { return 0 }
-    u64 c = ks_at(ks_pos)
+    store64(ks + KS_START, pos)
+    store64(ks + KS_TLEN, 0)
+    store64(ks + KS_POS, pos)
+    if pos >= len { return 0 }
+    u64 start = pos
+    u64 c = ks_at(ks, pos)
     u64 kind = 2
 
-    if c == 102 && ks_at(ks_pos + 1) == 34 {
-        ks_pos = ks_pos + 2
-        ks_fstr_text()
+    if c == 102 && ks_at(ks, pos + 1) == 34 {
+        pos = ks_fstr_text(ks, pos + 2)
         kind = 3
     } else if ks_id(c) != 0 {
         // A number runs to the end of its digits and letters, so the `fn` in 0xfn is never a word
         if ks_id0(c) != 0 { kind = 1 } else { kind = 3 }
-        while ks_pos < ks_len && ks_id(ks_at(ks_pos)) != 0 { ks_pos = ks_pos + 1 }
+        while pos < len && ks_id(ks_at(ks, pos)) != 0 { pos = pos + 1 }
     } else if c == 34 || c == 39 {
-        ks_pos = ks_pos + 1
-        while ks_pos < ks_len && ks_at(ks_pos) != c {
-            if ks_at(ks_pos) == 92 { ks_pos = ks_pos + 2 } else { ks_pos = ks_pos + 1 }
+        pos = pos + 1
+        while pos < len && ks_at(ks, pos) != c {
+            if ks_at(ks, pos) == 92 { pos = pos + 2 } else { pos = pos + 1 }
         }
-        ks_pos = ks_pos + 1
+        pos = pos + 1
         kind = 3
     } else {
-        ks_pos = ks_pos + 1
-        if ks_fs > 0 {
+        pos = pos + 1
+        u64 fs = load64(ks + KS_FS)
+        if fs > 0 {
             kind = 4
-            u64 d = ks_fdepth[ks_fs - 1]
-            if c == 123 { d = d + 1 }
-            if c == 125 { d = d - 1 }
-            ks_fdepth[ks_fs - 1] = d
-            if d == 0 {
-                ks_fs = ks_fs - 1
-                ks_fstr_text()
+            u64 dp = ks + KS_FDEPTH + (fs - 1) * 8
+            if c == 123 { store64(dp, load64(dp) + 1) }
+            if c == 125 { store64(dp, load64(dp) - 1) }
+            if load64(dp) == 0 {
+                store64(ks + KS_FS, fs - 1)
+                pos = ks_fstr_text(ks, pos)
                 kind = 3
             }
         }
     }
-    if ks_pos > ks_len { ks_pos = ks_len }
-    ks_tlen = ks_pos - ks_start
+    if pos > len { pos = len }
+    store64(ks + KS_POS, pos)
+    store64(ks + KS_TLEN, pos - start)
     return kind
 }
 
-fn ks_is(u64 word, u64 n) -> u64 {
-    if ks_tlen != n { return 0 }
+fn ks_is(u64 ks, u64 word, u64 n) -> u64 {
+    if load64(ks + KS_TLEN) != n { return 0 }
+    u64 t = load64(ks + KS_BUF) + load64(ks + KS_START)
     u64 i = 0
     while i < n {
-        if load8(ks_buf + ks_start + i) != load8(word + i) { return 0 }
+        if load8(t + i) != load8(word + i) { return 0 }
         i = i + 1
     }
     return 1
@@ -115,20 +127,21 @@ fn ks_is(u64 word, u64 n) -> u64 {
 // How many times the file defines the top-level function `name`: `fn name (`, with any blanks, line breaks and
 // comments in between.
 fn kr_count_fn(u64 buf, u64 len, u64 name, u64 nlen) -> u64 {
-    ks_open(buf, len)
+    u64[KS_WORDS] ks
+    ks_open(ks, buf, len)
     u64 depth = 0
     u64 st = 0      // 1 after `fn`, 2 after `fn name`
     u64 n = 0
     while 1 == 1 {
-        u64 k = ks_next()
+        u64 k = ks_next(ks)
         if k == 0 { break }
         u64 was = st
         st = 0
         if k == 1 {
-            if was == 1 && ks_is(name, nlen) != 0 { st = 2 }
-            else if depth == 0 && ks_is("fn", 2) != 0 { st = 1 }
+            if was == 1 && ks_is(ks, name, nlen) != 0 { st = 2 }
+            else if depth == 0 && ks_is(ks, "fn", 2) != 0 { st = 1 }
         } else if k == 2 {
-            u64 c = ks_at(ks_start)
+            u64 c = ks_at(ks, load64(ks + KS_START))
             if c == 40 && was == 2 { n = n + 1 }
             if c == 123 { depth = depth + 1 }
             if c == 125 && depth > 0 { depth = depth - 1 }
@@ -144,14 +157,15 @@ fn kr_copy(u64 dst, u64 src, u64 n) {
 
 // 1 when the file has an `import` outside any function.
 fn kr_has_import(u64 buf, u64 len) -> u64 {
-    ks_open(buf, len)
+    u64[KS_WORDS] ks
+    ks_open(ks, buf, len)
     u64 depth = 0
     while 1 == 1 {
-        u64 k = ks_next()
+        u64 k = ks_next(ks)
         if k == 0 { return 0 }
-        if k == 1 && depth == 0 && ks_is("import", 6) != 0 { return 1 }
+        if k == 1 && depth == 0 && ks_is(ks, "import", 6) != 0 { return 1 }
         if k == 2 {
-            u64 c = ks_at(ks_start)
+            u64 c = ks_at(ks, load64(ks + KS_START))
             if c == 123 { depth = depth + 1 }
             if c == 125 && depth > 0 { depth = depth - 1 }
         }
@@ -170,7 +184,8 @@ fn kr_rename_main(u64 buf, u64 len, u64 out, u64 out_len) -> u64 {
     if defs > 1  { return 2 }
     if kr_count_fn(buf, len, "_user_main", 10) != 0 { return 3 }
 
-    ks_open(buf, len)
+    u64[KS_WORDS] ks
+    ks_open(ks, buf, len)
     u64 o = 0
     u64 copied = 0
     u64 pend = 0        // 1 when the last token was the word `main` ...
@@ -181,10 +196,11 @@ fn kr_rename_main(u64 buf, u64 len, u64 out, u64 out_len) -> u64 {
     u64 addr = 0        // 1 after `fn_addr`, 2 after `fn_addr(`
     u64 want_close = 0  // 1 right after the definition's `(`
     while 1 == 1 {
-        u64 k = ks_next()
+        u64 k = ks_next(ks)
         if k == 0 { break }
+        u64 start = load64(ks + KS_START)
         u64 c = 0
-        if k == 2 || k == 4 { c = ks_at(ks_start) }
+        if k == 2 || k == 4 { c = ks_at(ks, start) }
         if want_close != 0 && c != 41 { return 7 }
         want_close = 0
         if pend != 0 && c == 40 {
@@ -195,19 +211,19 @@ fn kr_rename_main(u64 buf, u64 len, u64 out, u64 out_len) -> u64 {
             o = o + 10
             copied = pend_at + 4
         }
-        if addr == 2 && k == 3 && ks_is("\"main\"", 6) != 0 {
-            kr_copy(out + o, buf + copied, ks_start + 1 - copied)
-            o = o + (ks_start + 1 - copied)
+        if addr == 2 && k == 3 && ks_is(ks, "\"main\"", 6) != 0 {
+            kr_copy(out + o, buf + copied, start + 1 - copied)
+            o = o + (start + 1 - copied)
             kr_copy(out + o, "_user_main", 10)
             o = o + 10
-            copied = ks_start + 5
+            copied = start + 5
         }
         if addr == 1 && c == 40 { addr = 2 } else { addr = 0 }
-        if k == 1 && ks_is("fn_addr", 7) != 0 { addr = 1 }
+        if k == 1 && ks_is(ks, "fn_addr", 7) != 0 { addr = 1 }
         pend = 0
-        if k == 1 && prev_dot == 0 && ks_is("main", 4) != 0 { pend = 1; pend_at = ks_start; pend_def = prev_fn }
+        if k == 1 && prev_dot == 0 && ks_is(ks, "main", 4) != 0 { pend = 1; pend_at = start; pend_def = prev_fn }
         prev_fn = 0
-        if k == 1 && ks_is("fn", 2) != 0 { prev_fn = 1 }
+        if k == 1 && ks_is(ks, "fn", 2) != 0 { prev_fn = 1 }
         prev_dot = 0
         if c == 46 { prev_dot = 1 }
     }
