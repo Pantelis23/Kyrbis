@@ -9,6 +9,8 @@
 import "font_data_24.kr"
 import "fb_renderer.kr"
 import "elf_check.kr"
+import "apk_key.kr"
+import "key_store.kr"
 import "pie_exec.kr"
 import "jni_keyboard.kr"
 import "ide_core.kr"
@@ -55,6 +57,8 @@ extern fn closedir(u64 dp) -> i32
 extern fn mkdir(u64 path, u64 mode) -> i32
 extern fn rename(u64 oldp, u64 newp) -> i32
 extern fn unlink(u64 path) -> i32
+extern fn fsync(i64 fd) -> i32
+extern fn __errno() -> u64
 extern fn pipe(u64 fds) -> i32
 extern fn fork() -> i32
 extern fn dup2(i64 oldfd, i64 newfd) -> i64
@@ -101,6 +105,7 @@ static u64 g_krc_buf   = 0
 static u64 g_krc_len   = 0
 static u64 g_run_req   = 0
 static u64 g_apk_req   = 0
+static u64 g_key_req   = 0   // 1 = look at the signing key, 2 = take over the one in apk-signing.new
 static u64 g_threads_started = 0
 static u64 g_ide_inited      = 0
 static u64 g_win_cfg         = 0
@@ -244,17 +249,6 @@ fn apk_delete_file(u64 nm) {
     apk_scan_project()
 }
 
-// write() until everything is out; 0 when the file system refuses (disk full, ...).
-fn apk_write_all(i64 fd, u64 buf, u64 n) -> u64 {
-    u64 done = 0
-    while done < n {
-        i64 w = write(fd, buf + done, n - done)
-        if w <= 0 { return 0 }
-        done = done + w
-    }
-    return 1
-}
-
 fn apk_wrapper_error(u64 code) -> u64 {
     if code == 1 { return "error: APK export: this program has no `fn main()`\n" }
     if code == 2 { return "error: APK export: this program defines `main` more than once\n" }
@@ -332,6 +326,13 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
     u64[2] argv_prog
 
     while g_running != 0 {
+        if g_key_req != 0 && g_krc_len >= 64 {
+            g_run_busy = 1
+            apk_key_job(g_key_req, comp_out, 16380)
+            g_key_req  = 0
+            g_run_busy = 0
+            continue
+        }
         if g_run_req == 0 && g_apk_req == 0 { usleep(12000); continue }
         u64 do_apk = g_apk_req
         g_run_req   = 0
@@ -396,6 +397,25 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
             p = ic_strcat(elf_path, p, "/", 405)
             ic_strcat(elf_path, p, apk_fname, 500)
 
+            // Every app is signed with the user's own key, made with the first one
+            u8[512] key_file
+            u8[540] arg_key
+            u64 key_made = 0
+            u64 ks = apk_key_exists()
+            if ks == 0 {
+                if apk_key_make(comp_out, 16380) != 0 {
+                    g_con_len = ic_strcpy(g_con_buf, comp_out, 32760)
+                    g_run_exit = 1; g_run_state = 3; g_run_busy = 0; continue
+                }
+                key_made = 1
+            }
+            if ks == 2 || key_path(g_int_dir, "/apk-signing.key", key_file, 512) == 0 {
+                g_con_len = ic_strcpy(g_con_buf, "error: the signing key cannot be read; see FILES > SIGNING KEY\n", 32760)
+                g_run_exit = 1; g_run_state = 3; g_run_busy = 0; continue
+            }
+            p = ic_strcpy(arg_key, "--apk-key=", 20)
+            ic_strcat(arg_key, p, key_file, 540)
+
             u64[13] argv_apk
             store64(argv_apk + 0,  "krc")
             store64(argv_apk + 8,  "--emit=apk")
@@ -405,13 +425,14 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
             store64(argv_apk + 40, "--apk-v1")
             store64(argv_apk + 48, arg_pkg)
             store64(argv_apk + 56, arg_lbl)
-            store64(argv_apk + 64, src_path)
-            store64(argv_apk + 72, "-o")
-            store64(argv_apk + 80, elf_path)
+            store64(argv_apk + 64, arg_key)
+            store64(argv_apk + 72, src_path)
+            store64(argv_apk + 80, "-o")
+            store64(argv_apk + 88, elf_path)
 
             u64[1] a_exit
             u64 t0 = ide_now_ms()
-            u64 alen = kr_run_pie_elf(g_krc_buf, g_krc_len, 11, argv_apk, comp_out, 16380, 20, a_exit)
+            u64 alen = kr_run_pie_elf(g_krc_buf, g_krc_len, 12, argv_apk, comp_out, 16380, 20, a_exit)
             g_comp_ms = ide_now_ms() - t0
             g_run_ms  = 0
             u64 arc = load64(a_exit)
@@ -433,6 +454,9 @@ fn apk_compile_run_thread(u64 arg) -> u64 {
                     cp = ic_strcat(g_con_buf, cp, "Output: ", 32760)
                     cp = ic_strcat(g_con_buf, cp, elf_path, 32760)
                     cp = ic_strcat(g_con_buf, cp, "\n", 32760)
+                }
+                if key_made != 0 {
+                    cp = ic_strcat(g_con_buf, cp, "\nThis is your first APK, so Kyrbis made your signing key.\nBACK IT UP NOW: FILES > SIGNING KEY.\nWithout it you cannot update your apps after a reinstall\nor from a new phone.\n\n", 32760)
                 }
                 if alen > 0 { cp = ic_strcat(g_con_buf, cp, comp_out, 32760) }
                 g_con_len = cp
@@ -530,8 +554,8 @@ fn apk_poll_input() {
             if AKeyEvent_getAction(ev) == 0 {
                 i64 kc = AKeyEvent_getKeyCode(ev)
                 i64 meta = AKeyEvent_getMetaState(ev)
-                if kc == 4 && g_files_ui != 0 {
-                    g_files_ui = 0; handled = 1
+                if kc == 4 && (g_files_ui != 0 || g_key_ui != 0) {
+                    g_files_ui = 0; g_key_ui = 0; handled = 1
                 } else {
                     u64 ctrl = 0
                     if (meta & 0x1000) != 0 { ctrl = 1 }
@@ -701,15 +725,23 @@ fn apk_ensure_jlooper(u64 env) {
 }
 
 fn apk_os_clip_copy() {
-    if g_activity == 0 || g_clip_len == 0 { return }
+    if g_clip_len == 0 { return }
+    store8(g_clip_buf + g_clip_len, 0)
+    apk_os_clip_set(g_clip_buf)
+}
+
+// Puts a zero-terminated text on the OS clipboard; 1 when Android took it.
+fn apk_os_clip_set(u64 text) -> u64 {
+    if g_activity == 0 { return 0 }
+    u64 ok = 0
     u64 vm = load64(g_activity + 8)
     u64 clazz = load64(g_activity + 24)
-    if vm == 0 || clazz == 0 { return }
+    if vm == 0 || clazz == 0 { return 0 }
     u64 vt = load64(vm)
     u64[1] ebox
-    if call_ptr(load64(vt + 4 * 8), vm, ebox, 0) != 0 { return }
+    if call_ptr(load64(vt + 4 * 8), vm, ebox, 0) != 0 { return 0 }
     u64 env = load64(ebox)
-    if env == 0 { return }
+    if env == 0 { return 0 }
     apk_ensure_jlooper(env)
 
     u64 t = load64(env)
@@ -733,9 +765,8 @@ fn apk_os_clip_copy() {
         if cm != 0 && cd_cls != 0 {
             u64 m_npt = call_ptr(fn_get_smid, env, cd_cls, "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;")
             if m_npt != 0 {
-                store8(g_clip_buf + g_clip_len, 0)
                 store64(args + 0, call_ptr(fn_new_str, env, "Kyrbis"))
-                store64(args + 8, call_ptr(fn_new_str, env, g_clip_buf))
+                store64(args + 8, call_ptr(fn_new_str, env, text))
                 u64 cd = call_ptr(fn_call_so_a, env, cd_cls, m_npt, args)
                 if cd != 0 {
                     u64 cm_cls = call_ptr(fn_get_cls, env, cm)
@@ -743,6 +774,7 @@ fn apk_os_clip_copy() {
                     if m_spc != 0 {
                         store64(args + 0, cd)
                         call_ptr(fn_call_voi_a, env, cm, m_spc, args)
+                        if (call_ptr(load64(t + 228 * 8), env) & 0xFF) == 0 { ok = 1 }   // ExceptionCheck
                     }
                 }
             }
@@ -750,9 +782,12 @@ fn apk_os_clip_copy() {
     }
     call_ptr(fn_exc_clear, env)
     call_ptr(load64(vt + 5 * 8), vm)
+    return ok
 }
 
-fn apk_os_clip_paste() {
+// The text on the OS clipboard, to g_clip_buf and g_clip_len; 0 when there is none.
+fn apk_os_clip_fetch() -> u64 {
+    u64 ok = 0
     if g_activity != 0 {
         u64 vm = load64(g_activity + 8)
         u64 clazz = load64(g_activity + 24)
@@ -809,6 +844,7 @@ fn apk_os_clip_paste() {
                                                                     ic_memcpy(g_clip_buf, utf, ul)
                                                                     store8(g_clip_buf + ul, 0)
                                                                     g_clip_len = ul
+                                                                    ok = 1
                                                                     call_ptr(fn_rel_utf, env, js, utf)
                                                                 }
                                                             }
@@ -828,7 +864,46 @@ fn apk_os_clip_paste() {
             }
         }
     }
+    return ok
+}
+
+fn apk_os_clip_paste() {
+    apk_os_clip_fetch()
     ide_paste_now()
+}
+
+// ---- The signing key (see apk_key.kr and key_store.kr) ----
+
+// On the render thread, which can use the clipboard.
+fn apk_key_refresh() {
+    u64 e = apk_key_exists()
+    if e == 0 { g_key_state = 1; store8(g_key_fp, 0); return }
+    if e == 2 { g_key_state = 3; store8(g_key_fp, 0); return }
+    if g_key_state != 2 || load8(g_key_fp) == 0 { g_key_state = 0; g_key_req = 1 }
+}
+
+fn apk_key_backup() {
+    u8[65] hex
+    u64 ok = 0
+    if apk_key_read(hex) != 0 { ok = apk_os_clip_set(hex) }
+    ic_memset(hex, 0, 65)
+    if ok != 0 { ic_strcpy(g_status_msg, "KEY COPIED: PASTE IT INTO A SAFE PLACE NOW", 150) }
+    else { ic_strcpy(g_status_msg, "THE KEY COULD NOT BE COPIED", 150) }
+}
+
+fn apk_key_restore() {
+    if g_run_busy != 0 || g_key_req != 0 || g_apk_req != 0 { ic_strcpy(g_status_msg, "BUSY: TRY AGAIN WHEN THE PROGRAM HAS ENDED", 150); return }
+    u8[65] hex
+    u64 ok = 0
+    if apk_os_clip_fetch() != 0 {
+        ok = key_from_text(g_clip_buf, g_clip_len, hex)
+        if ok != 0 { ic_memset(g_clip_buf, 0, g_clip_len); g_clip_len = 0 }   // not for the editor's own paste
+    }
+    if ok == 0 { ic_strcpy(g_status_msg, "NO KEY ON THE CLIPBOARD (64 HEX CHARACTERS)", 150); return }
+    ok = apk_key_stage(hex)
+    ic_memset(hex, 0, 65)
+    if ok == 0 { ic_strcpy(g_status_msg, "THE KEY COULD NOT BE SAVED", 150); return }
+    g_key_req = 2
 }
 
 fn apk_search_disk_project() {
@@ -919,6 +994,9 @@ fn apk_render_thread(u64 arg) -> u64 {
         if (act & 256) != 0 { apk_os_clip_copy() }
         if (act & 512) != 0 { apk_os_clip_paste() }
         if (act & 2048) != 0 { apk_search_disk_project() }
+        if (act & 4096) != 0 { apk_key_refresh() }
+        if (act & 8192) != 0 { apk_key_backup() }
+        if (act & 16384) != 0 { apk_key_restore() }
         if (act & 4)  != 0 {
             g_kb_open = 1 - g_kb_open
             if g_kb_open != 0 { ANativeActivity_showSoftInput(g_activity, 2) }

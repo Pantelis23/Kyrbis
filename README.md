@@ -26,20 +26,32 @@ No Electron, no Qt, no GTK, no `libX11`, no MSVC/MinGW, no Gradle, no Java, no A
 - **Navigation & Diagnostics:** Symbol Outline (`Ctrl+Shift+O`), Find (`Ctrl+F`) with live viewport match highlights + `F3`/`Shift+F3` stepping, Find & Replace All (`Ctrl+H`, `old->new`), Project-wide Search (`Ctrl+Shift+F`), Go-to-Line (`Ctrl+G`), Go-to-Definition (`F12` / `Ctrl+D`), multi-diagnostic error/warning gutter markers + underlines (`F8` / `Shift+F8`), clickable `<file>:<line>:` console rows
 - **Interactive Terminal & On-Device Android Export:** One-click compile & run (`Ctrl+R` / `[RUN >]`) with a live bidirectional stdin/stdout bottom terminal (`STOP` / `Ctrl+C` + mobile keyboard-aware terminal lift), `Makefile` build (`Ctrl+Shift+R`), toolbar Target Switcher (`Ctrl+T`), and standalone v1+v2 signed APK export (`Ctrl+B` / `[APK]`). On Android, Kyrbis includes a mobile edit action bar (`SEL`/`ALL`/`CPY`/`CUT`/`PST`/`UND`/`RDO`/`FND`/`Z-`/`Z+`), exposes an editable `apk_wrapper.kr` tab controlled by `const u64 apk_wrapper = 1|0`, publishes built APKs to `Downloads/Kyrbis/<AppName>.apk` (`MediaStore` on Android 10+, `/sdcard/Download/Kyrbis/` on Android 5.1–9), and reads `u64 app_name = "..."` for the APK label, package ID, filename, and terminal title (defaulting to `MyApp`)
 
+### Your signing key
+
+Android installs an update only when it is signed with the same key as the app on the phone. The apps you export are signed with your own key:
+
+- **On Android** Kyrbis makes it with your first APK and keeps it in its private storage, outside Android's cloud backup. **FILES > SIGNING KEY** shows the fingerprint; **BACK UP** copies the key to the clipboard and **RESTORE** takes one from there. Uninstalling Kyrbis or clearing its data deletes the key, so back it up.
+- **On Linux and Windows** `krc` makes it and says where it is (`~/.config/kernrift/apk-signing.key`, `%APPDATA%\KernRift\apk-signing.key`). The file holds the same 64 characters that BACK UP and RESTORE use, so one key can serve all your machines.
+
+A program that you run in Kyrbis has Kyrbis's own permissions: it can read your projects **and your signing key**. Run only code you trust.
+
 See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
 
 ## Build
 
-Requires `krc` ([KernRift](https://github.com/Heniokhos-Systems/KernRift) `main` / `v2.12.0+` with `--emit=apk`, `--apk-asset=`, and macOS `LC_CODE_SIGNATURE`) in `PATH`:
+Requires `krc` ([KernRift](https://github.com/Heniokhos-Systems/KernRift) `main` / `v2.12.1+` with `--emit=apk`, `--apk-key-info=`, and macOS `LC_CODE_SIGNATURE`) in `PATH`:
 
 ```bash
 make linux        # Linux x86_64 -> ./kyrbis
 make linux-arm64  # Linux ARM64  -> ./kyrbis_arm64
 make win          # Windows x64  -> ./kyrbis.exe
 make macos        # macOS ARM64  -> ./kyrbis_macos_arm64
-make apk          # Android APK  -> ./Kyrbis.apk (set KERNRIFT_DIR=../KernRift)
-make all          # All 5 targets
+make apk KYRBIS_APK_KEY=my.key   # Android APK -> ./Kyrbis.apk (set KERNRIFT_DIR=../KernRift)
+make all KYRBIS_APK_KEY=my.key   # All 5 targets
+make check        # tests (Linux; some need qemu-aarch64)
 ```
+
+`krc --apk-keygen=my.key` makes a key file. The key of the published `Kyrbis.apk` is not public, so your own build does not install over it.
 
 ## License
 

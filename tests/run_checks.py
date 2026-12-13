@@ -41,6 +41,8 @@ def main():
         build("host_tool.kr", "x86_64", tool)
         run = lambda *a: subprocess.run([tool, *a], capture_output=True, timeout=120)
         scan(tmp, run)
+        names(tmp, run)
+        keys(tmp, run)
         elf(tmp, run)
         fork_build(tmp)
     print(f"{total - fails}/{total} checks passed")
@@ -220,6 +222,7 @@ def elf(tmp, run):
     check("elf: 200000 random changes", (r.returncode, b"BAD" in r.stdout), (0, False))
 
     loader(tmp, out, good)
+    key_store(tmp)
 
 
 def loader(tmp, out, good):
@@ -256,6 +259,141 @@ def loader(tmp, out, good):
         r = go(p, *mode)
         check(f"loader: refusal {mode}", (r.stdout, r.returncode),
               (b"error: this program was not started: a segment is both writable and executable\n", 126))
+
+
+def fnv(b):
+    h = 0x811C9DC5
+    for c in b:
+        h = ((h ^ c) * 0x01000193) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
+def names(tmp, run):
+    f = os.path.join(tmp, "n.kr")
+
+    def got(text):
+        open(f, "wb").write(text if isinstance(text, bytes) else text.encode())
+        r = run("name", f)
+        return r.stdout.split(b"\n")[:3] if r.returncode == 0 else [r.returncode]
+
+    app = lambda n: got(b'static u64 app_name = "' + (n if isinstance(n, bytes) else n.encode()) + b'"\n')
+    check("name: plain", app("My App 2"), [b"My App 2", b"MyApp2", b"myapp2"])
+    check("name: digit first", app("3D"), [b"3D", b"3D", b"a3d"])
+    check("name: none", got("fn main() { }"), [b"MyApp", b"MyApp", b"myapp"])
+    check("name: commented out", got('// app_name = "x"\n'), [b"MyApp", b"MyApp", b"myapp"])
+    for n in ("Καφές", "Café", "写真", "😀", "a😀b"):
+        b = n.encode()
+        a = "".join(c for c in n if c.isascii())
+        check(f"name: {n}", app(n), [b, ((a or "app") + fnv(b)).encode(), ((a or "app").lower() + fnv(b)).encode()])
+    check("name: two Greek names, two packages", app("Καφές")[2] != app("Τσάι")[2], True)
+    for n, want in ((b"a\xffb", b"ab"), (b"a\xce", b"a"), (b"\xe5\x86", b"MyApp"), (b"a\x7f/\\b\tc", b"abc")):
+        check(f"name: dropped bytes in {n}", app(n)[0], want)
+    check("name: file ends inside a character", got(b'app_name = "ab\xce')[0], b"ab")
+    for k in range(50, 70):
+        name, slug, pkg = app("x" * k + "é" * 10)
+        name.decode(), slug.decode()           # whole characters only
+        check(f"name: long, {k}", (len(name) in (61, 62), len(slug) < 48, slug[-8:].decode()),
+              (True, True, fnv(name) if k < 61 else "x" * 8))
+    check("name: long ASCII", app("y" * 90), [b"y" * 62, b"y" * 47, b"y" * 47])
+
+
+def keys(tmp, run):
+    f = os.path.join(tmp, "key")
+    k = "00ff" * 15 + "aBcD"
+
+    def go(mode, text):
+        open(f, "wb").write(text.encode())
+        r = run(mode, f)
+        return (r.returncode, r.stdout.decode().strip())
+
+    for t in (k, k + "\n", f" \r\n\t{k} \r\n"):
+        check(f"key: {t!r}", go("key", t), (1, k))
+    for t in ("", " ", k[:-1], k + "0", k[:-1] + "g", k[:32] + " " + k[32:], "0x" + k, "key " + k, k + "\n" + k, k[:-1] + "\0"):
+        check(f"key: refused {t!r}", go("key", t), (0, ""))
+    for t in (k + "\n", "warning: x\n" + k + "\n", "a\nb\r\n" + k + "\r\n"):
+        check(f"key: last line of {t!r}", go("sha", t), (1, k))
+    for t in ("", "\n", "error: x\n", k + "\nerror: x\n", k + "x\n"):
+        check(f"key: no fingerprint in {t!r}", go("sha", t), (0, ""))
+
+    def path(d, n):
+        r = run("path", d, n)
+        return (r.returncode, r.stdout.decode().strip())
+
+    check("key path", path("/data/user/0/p/files", "/k"), (1, "/data/user/0/p/no_backup/k"))
+    check("key path: slash at the end", path("/data/p/files/", "/k"), (1, "/data/p/no_backup/k"))
+    check("key path: just fits", path("/" + "d" * 26 + "/files", "/k"), (1, "/" + "d" * 26 + "/no_backup/k"))
+    for d in ("", "/", "files", "/files", "/" + "d" * 40 + "/files", "/" + "d" * 27 + "/files"):
+        check(f"key path: refused {d!r}", path(d, "/k"), (0, ""))
+    for w in ("720", "1280", "2400"):
+        r = run("ui", w)
+        check(f"key panel, {w} wide", (r.stdout, r.returncode), (b"ok\n", 0))
+
+
+def key_store(tmp):
+    """Making, checking, replacing and copying the key, with krc itself as an ARM64 program."""
+    src = os.path.join(os.path.dirname(STD), "src/main.kr")
+    if not shutil.which("qemu-aarch64") or not os.path.exists(src):
+        print("SKIPPED: the key file rows need qemu-aarch64 and the KernRift source beside std/")
+        return
+    host, kelf = os.path.join(tmp, "khost"), os.path.join(tmp, "krc.elf")
+    build("key_host.kr", "arm64", host)
+    krc("--arch=arm64", "--target=android", src, "-o", kelf)
+    app = os.path.join(tmp, "app")
+    files, nb = os.path.join(app, "files"), os.path.join(app, "no_backup")
+    os.makedirs(files)
+    key, new = os.path.join(nb, "apk-signing.key"), os.path.join(nb, "apk-signing.new")
+
+    def go(*steps, elf=kelf):
+        r = subprocess.run(["qemu-aarch64", host, elf, files, *steps], capture_output=True, timeout=120)
+        return r.stdout.decode().splitlines() if r.returncode == 0 else [r.returncode]
+
+    def info(path):                            # what the krc of this machine says about the key
+        r = subprocess.run([KRC, "--apk-key-info=" + path], capture_output=True, timeout=60)
+        return r.stdout.decode().strip()
+
+    def clip(text):
+        open(os.path.join(files, "clip"), "w").write(text)
+
+    check("key store: no key", go("x", "b"), ["exists 0", "none"])
+    fp = go("m")
+    first = open(key).read()
+    check("key store: made", (fp, len(first), os.listdir(nb)), ([info(key)], 65, ["apk-signing.key"]))
+    check("key store: only for the user", (os.stat(key).st_mode & 0o777, os.stat(nb).st_mode & 0o777), (0o600, 0o700))
+    check("key store: used again", go("x", "i", "b"), ["exists 1", "state 2", *fp, first.strip()])
+
+    other = "%064X" % 0x1234567890ABCDEF
+    for what, bad in (("zero", "0" * 64), ("too large", "f" * 64)):
+        clip(bad)
+        r = go("i", "t", "i")
+        check(f"key store: {what} refused, fingerprint kept", (r[2], r[3][:37], r[-1]),
+              ("run state 3", "error: this is not a usable signing k", *fp))
+        check(f"key store: {what}: the old key is untouched", (open(key).read(), os.listdir(nb)), (first, ["apk-signing.key"]))
+    clip(other)
+    r = go("t", "i", "b")
+    ofp = info(key)
+    check("key store: restored", (r[:4], r[-1], open(key).read(), os.listdir(nb)),
+          (["run state 2", "SIGNING KEY RESTORED", "Certificate SHA-256:", ofp], other, other + "\n", ["apk-signing.key"]))
+    check("key store: another key, another identity", ofp != fp[0] and len(ofp) == 64, True)
+
+    open(new, "w").write("left from a crash")
+    os.remove(key)
+    check("key store: a half-written file from a crash does no harm", (go("x", "m")[0], os.listdir(nb)), ("exists 0", ["apk-signing.key"]))
+    saved = open(key).read()
+    open(key, "w").write(saved[:40])
+    check("key store: a damaged key is not used", go("i", "b"), ["state 3", "", "none"])
+    open(key, "w").write(saved)
+    if os.getuid() != 0:
+        os.chmod(key, 0)
+        check("key store: an unreadable key is not a missing one", go("x"), ["exists 2"])
+        os.chmod(key, 0o600)
+        os.chmod(nb, 0o500)
+        check("key store: folder not writable", (go("t"), open(key).read()), (["not staged"], saved))
+        os.chmod(nb, 0o700)
+    broken = os.path.join(tmp, "broken.elf")
+    open(broken, "wb").write(open(kelf, "rb").read()[:5000])
+    os.remove(key)
+    r = go("m", "x", elf=broken)
+    check("key store: krc does not start", (r[0][:36], r[-1], os.listdir(nb)), ("error: this program was not started:", "exists 0", []))
 
 
 def fork_build(tmp):

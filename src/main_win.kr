@@ -37,6 +37,8 @@ static u64 p_EmptyClipboard  = 0
 static u64 p_SetClipData     = 0
 static u64 p_GetClipData     = 0
 static u64 p_CloseClipboard  = 0
+static u64 p_MultiToWide     = 0
+static u64 p_WideToMulti     = 0
 
 fn win_ide_init_k32() {
     u64 k32 = LoadLibraryA("kernel32.dll")
@@ -58,6 +60,8 @@ fn win_ide_init_k32() {
     p_GlobalAlloc     = GetProcAddress(k32, "GlobalAlloc")
     p_GlobalLock      = GetProcAddress(k32, "GlobalLock")
     p_GlobalUnlock    = GetProcAddress(k32, "GlobalUnlock")
+    p_MultiToWide     = GetProcAddress(k32, "MultiByteToWideChar")
+    p_WideToMulti     = GetProcAddress(k32, "WideCharToMultiByte")
     p_OpenClipboard   = GetProcAddress(user32, "OpenClipboard")
     p_EmptyClipboard  = GetProcAddress(user32, "EmptyClipboard")
     p_SetClipData     = GetProcAddress(user32, "SetClipboardData")
@@ -360,6 +364,35 @@ fn win_run_cmd(u64 cmdline, u64 out_buf, u64 out_cap, u64 out_exit) -> u64 {
     return got
 }
 
+// krc reads its command line in the Windows code page, so the app's name must be in it. Returns 0 when this code
+// page does not have all its letters.
+fn win_name_to_acp(u64 name, u64 out, u64 cap) -> u64 {
+    u64 i = 0
+    u64 other = 0
+    while load8(name + i) != 0 { if load8(name + i) >= 128 { other = 1 } i = i + 1 }
+    if other == 0 { ic_strcpy(out, name, cap); return 1 }
+    u8[256] w
+    u64[10] a
+    store64(a + 0, 65001); store64(a + 8, 8); store64(a + 16, name); store64(a + 24, i + 1); store64(a + 32, w); store64(a + 40, 128)
+    u64 wn = w64_call(p_MultiToWide, a, 6) & 0xFFFFFFFF
+    if wn == 0 { return 0 }
+    u32[2] lost
+    store32(lost, 0)
+    store64(a + 0, 0); store64(a + 8, 0x400); store64(a + 16, w); store64(a + 24, wn); store64(a + 32, out); store64(a + 40, cap)
+    store64(a + 48, 0); store64(a + 56, lost)
+    u64 n = w64_call(p_WideToMulti, a, 8) & 0xFFFFFFFF
+    if n == 0 {
+        // a UTF-8 code page takes neither the flag nor the last argument, and loses nothing
+        store64(a + 8, 0); store64(a + 56, 0)
+        n = w64_call(p_WideToMulti, a, 8) & 0xFFFFFFFF
+        if n == 0 { return 0 }
+    }
+    if load32(lost) != 0 { return 0 }
+    // In some code pages a letter ends in the byte of a backslash, which would escape the quote after the name
+    if n >= 2 && load8(out + n - 2) == 92 { return 0 }
+    return 1
+}
+
 fn win_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
     win_save_all_tabs()
@@ -370,11 +403,17 @@ fn win_build_apk() {
     ide_extract_app_name(tab_buf(atab), tab_len(atab), app_lbl, 63)
     ide_sanitize_slug(app_lbl, apk_slug, 48, 0)
     ide_sanitize_slug(app_lbl, pkg_slug, 48, 1)
+    u8[128] acp_lbl
+    if win_name_to_acp(app_lbl, acp_lbl, 128) == 0 {
+        g_con_len = ic_strcpy(g_con_buf, "error: APK export: app_name has letters that this Windows language setting cannot pass to krc\n", 32760)
+        g_run_exit = 1; g_run_state = 3; g_run_busy = 0
+        return
+    }
     u8[512] cmd
     u64 p = ic_strcpy(cmd, "krc.exe --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-pkg=org.heniokhos.", 200)
     p = ic_strcat(cmd, p, pkg_slug, 260)
     p = ic_strcat(cmd, p, " \"--apk-label=", 290)
-    p = ic_strcat(cmd, p, app_lbl, 360)
+    p = ic_strcat(cmd, p, acp_lbl, 360)
     p = ic_strcat(cmd, p, "\" workspace\\", 390)
     p = ic_strcat(cmd, p, tab_fname(atab), 440)
     p = ic_strcat(cmd, p, " -o workspace\\", 460)
@@ -390,10 +429,12 @@ fn win_build_apk() {
         g_con_len = clen; g_run_state = 3
         ide_parse_console_error()
     } else {
-        u64 cp = ic_strcpy(g_con_buf, "SIGNED APK BUILT: workspace\\", 32760)
-        cp = ic_strcat(g_con_buf, cp, apk_slug, 32760)
-        cp = ic_strcat(g_con_buf, cp, ".apk\n", 32760)
-        g_con_len = cp
+        // krc's own text follows: it says which key signed, and to back it up when it has just made one
+        u8[128] done
+        u64 dn = ic_strcpy(done, "SIGNED APK BUILT: workspace\\", 128)
+        dn = ic_strcat(done, dn, apk_slug, 128)
+        ic_strcat(done, dn, ".apk\n", 128)
+        g_con_len = ic_con_prepend(done, clen)
         g_run_state = 2
     }
     g_run_busy = 0

@@ -41,10 +41,29 @@ jobs:
           "$HOME/.local/bin/krc" --version
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build all 5 Kyrbis targets
+      - name: Check the scanner, the loader and the key store
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+          make -C Kyrbis check KERNRIFT_DIR=../KernRift
+
+      # Android installs an update only when it is signed with the same key. A release therefore uses the key in the
+      # repository secret; every other build makes a key that is thrown away.
+      - name: Build all 5 Kyrbis targets
+        env:
+          RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.KYRBIS_APK_KEY || '' }}
+        run: |
+          KEY="$RUNNER_TEMP/apk.key"
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              if [ -z "$RELEASE_KEY" ]; then echo "::error::the KYRBIS_APK_KEY secret is not set"; exit 1; fi
+              (umask 077; printf '%s\n' "$RELEASE_KEY" > "$KEY")
+              krc --apk-key-info="$KEY" ;;
+            *) krc --apk-keygen="$KEY" ;;
+          esac
+          unset RELEASE_KEY
+          trap 'rm -f "$KEY"' EXIT
           cd Kyrbis
-          make all KERNRIFT_DIR=../KernRift
+          make all KERNRIFT_DIR=../KernRift KYRBIS_APK_KEY="$KEY"
           ls -lh kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk
 
       - name: Xvfb Linux x86_64 smoke test

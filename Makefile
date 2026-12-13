@@ -33,8 +33,11 @@ build/krc_arm64.elf: $(KRC_SRC)
 	@mkdir -p build
 	$(KRC) --arch=arm64 --target=android $(KRC_SRC) -o build/krc_arm64.elf
 
-Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/elf_check.kr src/jni_keyboard.kr $(SHARED)
+Kyrbis.apk: build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/elf_check.kr src/apk_key.kr src/key_store.kr src/kr_scan.kr src/jni_keyboard.kr $(SHARED)
+	@if [ -z "$(KYRBIS_APK_KEY)" ]; then echo "error: Kyrbis.apk needs a signing key: make apk KYRBIS_APK_KEY=<file>"; \
+		echo "  make one for your own builds with: krc --apk-keygen=<file>"; exit 1; fi
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
+		--apk-key="$(KYRBIS_APK_KEY)" \
 		--apk-pkg=org.heniokhos.kyrbis \
 		--apk-label="Kyrbis" \
 		--apk-version-code=8 \

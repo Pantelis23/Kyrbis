@@ -4,12 +4,91 @@
 //   host_tool import <in.kr>              exit code = kr_has_import's
 //   host_tool elf <page size> <file>...   one line per file: the code pie_validate gives
 //   host_tool fuzz <file> <rounds>        random byte changes; the file sits against an unmapped page
+//   host_tool name <in.kr>                prints the app name, the APK name and the package segment
+//   host_tool key <file>                  exit code = key_from_text's; prints the key
+//   host_tool sha <file>                  the same for key_last_line_sha
+//   host_tool path <files dir> <name>     exit code = key_path's; prints the path
+//   host_tool ui <width>                  clicks through the signing key panel
 import "../src/kr_scan.kr"
 import "../src/elf_check.kr"
+import "../src/font_data_24.kr"
+import "../src/fb_renderer.kr"
+import "../src/ide_core.kr"
+import "../src/apk_key.kr"
 import "std/args.kr"
+
+fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
+fn ide_mem_free(u64 p) { dealloc(p) }
+fn ide_now_ms() -> u64 { return 0 }
+
+fn panel_is(u64 what, u64 ui, u64 act) {
+    if g_key_ui != ui || (g_act_flags & 0x7000) != act { println(f"BAD {what}: panel {g_key_ui}, actions {g_act_flags & 0x7000}"); exit(1) }
+    g_act_flags = 0
+}
+fn panel_open() {
+    g_key_ui = 0; g_files_ui = 1; g_act_flags = 0
+    ide_core_click(g_cw - 36 - 100, ic_bar_y() + 66 + 245)
+}
+
+// Draws every state into a buffer with nothing mapped after it, and presses every button.
+fn panel(u64 w) -> u64 {
+    ide_core_init(1)
+    u64 h = 1280
+    u64 room = (w * h * 4 + 4095) & (0 - 4096)
+    u64 m = syscall_raw(9, 0, room + 4096, 3, 0x22, 0 - 1, 0)
+    if syscall_raw(10, m + room, 4096, 0, 0, 0, 0) != 0 { exit(98) }
+    u64 fb = m + room - w * h * 4
+    g_fb_stride = w
+    ide_core_render(fb, w, h)
+    g_con_len = ic_strcpy(g_con_buf, "b\n", 100)
+    g_con_len = ic_con_prepend("Καφές\n", g_con_len)
+    if ic_streq(g_con_buf, "Καφές\nb\n") == 0 || g_con_len != 13 { println("BAD prepend"); return 1 }
+    u64 pre = 1
+    while pre < 5 {                                // long lines whose last character straddles the line buffer's end
+        g_con_len = 0
+        while g_con_len < pre { store8(g_con_buf + g_con_len, 120); g_con_len = g_con_len + 1 }
+        while g_con_len < 400 { g_con_len = ic_strcat(g_con_buf, g_con_len, "写é", 32760) }
+        ide_core_render(fb, w, h)
+        pre = pre + 1
+    }
+    i64 y = ic_key_y() + ic_key_h() - 30
+    i64 l = 60
+    i64 r = w - 36 - 70
+    u64 st = 0
+    while st < 4 {
+        g_key_state = st
+        if st == 2 { ic_strcpy(g_key_fp, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 65) } else { store8(g_key_fp, 0) }
+        u64 k = 0
+        while k < 4 { g_key_ui = k; ide_core_render(fb, w, h); k = k + 1 }
+        g_key_ui = 0; g_files_ui = 1; ide_core_render(fb, w, h)
+
+        panel_open();                        panel_is("open", 1, 4096)
+        ide_core_click(r, y);                panel_is("close", 0, 0)
+        panel_open(); g_act_flags = 0
+        ide_core_click(l, y)
+        if st == 2 { panel_is("back up", 2, 0); ide_core_click(r, y); panel_is("back", 1, 0)
+                     ide_core_click(l, y); ide_core_click(l, y); panel_is("copy", 0, 8192) }
+        else { panel_is("no key to back up", 1, 0) }
+        panel_open(); g_act_flags = 0
+        ide_core_click(230, y)
+        if st == 0 { panel_is("restore before the key is looked up", 1, 0) }
+        else { panel_is("restore", 3, 0); ide_core_click(230, y); panel_is("between the buttons", 3, 0)
+               ide_core_click(r, y); panel_is("back", 1, 0)
+               ide_core_click(230, y); ide_core_click(l, y); panel_is("replace", 0, 16384) }
+        panel_open(); g_act_flags = 0
+        u64 before = tab_len(g_tab_cur)
+        ide_core_key(120, 0)
+        if tab_len(g_tab_cur) != before { println("BAD typed behind the panel"); return 1 }
+        ide_core_click(5, y);                panel_is("outside", 0, 0)
+        st = st + 1
+    }
+    println("ok")
+    return 0
+}
 
 fn is_errno(u64 r) -> u64 { if r > 0 - 4096 { return 1 } return 0 }
 fn slen(u64 s) -> u64 { u64 n = 0; while load8(s + n) != 0 { n = n + 1 } return n }
+fn say(u64 s) { write(1, s, slen(s)); write(1, "\n", 1) }
 fn num(u64 s) -> u64 { u64 v = 0; u64 i = 0; while load8(s + i) != 0 { v = v * 10 + load8(s + i) - 48; i = i + 1 } return v }
 
 // The file, so placed that its last byte is the last byte before a page without access.
@@ -50,6 +129,33 @@ fn main() -> u64 {
         u64 b = load(sys_arg(2), lenb)
         return kr_has_import(b, load64(lenb))
     }
+    if mode == 'n' {
+        u64 b = load(sys_arg(2), lenb)
+        u8[64] nm
+        u8[64] slug
+        ide_extract_app_name(b, load64(lenb), nm, 63)
+        say(nm)
+        ide_sanitize_slug(nm, slug, 48, 0)
+        say(slug)
+        ide_sanitize_slug(nm, slug, 48, 1)
+        say(slug)
+        return 0
+    }
+    if mode == 'k' || mode == 's' {
+        u64 b = load(sys_arg(2), lenb)
+        u8[65] k
+        u64 rc = 0
+        if mode == 'k' { rc = key_from_text(b, load64(lenb), k) } else { rc = key_last_line_sha(b, load64(lenb), k) }
+        if rc != 0 { say(k) }
+        return rc
+    }
+    if mode == 'p' {
+        u8[40] o
+        u64 rc = key_path(sys_arg(2), sys_arg(3), o, 40)
+        if rc != 0 { say(o) }
+        return rc
+    }
+    if mode == 'u' { return panel(num(sys_arg(2))) }
     u64[PIE_TAB_WORDS] tab
     if mode == 'e' {
         u64 i = 3

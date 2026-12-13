@@ -92,16 +92,32 @@ static u64 g_disp_str = 0 // 64B
 static u64 g_xauth    = 0 // 256B
 static u64 g_home_dir = 0 // 256B
 static u64 g_last_git_tab = 999
-static u64 g_envp_raw = 0
+static u64 g_envp     = 0 // the environment for child processes: krc needs HOME to find the signing key
 
 fn lx_read_env() {
-    u64 buf = alloc(32768)
+    u64 cap = 262144
+    u64 buf = alloc(cap)
     i64 fd = lx_open("/proc/self/environ", 0, 0)
     if fd < 0 { dealloc(buf); return }
-    i64 n = lx_read(fd, buf, 32760)
+    u64 n = 0
+    while n < cap {
+        i64 r = lx_read(fd, buf + n, cap - n)
+        if r <= 0 { break }
+        n = n + r
+    }
     lx_close(fd)
-    if n <= 0 { dealloc(buf); return }
-    store8(buf + n, 0)
+    while n > 0 && load8(buf + n - 1) != 0 { n = n - 1 }     // only whole entries
+    if n == 0 { dealloc(buf); return }
+
+    u64 cnt = 0
+    u64 q = 0
+    while q < n { if load8(buf + q) == 0 { cnt = cnt + 1 } q = q + 1 }
+    u64 envp = alloc((cnt + 1) * 8)
+    q = 0
+    u64 ei = 0
+    while ei < cnt { store64(envp + ei * 8, buf + q); q = q + ic_strlen(buf + q) + 1; ei = ei + 1 }
+    store64(envp + cnt * 8, 0)
+    g_envp = envp
 
     u8[256] home
     store8(home, 0)
@@ -140,7 +156,7 @@ fn lx_read_env() {
     if load8(g_krc_bin) == 0 {
         ic_strcpy(g_krc_bin, "/usr/bin/krc", 250)
     }
-    dealloc(buf)
+    // buf stays: g_envp points into it
 }
 
 fn lx_parse_u64_line(u64 s, u64 le) -> u64 {
@@ -425,7 +441,9 @@ fn lx_run_cmd(u64 exe, u64 argv_ptrs, u64 out_buf, u64 out_cap, u64 out_exit) ->
         lx_close(pw)
         u64[1] env0
         store64(env0, 0)
-        lx_execve(exe, argv_ptrs, env0)
+        u64 envp = g_envp
+        if envp == 0 { envp = env0 }
+        lx_execve(exe, argv_ptrs, envp)
         lx_exit_group(127)
     }
     lx_close(pw)
@@ -518,9 +536,12 @@ fn lx_build_apk() {
         g_con_len = clen; g_run_state = 3
         ide_parse_console_error()
     } else {
-        g_con_len = ic_strcpy(g_con_buf, "SIGNED APK BUILT: ", 32760)
-        g_con_len = ic_strcat(g_con_buf, g_con_len, apk_path, 32760)
-        g_con_len = ic_strcat(g_con_buf, g_con_len, "\n", 32760)
+        // krc's own text follows: it says which key signed, and to back it up when it has just made one
+        u8[540] done
+        u64 dn = ic_strcpy(done, "SIGNED APK BUILT: ", 540)
+        dn = ic_strcat(done, dn, apk_path, 540)
+        ic_strcat(done, dn, "\n", 540)
+        g_con_len = ic_con_prepend(done, clen)
         g_run_state = 2
     }
     g_run_busy = 0
