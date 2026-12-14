@@ -851,6 +851,14 @@ def inside(go, get, put, files, new, f, filters):
     check("save: a name as long as they get", (save(), get("s.kr"), left(), os.stat(s).st_ino != node), (ok, "a// l\n", [], True))
     os.unlink(files + "/" + long)
     fresh()
+    check("save: the names for the new file are taken, and those files stay", (save("taken=2=" + s), get("s.kr"), len(left()), sorted({os.path.getsize(os.path.join(files, n)) for n in left()})), (ok, "a// s\n", 2, [0]))
+    node = fresh()
+    check("save: another one each time", (go("start", "open=s.kr", "type=a", SAVE, "taken=1=" + s, "type=b", SAVE, "status"), get("s.kr"), len(left()), os.stat(s).st_ino != node), (ok, "ab// s\n", 1, True))
+    node = fresh()
+    try: os.setxattr(s, "user.x", b"1")
+    except OSError: print("not checked: files with attributes (this disk has none)")
+    else: check("save: a file with attributes, as access lists are, keeps them", (save(), get("s.kr"), os.getxattr(s, "user.x"), os.stat(s).st_ino == node, left()), (ok, "a// s\n", b"1", True, []))
+    fresh()
     os.link(s, files + "/twin")
     check("save: both names of a file stay the same file", (save(), get("s.kr"), get("twin"), left()), (ok, "a// s\n", "a// s\n", []))
     os.unlink(files + "/twin")
@@ -886,6 +894,19 @@ def inside(go, get, put, files, new, f, filters):
     check("save: shorter, and then fsync fails: all of the old text is put back", (go("start", "tab=s.kr=" + files + "/../short", fsync, SAVE, "status"), get("s.kr") == "// old\n" * 100), ([damaged], True))
     r = go("start", f"tab=s.kr={f}", ftruncate, "quit", "status", "quit")
     check("save: a damaged file, and closing", r, ["quit 0", damaged + ". CLOSE AGAIN TO DROP IT", "quit 1"])
+    if os.getuid() != 0:                                                  # the message about a damaged file must not get lost
+        put("ro.kr", "// ro\n"); os.chmod(files + "/ro.kr", 0o400)
+        for a, b in (("ro.kr", "s.kr"), ("s.kr", "ro.kr")):
+            r = go("start", f"tab={a}={f}", f"tab={b}={f}", ftruncate, "quit", "status", "quit")
+            check(f"save: a damaged file and a read-only one, {a} first", r, ["quit 0", damaged + ". CLOSE AGAIN TO DROP IT", "quit 1"])
+        r = go("start", f"tab=s.kr={f}", ftruncate, SAVE, "chmod=256=" + s, SAVE, "status", "chmod=384=" + s, "close=s.kr", "status")
+        check("save: a damaged file that is then read-only is still damaged", r, [damaged, damaged + ". CLOSE AGAIN TO DROP IT"])
+        os.chmod(files + "/ro.kr", 0o600); os.unlink(files + "/ro.kr")
+    long = "d" * 60 + "/" + "e" * 40 + ".kr"
+    put(long, "// l\n"); os.link(files + "/" + long, files + "/twin2")
+    r = go("start", f"tab={long}={f}", ftruncate, "quit", "status")
+    check("save: a long name does not cut the message off", r, ["quit 0", "COULD NOT SAVE ..." + long[-59:] + ": THE FILE IS DAMAGED, ONLY THIS TAB HAS THE TEXT. CLOSE AGAIN TO DROP IT"])
+    shutil.rmtree(files + "/" + "d" * 60); os.unlink(files + "/twin2")
     for n in ("twin", "s.kr"): os.unlink(os.path.join(files, n))
 
 
@@ -894,8 +915,15 @@ PINNED = [
     ("main_win.kr", "if (w64_c1(p_GetFileAttributesA, path) & 0xFFFFFFFF) != 0xFFFFFFFF { return 1 }"),
     ("win_files.kr", "if (how & 2) != 0 && (attr & 1) != 0 { return 0 - 1 }"),
     ("win_files.kr", 'return wf_bool("FlushFileBuffers", fd, 0, 0, 0, 0)'),
-    ("win_files.kr", "a[0] = real; a[1] = tmp;"),
-    ("win_files.kr", 'if wf_attr(real) != 0xFFFFFFFF { return 0 - 1 }\n    if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }\n    return 0 - 2'),
+    ("win_files.kr", "a[0] = real; a[1] = tmp; a[2] = was; a[3] = 0;"),
+    ("win_files.kr", "u64 how = 3 "),
+    ("win_files.kr", "if (flags & 0x40) != 0 { how = 2; if (flags & 0x80) != 0 { how = 1 } }"),
+    ("win_files.kr", "if r != 0 || n >= 1000 || (wf_attr(path) & 0x400) != 0 { return 0 }"),
+    ("win_files.kr", "!= 0 { lx_unlink(was); return 0 }"),
+    ("main_macos.kr", "copyfile(real, tmp, 0, 4) < 0 { return 0 }"),
+    ("main_macos.kr", "if acl != 0 { acl_free(acl); return 0 }"),
+    ("main_macos.kr", "call_ptr(p_pool_pop, pool)"),
+    ("win_files.kr", 'if wf_attr(real) != 0xFFFFFFFF { return 0 - 1 }\n    if wf_bool("MoveFileA", was, real, 0, 0, 0) == 0 { return 0 - 1 }\n    if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }\n    return 0 - 2'),
     ("win_files.kr", "store64(out4 + 8, load32(info + 40))"),
     ("save_over.kr", "if r == 0 - 2 { return 3 }"),
     ("win32_platform.kr", "if msg == 0x0011 { return ide_quit() }"),

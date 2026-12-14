@@ -57,6 +57,7 @@ fn lx_ftruncate(i64 fd, u64 n) -> i64 {
 }
 fn lx_fchmod(i64 _fd, u64 _mode) -> i64 { return 0 }      // ReplaceFile keeps the old file's permissions
 fn lx_owned(i64 _fd, u64 _uid, u64 _gid) -> u64 { return 1 }
+fn lx_alike(u64 _real, u64 _tmp) -> u64 { return 1 }           // and its access list and attributes
 fn lx_unlink(u64 path) -> i64 { return wf_bool("DeleteFileA", path, 0, 0, 0, 0) }
 fn lx_access(u64 path, u64 how) -> i64 {
     u64 attr = wf_attr(path)
@@ -65,30 +66,34 @@ fn lx_access(u64 path, u64 how) -> i64 {
     return 0
 }
 fn lx_id() -> u64 { u64[4] a; return wf_call("GetCurrentThreadId", a, 0) & 0xFFFFFFFF }
-// The file behind `path`, without a link, and its number of names. 0 = there is none.
+// The path itself, and its file's number of names. 0 = there is none, or it is a link (FILE_ATTRIBUTE_REPARSE_POINT): Windows
+// gives the name of that one's file in letters that may be those of another file. Writing through the link reaches the right one.
 fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     i64 h = wf_handle(path, 0x80, 7, 3)                   // FILE_READ_ATTRIBUTES, shared with everybody
     if h == 0 - 1 { return 0 }
     u8[64] info
     i64 r = wf_bool("GetFileInformationByHandle", h, info, 0, 0, 0)
-    u64[4] a
-    a[0] = h; a[1] = out1024; a[2] = 1000; a[3] = 0
-    u64 n = 1
-    if (wf_attr(path) & 0x400) != 0 { n = wf_call("GetFinalPathNameByHandleA", a, 4) & 0xFFFFFFFF }   // a link
-    else { while n < 1000 && load8(path + n - 1) != 0 { n = n + 1 }; a[3] = 1 }
+    u64 n = 0
+    while n < 1000 && load8(path + n) != 0 { store8(out1024 + n, load8(path + n)); n = n + 1 }
     lx_close(h)
-    if r != 0 || n == 0 || n >= 1000 { return 0 }
-    if a[3] != 0 { u64 i = 0; while i < n { store8(out1024 + i, load8(path + i)); i = i + 1 } }
+    if r != 0 || n >= 1000 || (wf_attr(path) & 0x400) != 0 { return 0 }
+    store8(out1024 + n, 0)
     store64(out4 + 0, 0); store64(out4 + 8, load32(info + 40)); store64(out4 + 16, 0); store64(out4 + 24, 0)
     return 1
 }
-// Gives `tmp` the name of the file that is there. It may fail after the old file has lost its name. Then the new one is
-// the only one there is: -2 when it cannot get the name either.
+// Gives `tmp` the name of the file that is there, which has the name tmp.old meanwhile. ReplaceFile may fail after that; then
+// it gets its name back. -2 = neither file could get it.
 fn lx_rename(u64 tmp, u64 real) -> i64 {
+    u8[1200] was
+    u64 n = 0
+    while load8(tmp + n) != 0 && n < 1190 { store8(was + n, load8(tmp + n)); n = n + 1 }
+    store32(was + n, 0x646C6F2E)                          // ".old"
+    store8(was + n + 4, 0)
     u64[8] a
-    a[0] = real; a[1] = tmp; a[2] = 0; a[3] = 0; a[4] = 0; a[5] = 0
-    if (wf_call("ReplaceFileA", a, 6) & 0xFFFFFFFF) != 0 { return 0 }
+    a[0] = real; a[1] = tmp; a[2] = was; a[3] = 0; a[4] = 0; a[5] = 0
+    if (wf_call("ReplaceFileA", a, 6) & 0xFFFFFFFF) != 0 { lx_unlink(was); return 0 }
     if wf_attr(real) != 0xFFFFFFFF { return 0 - 1 }
+    if wf_bool("MoveFileA", was, real, 0, 0, 0) == 0 { return 0 - 1 }
     if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }
     return 0 - 2
 }

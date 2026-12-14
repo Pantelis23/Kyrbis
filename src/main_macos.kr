@@ -28,6 +28,9 @@ extern fn fchmod(i64 fd, u64 mode) -> i32
 extern fn fstat(i64 fd, u64 st) -> i32
 extern fn umask(u64 mask) -> u32
 extern fn getpid() -> i32
+extern fn acl_get_file(u64 path, u64 kind) -> u64
+extern fn acl_free(u64 acl) -> i32
+extern fn copyfile(u64 from, u64 to, u64 state, u64 flags) -> i32
 extern fn stat(u64 path, u64 st) -> i32
 extern fn realpath(u64 path, u64 out1024) -> u64
 extern fn mkdir(u64 path, u64 mode) -> i32
@@ -46,6 +49,8 @@ extern fn pclose(u64 fp) -> i32
 static u64 p_objc_getClass  = 0
 static u64 p_sel_reg        = 0
 static u64 p_objc_msgSend   = 0
+static u64 p_pool_push      = 0
+static u64 p_pool_pop       = 0
 static u64 p_cg_cs_rgb      = 0
 static u64 p_cg_bmp_ctx     = 0
 static u64 p_cg_bmp_img     = 0
@@ -151,6 +156,13 @@ fn lx_exists(u64 path) -> u64                  { if access(path, 0) == 0 { retur
 fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
     u8[256] st
     if fstat(fd, st) != 0 || load32(st + 16) != uid || load32(st + 20) != gid { return 0 }
+    return 1
+}
+// Gives the new file the old one's attributes. An access list may forbid to delete or rename, so a file with one is kept.
+fn lx_alike(u64 real, u64 tmp) -> u64 {
+    u64 acl = acl_get_file(real, 0x100)                   // ACL_TYPE_EXTENDED
+    if acl != 0 { acl_free(acl); return 0 }
+    if copyfile(real, tmp, 0, 4) < 0 { return 0 }         // COPYFILE_XATTR
     return 1
 }
 fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
@@ -450,6 +462,8 @@ fn main() -> i64 {
     p_objc_getClass = dlsym(h_objc, "objc_getClass")
     p_sel_reg       = dlsym(h_objc, "sel_registerName")
     p_objc_msgSend  = dlsym(h_objc, "objc_msgSend")
+    p_pool_push     = dlsym(h_objc, "objc_autoreleasePoolPush")
+    p_pool_pop      = dlsym(h_objc, "objc_autoreleasePoolPop")
     p_cg_cs_rgb     = dlsym(h_cg, "CGColorSpaceCreateDeviceRGB")
     p_cg_bmp_ctx    = dlsym(h_cg, "CGBitmapContextCreate")
     p_cg_bmp_img    = dlsym(h_cg, "CGBitmapContextCreateImage")
@@ -488,7 +502,17 @@ fn main() -> i64 {
     win = call_ptr(p_objc_msgSend, win, mac_sel("init"))
     call_ptr(p_objc_msgSend, win, mac_sel("setStyleMask:"), 15)
     mac_set_size(win, "contentMinSize", 480.0, 360.0)
-    mac_set_size(win, "contentSize", 1280.0, 800.0)
+    // Cocoa makes a window that is too high for the screen lower, but not one that is too wide narrower
+    u64[4] scr
+    u64 screen = call_ptr(p_objc_msgSend, mac_cls("NSScreen"), mac_sel("mainScreen"))
+    if screen != 0 {
+        u64 vis = call_ptr(p_objc_msgSend, screen, mac_sel("valueForKey:"), mac_nsstr("visibleFrame"))
+        if mac_numbers(vis, mac_sel("description"), mac_sel("UTF8String"), scr, 4) != 0 {
+            if scr[2] >= 480 && scr[2] < win_w { win_w = scr[2] }
+            if scr[3] >= 400 && scr[3] < win_h + 32 { win_h = scr[3] - 32 }       // its title bar
+        }
+    }
+    mac_set_size(win, "contentSize", int_to_f64(win_w), int_to_f64(win_h))
     call_ptr(p_objc_msgSend, win, mac_sel("setTitle:"), mac_nsstr("Kyrbis"))
     call_ptr(p_objc_msgSend, win, mac_sel("setReleasedWhenClosed:"), 0)       // it is asked afterwards, and may come back
     call_ptr(p_objc_msgSend, win, mac_sel("center"))
@@ -527,6 +551,7 @@ fn main() -> i64 {
 
     // 5. Main Event + Render Loop
     while g_mac_running != 0 {
+        u64 pool = call_ptr(p_pool_push)                  // what the calls below return is freed at the end of each pass
         // Closed, not only put away in the Dock or hidden
         if (call_ptr(p_objc_msgSend, win, sel_vis) & 0xFF) == 0 && (call_ptr(p_objc_msgSend, win, sel_mini) & 0xFF) == 0 && (call_ptr(p_objc_msgSend, app, sel_hide) & 0xFF) == 0 {
             if ide_quit() != 0 { break }
@@ -644,6 +669,7 @@ fn main() -> i64 {
             }
             call_ptr(p_cg_ctx_rel, ctx)
         }
+        call_ptr(p_pool_pop, pool)
         usleep(16000)
     }
 

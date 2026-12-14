@@ -2,7 +2,8 @@
 //
 // The shell provides open, read, write, lseek, close, fsync, ftruncate, fchmod, unlink, rename and access as lx_*, with
 // Linux's numbers; lx_real(path, out1024, out4), which gives the file's path without links and its permissions, number of
-// names, owner and group; lx_owned(fd, uid, gid), 1 = the open file is theirs; and lx_id(), a number that no other running
+// names, owner and group; lx_owned(fd, uid, gid), 1 = the open file is theirs; lx_alike(real, tmp), 1 = nothing else that the
+// old file has is missing in the new one (access lists, attributes); and lx_id(), a number that no other running
 // program or thread has. lx_rename may return -2: failed, and only the new file is left.
 
 fn save_bytes(i64 fd, u64 buf, u64 len) -> u64 {
@@ -87,7 +88,7 @@ fn save_tmp_name(u64 out1100, u64 real) {
 }
 
 // Writes a whole new file beside the old one and gives it that one's name and permissions. A link goes on pointing to it.
-// A file with more names than one, or of another owner, would not be the same one any more: that is written inside.
+// A file with more names than one, of another owner or with an access list would not be the same one any more: that is written inside.
 // 1 = saved, 0 = failed and the old file is there, 3 = see save_inside.
 fn save_over(u64 path, u64 buf, u64 len) -> u64 {
     if lx_access(path, 2) != 0 { return 0 }               // read-only: the rename would work all the same
@@ -105,7 +106,7 @@ fn save_over(u64 path, u64 buf, u64 len) -> u64 {
         tries = tries + 1
     }
     if fd < 0 { return save_inside(real, buf, len) }
-    if lx_owned(fd, st[2], st[3]) == 0 || lx_fchmod(fd, st[0]) != 0 {
+    if lx_owned(fd, st[2], st[3]) == 0 || lx_fchmod(fd, st[0]) != 0 || lx_alike(real, tmp) == 0 {
         lx_close(fd)
         lx_unlink(tmp)
         return save_inside(real, buf, len)

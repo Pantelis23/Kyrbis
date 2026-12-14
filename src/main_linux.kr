@@ -97,6 +97,21 @@ fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
     if lx_stat4(fd, st) != 0 || st[2] != uid || st[3] != gid { return 0 }
     return 1
 }
+// Every attribute of the old file counts, as an access list is one. SELinux gives all files one; the new file has its own.
+fn lx_alike(u64 real, u64 _tmp) -> u64 {
+    u8[2048] names
+    i64 n = 0
+    if get_arch_id() == 2 { n = syscall_raw(11, real, names, 2048, 0, 0, 0) }
+    else { n = syscall_raw(194, real, names, 2048, 0, 0, 0) }
+    if n == 0 - 34 { return 0 }           // ERANGE: more than fit here
+    i64 i = 0
+    while i < n {
+        if ic_streq(names + i, "security.selinux") == 0 { return 0 }
+        while load8(names + i) != 0 { i = i + 1 }
+        i = i + 1
+    }
+    return 1
+}
 // The file behind `path`, without links, and what lx_stat4 says about it. 0 = there is none.
 fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     i64 fd = lx_open(path, 0x280000, 0)     // O_PATH|O_CLOEXEC

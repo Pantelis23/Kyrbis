@@ -261,6 +261,7 @@ fn tab_cur(u64 idx) -> u64 { return load64(tab_ptr(idx) + 16) }
 fn tab_scr(u64 idx) -> i64 { return load64(tab_ptr(idx) + 24) }
 fn tab_dirty(u64 idx) -> u64 { return load64(tab_ptr(idx) + 32) & 1 }         // it has changes that are not saved
 fn tab_new(u64 idx) -> u64 { return (load64(tab_ptr(idx) + 32) >> 1) & 1 }    // its file was neither read nor written yet
+fn tab_bad(u64 idx) -> u64 { return (load64(tab_ptr(idx) + 32) >> 2) & 1 }    // a failed save damaged its file: the text is only here
 fn tab_fname(u64 idx) -> u64 { return load64(tab_ptr(idx) + 40) }
 fn tab_sel(u64 idx) -> i64 { return load64(tab_ptr(idx) + 48) }
 fn tab_scr_x(u64 idx) -> i64 { return load64(tab_ptr(idx) + 56) }
@@ -268,8 +269,9 @@ fn tab_scr_x(u64 idx) -> i64 { return load64(tab_ptr(idx) + 56) }
 fn tab_set_len(u64 idx, u64 v)   { store64(tab_ptr(idx) + 8,  v) }
 fn tab_set_cur(u64 idx, u64 v)   { store64(tab_ptr(idx) + 16, v) }
 fn tab_set_scr(u64 idx, i64 v)   { store64(tab_ptr(idx) + 24, v) }
-fn tab_set_dirty(u64 idx, u64 v) { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 2) | v); g_twice = 0; store8(g_dir_again, 0) }
-fn tab_set_new(u64 idx, u64 v)   { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 1) | (v << 1)) }
+fn tab_set_dirty(u64 idx, u64 v) { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 6) | v); g_twice = 0; store8(g_dir_again, 0) }
+fn tab_set_new(u64 idx, u64 v)   { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 5) | (v << 1)) }
+fn tab_set_bad(u64 idx, u64 v)   { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 3) | (v << 2)) }
 fn tab_set_sel(u64 idx, i64 v)   { store64(tab_ptr(idx) + 48, v) }
 fn tab_set_scr_x(u64 idx, i64 v) { store64(tab_ptr(idx) + 56, v) }
 
@@ -315,6 +317,7 @@ fn ide_tab_alloc_slot(u64 name) -> u64 {
     tab_set_scr_x(idx, 0)
     tab_set_dirty(idx, 0)
     tab_set_new(idx, 1)
+    tab_set_bad(idx, 0)
     tab_set_sel(idx, 0 - 1)
     g_tab_cur = idx
     return idx
@@ -343,6 +346,7 @@ fn ide_tab_load_bytes(u64 name, u64 data, u64 len) -> u64 {
     tab_set_scr_x(idx, 0)
     tab_set_dirty(idx, 0)
     tab_set_new(idx, 0)
+    tab_set_bad(idx, 0)
     tab_set_sel(idx, 0 - 1)
     return 1
 }
@@ -399,12 +403,21 @@ fn ide_tab_close(u64 idx) {
 // never read or written does not replace a file that is there all the same.
 fn ide_save_tab(u64 i) -> u64 {
     u64 r = ide_host_save(tab_fname(i), tab_buf(i), tab_len(i), tab_new(i))
-    if r == 1 { tab_set_dirty(i, 0); tab_set_new(i, 0); return 1 }
-    u64 sp = ic_strcpy(g_status_msg, "COULD NOT SAVE ", 150)
-    sp = ic_strcat(g_status_msg, sp, tab_fname(i), 150)
-    if r == 2 { ic_strcat(g_status_msg, sp, ": THAT FILE EXISTS, RENAME THIS ONE", 158) }
-    if r == 3 { ic_strcat(g_status_msg, sp, ": THE FILE IS DAMAGED, ONLY THIS TAB HAS THE TEXT", 158) }
+    if r == 1 { tab_set_dirty(i, 0); tab_set_new(i, 0); tab_set_bad(i, 0); return 1 }
+    if r == 3 { tab_set_bad(i, 1) }
+    ide_say_unsaved(i, r)
     return r
+}
+
+// A long name is cut at its front, so that the rest of the message and what is added to it fit.
+fn ide_say_unsaved(u64 i, u64 r) {
+    u64 sp = ic_strcpy(g_status_msg, "COULD NOT SAVE ", 150)
+    u64 name = tab_fname(i)
+    u64 n = ic_strlen(name)
+    if n > 62 { sp = ic_strcat(g_status_msg, sp, "...", 150); name = name + n - 59 }
+    sp = ic_strcat(g_status_msg, sp, name, 150)
+    if tab_bad(i) != 0 { ic_strcat(g_status_msg, sp, ": THE FILE IS DAMAGED, ONLY THIS TAB HAS THE TEXT", 158) }
+    else if r == 2 { ic_strcat(g_status_msg, sp, ": THAT FILE EXISTS, RENAME THIS ONE", 158) }
 }
 
 fn ide_unsaved() -> u64 {
@@ -416,11 +429,15 @@ fn ide_unsaved() -> u64 {
 // Saves every tab with unsaved changes. Returns how many could not be saved.
 fn ide_save_tabs() -> u64 {
     u64 failed = 0
+    u64 bad = 0
     u64 i = g_tab_cnt
     while i > 0 {                               // backwards: the message about the first one stays
         i = i - 1
-        if tab_dirty(i) != 0 { if ide_save_tab(i) != 1 { failed = failed + 1 } }
+        if tab_dirty(i) != 0 {
+            if ide_save_tab(i) != 1 { failed = failed + 1; if tab_bad(i) != 0 { bad = i + 1 } }
+        }
     }
+    if bad != 0 { ide_say_unsaved(bad - 1, 3) } // but a damaged file comes before all others
     if failed == 0 { ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150) }
     return failed
 }

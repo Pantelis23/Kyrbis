@@ -1,6 +1,7 @@
 // tests/linux_host.kr -- the Linux program without its window, for run_checks.py, which renames its main():
 //   linux_host <project folder> <step>...      steps: start, full (no file can grow past 4096 bytes), deny=<n>[=<k>] (x86_64:
-//                                              system call n fails from here on; with k only when its third argument is k), act=<n>, and those of host_steps.kr
+//                                              system call n fails from here on; with k only when its third argument is k), act=<n>, taken=<n>=<path>
+//                                              (the next n names for a new file beside this one exist already), and those of host_steps.kr
 import "../src/main_linux.kr"
 import "host_steps.kr"
 
@@ -37,7 +38,16 @@ fn step(u64 s) {
         h_sys(160, 164, 1, lim, 0, 0)                  // RLIMIT_FSIZE
         return
     }
-    u64 v = arg(s, "deny", rest)
+    u64 v = arg(s, "taken", rest)
+    if v != 0 {
+        u64 n = num(v)
+        u64 was = save_count
+        u8[1104] nm
+        while n > 0 { save_tmp_name(nm, load64(rest)); lx_close(lx_open(nm, 193, 0x180)); n = n - 1 }
+        save_count = was
+        return
+    }
+    v = arg(s, "deny", rest)
     if v != 0 {
         u64[6] f                                       // struct sock_filter: code, jt, jf, k
         f[0] = 0x20                                    // the call's number
