@@ -65,6 +65,10 @@ fn lx_unlink(u64 path) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(35, 0 - 100, path, 0, 0, 0, 0) }
     return syscall_raw(87, path, 0, 0, 0, 0, 0)
 }
+fn lx_id() -> u64 {                          // gettid
+    if get_arch_id() == 2 { return syscall_raw(178, 0, 0, 0, 0, 0, 0) }
+    return syscall_raw(186, 0, 0, 0, 0, 0, 0)
+}
 fn lx_access(u64 path, u64 how) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(48, 0 - 100, path, how, 0, 0, 0) }
     return syscall_raw(21, path, how, 0, 0, 0, 0)

@@ -27,6 +27,7 @@ extern fn ftruncate(i64 fd, u64 n) -> i32
 extern fn fchmod(i64 fd, u64 mode) -> i32
 extern fn fstat(i64 fd, u64 st) -> i32
 extern fn umask(u64 mask) -> u32
+extern fn getpid() -> i32
 extern fn stat(u64 path, u64 st) -> i32
 extern fn realpath(u64 path, u64 out1024) -> u64
 extern fn mkdir(u64 path, u64 mode) -> i32
@@ -144,6 +145,7 @@ fn lx_ftruncate(i64 fd, u64 n) -> i64          { return ftruncate(fd, n) }
 fn lx_fchmod(i64 fd, u64 mode) -> i64          { return fchmod(fd, mode) }
 fn lx_unlink(u64 path) -> i64                  { return unlink(path) }
 fn lx_rename(u64 a, u64 b) -> i64              { return rename(a, b) }
+fn lx_id() -> u64                              { return getpid() }
 fn lx_access(u64 path, u64 how) -> i64         { return access(path, how) }
 fn lx_exists(u64 path) -> u64                  { if access(path, 0) == 0 { return 1 } return 0 }
 fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {

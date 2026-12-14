@@ -1,0 +1,94 @@
+// src/win_files.kr -- the file calls that save_over.kr needs, on Windows, with Linux's numbers
+//
+// win32_platform.kr provides LoadLibraryA, GetProcAddress and w64_call; win_init_apis() must have run.
+
+static u64 wf_k32 = 0
+fn wf_call(u64 name, u64 args, u64 n) -> u64 {
+    if wf_k32 == 0 { wf_k32 = LoadLibraryA("kernel32.dll") }
+    return w64_call(GetProcAddress(wf_k32, name), args, n)
+}
+// For the calls that return a BOOL: 0 = done, -1 = failed
+fn wf_bool(u64 name, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) -> i64 {
+    u64[8] a
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3; a[4] = a4; a[5] = 0
+    if (wf_call(name, a, 5) & 0xFFFFFFFF) == 0 { return 0 - 1 }
+    return 0
+}
+fn wf_attr(u64 path) -> u64 { u64[4] a; a[0] = path; return wf_call("GetFileAttributesA", a, 1) & 0xFFFFFFFF }
+fn wf_handle(u64 path, u64 access, u64 share, u64 how) -> i64 {
+    u64[8] a
+    a[0] = path; a[1] = access; a[2] = share; a[3] = 0; a[4] = how; a[5] = 0x80; a[6] = 0
+    return wf_call("CreateFileA", a, 7)                   // INVALID_HANDLE_VALUE is -1
+}
+fn lx_open(u64 path, u64 flags, u64 _mode) -> i64 {
+    u64 access = 0x80000000                               // GENERIC_READ
+    if (flags & 3) == 1 { access = 0x40000000 }
+    if (flags & 3) == 2 { access = 0xC0000000 }
+    u64 how = 3                                           // OPEN_EXISTING
+    if (flags & 0x40) != 0 { how = 2; if (flags & 0x80) != 0 { how = 1 } }     // CREATE_ALWAYS, CREATE_NEW
+    return wf_handle(path, access, 1, how)
+}
+fn lx_read(i64 fd, u64 b, u64 n) -> i64 {
+    u32[2] got
+    store32(got, 0)
+    if n > 0x10000000 { n = 0x10000000 }
+    if wf_bool("ReadFile", fd, b, n, got, 0) != 0 { return 0 - 1 }
+    return load32(got)
+}
+fn lx_write(i64 fd, u64 b, u64 n) -> i64 {
+    u32[2] put
+    store32(put, 0)
+    if n > 0x10000000 { n = 0x10000000 }
+    if wf_bool("WriteFile", fd, b, n, put, 0) != 0 { return 0 - 1 }
+    return load32(put)
+}
+fn lx_lseek(i64 fd, i64 off, u64 whence) -> i64 {
+    u64[1] now
+    now[0] = 0
+    if wf_bool("SetFilePointerEx", fd, off, now, whence, 0) != 0 { return 0 - 1 }
+    return now[0]
+}
+fn lx_exists(u64 path) -> u64 { if lx_access(path, 0) == 0 { return 1 } return 0 }
+fn lx_close(i64 fd) -> i64 { return wf_bool("CloseHandle", fd, 0, 0, 0, 0) }
+fn lx_fsync(i64 fd) -> i64 { return wf_bool("FlushFileBuffers", fd, 0, 0, 0, 0) }
+fn lx_ftruncate(i64 fd, u64 n) -> i64 {
+    if wf_bool("SetFilePointerEx", fd, n, 0, 0, 0) != 0 { return 0 - 1 }
+    return wf_bool("SetEndOfFile", fd, 0, 0, 0, 0)
+}
+fn lx_fchmod(i64 _fd, u64 _mode) -> i64 { return 0 }      // ReplaceFile keeps the old file's permissions
+fn lx_owned(i64 _fd, u64 _uid, u64 _gid) -> u64 { return 1 }
+fn lx_unlink(u64 path) -> i64 { return wf_bool("DeleteFileA", path, 0, 0, 0, 0) }
+fn lx_access(u64 path, u64 how) -> i64 {
+    u64 attr = wf_attr(path)
+    if attr == 0xFFFFFFFF { return 0 - 1 }
+    if (how & 2) != 0 && (attr & 1) != 0 { return 0 - 1 } // FILE_ATTRIBUTE_READONLY
+    return 0
+}
+fn lx_id() -> u64 { u64[4] a; return wf_call("GetCurrentThreadId", a, 0) & 0xFFFFFFFF }
+// The file behind `path`, without a link, and its number of names. 0 = there is none.
+fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
+    i64 h = wf_handle(path, 0x80, 7, 3)                   // FILE_READ_ATTRIBUTES, shared with everybody
+    if h == 0 - 1 { return 0 }
+    u8[64] info
+    i64 r = wf_bool("GetFileInformationByHandle", h, info, 0, 0, 0)
+    u64[4] a
+    a[0] = h; a[1] = out1024; a[2] = 1000; a[3] = 0
+    u64 n = 1
+    if (wf_attr(path) & 0x400) != 0 { n = wf_call("GetFinalPathNameByHandleA", a, 4) & 0xFFFFFFFF }   // a link
+    else { while n < 1000 && load8(path + n - 1) != 0 { n = n + 1 }; a[3] = 1 }
+    lx_close(h)
+    if r != 0 || n == 0 || n >= 1000 { return 0 }
+    if a[3] != 0 { u64 i = 0; while i < n { store8(out1024 + i, load8(path + i)); i = i + 1 } }
+    store64(out4 + 0, 0); store64(out4 + 8, load32(info + 40)); store64(out4 + 16, 0); store64(out4 + 24, 0)
+    return 1
+}
+// Gives `tmp` the name of the file that is there. It may fail after the old file has lost its name. Then the new one is
+// the only one there is: -2 when it cannot get the name either.
+fn lx_rename(u64 tmp, u64 real) -> i64 {
+    u64[8] a
+    a[0] = real; a[1] = tmp; a[2] = 0; a[3] = 0; a[4] = 0; a[5] = 0
+    if (wf_call("ReplaceFileA", a, 6) & 0xFFFFFFFF) != 0 { return 0 }
+    if wf_attr(real) != 0xFFFFFFFF { return 0 - 1 }
+    if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }
+    return 0 - 2
+}

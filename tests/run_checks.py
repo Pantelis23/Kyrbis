@@ -836,7 +836,7 @@ def inside(go, get, put, files, new, f, filters):
 
     def fresh(text="// s\n"):
         for n in left(): os.unlink(os.path.join(files, n))
-        if os.path.exists(s): os.unlink(s)
+        if os.path.lexists(s): os.unlink(s)
         put("s.kr", text)
         return os.stat(s).st_ino
     for umask, mode in ((0o77, "0o600"), (0o22, "0o644")):
@@ -844,8 +844,12 @@ def inside(go, get, put, files, new, f, filters):
         check(f"save: a new file with umask {umask:o}, its folder made", oct(os.stat(files + "/lib/u.kr").st_mode & 0o777), mode)
         shutil.rmtree(files + "/lib")
     node = fresh()
-    put("s.kr.kyrbis-tmp", "half")
-    check("save: what an ended program left is cleared away", (save(), get("s.kr"), left(), os.stat(s).st_ino != node), (ok, "a// s\n", [], True))
+    check("save: a new file in its place, and nothing beside it", (save(), get("s.kr"), left(), os.stat(s).st_ino != node), (ok, "a// s\n", [], True))
+    long = "n" * 250
+    put("long", "// l\n"); os.rename(files + "/long", files + "/" + long); os.unlink(s); os.symlink(long, s)
+    node = os.stat(s).st_ino
+    check("save: a name as long as they get", (save(), get("s.kr"), left(), os.stat(s).st_ino != node), (ok, "a// l\n", [], True))
+    os.unlink(files + "/" + long)
     fresh()
     os.link(s, files + "/twin")
     check("save: both names of a file stay the same file", (save(), get("s.kr"), get("twin"), left()), (ok, "a// s\n", "a// s\n", []))
@@ -877,6 +881,9 @@ def inside(go, get, put, files, new, f, filters):
         check(f"save: {what} fails twice, inside", save(deny), [damaged])
     open(s, "w").write("// old\n" * 100)
     check("save: the old text cannot be put back", go("start", f"tab=s.kr={f}", "full", "deny=1=700", SAVE, "status"), [damaged])
+    open(s, "w").write("// old\n" * 100)
+    put("../short", "// short\n")
+    check("save: shorter, and then fsync fails: all of the old text is put back", (go("start", "tab=s.kr=" + files + "/../short", fsync, SAVE, "status"), get("s.kr") == "// old\n" * 100), ([damaged], True))
     r = go("start", f"tab=s.kr={f}", ftruncate, "quit", "status", "quit")
     check("save: a damaged file, and closing", r, ["quit 0", damaged + ". CLOSE AGAIN TO DROP IT", "quit 1"])
     for n in ("twin", "s.kr"): os.unlink(os.path.join(files, n))
@@ -885,11 +892,12 @@ def inside(go, get, put, files, new, f, filters):
 # What cannot be run here: these lines were read and tried once, and must not change unnoticed.
 PINNED = [
     ("main_win.kr", "if (w64_c1(p_GetFileAttributesA, path) & 0xFFFFFFFF) != 0xFFFFFFFF { return 1 }"),
-    ("main_win.kr", "if (w64_c1(p_GetFileAttributesA, path) & 1) != 0 { return 0 }"),
-    ("main_win.kr", "ic_strcat(tmp, ic_strcpy(tmp, path, 500), \".kyrbis-tmp\", 512)\n        out = tmp\n"),
-    ("main_win.kr", "if (w64_c1(p_FlushFile, h) & 0xFFFFFFFF) == 0 { ok = 0 }"),
-    ("main_win.kr", "store64(args + 0, path)\n        store64(args + 8, tmp)\n"),
-    ("main_win.kr", "if win_exists(path) != 0 { ok = 0 }\n            else if (w64_c2(p_MoveFileA, tmp, path) & 0xFFFFFFFF) == 0 { return 3 }"),
+    ("win_files.kr", "if (how & 2) != 0 && (attr & 1) != 0 { return 0 - 1 }"),
+    ("win_files.kr", 'return wf_bool("FlushFileBuffers", fd, 0, 0, 0, 0)'),
+    ("win_files.kr", "a[0] = real; a[1] = tmp;"),
+    ("win_files.kr", 'if wf_attr(real) != 0xFFFFFFFF { return 0 - 1 }\n    if wf_bool("MoveFileA", tmp, real, 0, 0, 0) == 0 { return 0 }\n    return 0 - 2'),
+    ("win_files.kr", "store64(out4 + 8, load32(info + 40))"),
+    ("save_over.kr", "if r == 0 - 2 { return 3 }"),
     ("win32_platform.kr", "if msg == 0x0011 { return ide_quit() }"),
     ("main_win.kr", "if et == 4 { if ide_quit() != 0 { win_x11_close(xw); return 0 } }"),
     ("main_linux.kr", "if et == 4 { if ide_quit() != 0 { kr_x11_close(xw); return 0 } }"),
@@ -942,10 +950,11 @@ def shells(tmp):
     for name, line in PINNED:
         check(f"shells: {name}: {line[:60]}", re.sub(r"//.*", "", open(os.path.join(ROOT, "src", name)).read()).count(line), 1)
     # A file that appears after the folder was listed: a fresh file is made in a way that fails then
-    for name, way in (("project.kr", "0x800C1"), ("main_win.kr", "")):
+    save = open(os.path.join(ROOT, "src/project.kr")).read().split("fn ide_host_save(")[1].split("\n}\n")[0]
+    check("shells: project.kr: a fresh file never replaces one", re.search(r"if fresh != 0 \{[^}]*0x800C1", save) is not None, True)
+    for name in ("main_win.kr", "main_macos.kr", "main_linux.kr"):
         save = open(os.path.join(ROOT, "src", name)).read().split("fn ide_host_save(")[1].split("\n}\n")[0]
-        check(f"shells: {name}: a fresh file never replaces one", (re.search(r"if fresh != 0 \{[^}]*" + re.escape(way), save) if way else
-              save.find("if fresh == 0 && win_exists(path)") < save.find("over = 1") < save.find("store64(args + 32, 1)") < save.find("if over != 0 { store64(args + 32, 2) }")) not in (None, False), True)
+        check(f"shells: {name}: a fresh file never replaces one", re.search(r"if fresh == 0 && \w+_exists\(path\) != 0 \{ return save_over\(path, buf, len\) \}\n    return save_new\(path, buf, len\)$", save) is not None, True)
     text = re.sub(r"//.*", "", open(os.path.join(ROOT, "src/main_ide_apk.kr")).read())
     loop = text[text.index("fn apk_render_thread("):]
     check("shells: the render thread does what the editor asked for", (loop.count("apk_actions(act)"), loop.index("u64 act = g_act_flags") < loop.find("apk_actions(act)")), (1, True))
