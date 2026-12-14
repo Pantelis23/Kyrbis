@@ -59,6 +59,7 @@ def main():
         linux_files(tmp)
         elf(tmp, run)
         app(tmp)
+        making(tmp)
         fork_build(tmp)
     print(f"{total - fails}/{total} checks passed")
     sys.exit(1 if fails else 0)
@@ -1257,6 +1258,154 @@ def jobs(a):
         r = a.go("start", APK, "do", "con")
         check(f"export: a wrapper file with {what}", msg in r[1], True)
     a.reset()
+
+
+def axml(data):
+    """A binary XML file as (element, {attribute: value}, [children])."""
+    count, _, _, start, _ = struct.unpack_from("<IIIII", data, 16)
+    pool = []
+    for o in struct.unpack_from(f"<{count}I", data, 36):
+        n, = struct.unpack_from("<H", data, 8 + start + o)
+        pool.append(data[10 + start + o:10 + start + o + 2 * n].decode("utf-16-le"))
+    at, root = 8, ("", {}, [])
+    open_ = [root]
+    while at < len(data):
+        kind, _, size = struct.unpack_from("<HHI", data, at)
+        if kind == 0x102:
+            name, astart, _, n = struct.unpack_from("<IHHH", data, at + 20)
+            attrs = {}
+            for i in range(n):
+                _, key, raw, _, typ, val = struct.unpack_from("<IIIHxBI", data, at + 16 + astart + i * 20)
+                attrs[pool[key]] = pool[val] if typ == 3 else (typ, val)
+            e = (pool[name], attrs, [])
+            open_[-1][2].append(e)
+            open_.append(e)
+        if kind == 0x103: open_.pop()
+        at += size
+    return root[2][0]
+
+
+FAKE = """#!/bin/sh
+echo "$@" >> "$LOG"
+case "$1" in --version) echo "krc $V (KernRift self-hosted compiler)"; exit 0;; esac
+for a; do case "$a" in --apk-key=*) [ -f "${a#--apk-key=}" ] || exit 9;; --emit=apk) cp "$APK" Kyrbis.apk;; build/*) : > "$a";; esac; done
+exit 0
+"""
+NOTE = "note: no keys/kyrbis.key: signed with krc's own key"
+
+
+def making(tmp):
+    """`make apk`: which key signs, and that no APK without its backup rules is left."""
+    top = os.path.join(tmp, "make")
+    tree = os.path.join(top, "tree")
+    for d in ("src", "tools", "assets"): shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d))
+    shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+    env = dict(os.environ, HOME=top, XDG_CONFIG_HOME=top, LOG=os.path.join(top, "log"), V="2.12.1")
+    for n in ("KYRBIS_APK_KEY", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "CI"): env.pop(n, None)
+    own = os.path.join(top, "own.key")
+    subprocess.run([KRC, "--apk-keygen=" + own], capture_output=True, env=env)
+
+    def make(*args, **more):
+        r = subprocess.run(["make", "-s", "apk", *args], cwd=tree, env=dict(env, **more), capture_output=True, text=True, timeout=300)
+        return r.returncode, r.stdout + r.stderr
+
+    apk = os.path.join(tree, "Kyrbis.apk")
+    if os.path.exists(os.path.join(os.path.dirname(STD), "src/main.kr")):
+        rc, text = make("KRC=" + KRC, "KERNRIFT_DIR=" + os.path.dirname(STD), "KYRBIS_APK_KEY=" + own)
+        check("make: an APK with the key that was named", (rc, os.path.exists(apk), "note:" in text), (0, True, False))
+        if rc != 0: print(text[-2000:]); return
+        check("make: signed with it", hashlib.sha256(signer(apk)).hexdigest(), subprocess.run([KRC, "--apk-key-info=" + own], capture_output=True, text=True).stdout.strip())
+    else:
+        skip("make apk needs the KernRift source beside std/")
+        return
+    z = zipfile.ZipFile(apk)
+    inc = lambda d, p, **f: ("include", {"domain": d, "path": p, **f}, [])
+    key = "signing/apk-signing.key"
+    out = [("exclude", {"domain": "file", "path": p}, []) for p in ("std", "_kyrbis_apk_entry.kr")]
+    check("make: Android 6 to 8: no word of the key", axml(z.read("res/xml/backup.xml")), ("full-backup-content", {}, [inc("file", "."), *out]))
+    check("make: Android 9 to 11: the key only encrypted, or straight to another phone", axml(z.read("res/xml-v28/backup.xml")),
+          ("full-backup-content", {}, [inc("file", "."), inc("root", key, requireFlags="clientSideEncryption"), inc("root", key, requireFlags="deviceToDeviceTransfer"), *out]))
+    check("make: Android 12 and later: no backup at all without encryption", axml(z.read("res/xml/extraction.xml")),
+          ("data-extraction-rules", {}, [("cloud-backup", {"disableIfNoEncryptionCapabilities": "true"}, [inc("file", "."), inc("root", key), *out]), ("device-transfer", {}, [inc("file", "."), inc("root", key), *out])]))
+
+    os.rename(apk, os.path.join(top, "good.apk"))
+    rc, text = make("KRC=" + KRC, "KERNRIFT_DIR=" + os.path.dirname(STD), CI="1")
+    check("make: with CI set krc makes no key", (rc, os.path.exists(apk), os.path.exists(top + "/kernrift/apk-signing.key")), (2, False, False))
+    rc, text = make("KRC=" + KRC, "KERNRIFT_DIR=" + os.path.dirname(STD))
+    check("make: without CI it does, outside this folder", (rc, os.path.exists(apk), os.listdir(top + "/kernrift"), os.path.exists(tree + "/keys")), (0, True, ["apk-signing.key"], False))
+
+    # The rules of check_apk.py, one after the other
+    good = os.path.join(top, "good.apk")
+
+    def without(name, old=b"", new=b""):
+        p = os.path.join(top, "bad.apk")
+        with zipfile.ZipFile(p, "w") as w:
+            for i in z.namelist():
+                d = z.read(i)
+                if i == name and not old: continue
+                if i == name:
+                    check(f"make: {old!r} is in {i}", old in d)
+                    d = d.replace(old, new)
+                w.writestr(i, d)
+        return p
+
+    u = lambda t: t.encode("utf-16-le")
+    tool = lambda p: subprocess.run([sys.executable, os.path.join(tree, "tools/check_apk.py"), p], capture_output=True).returncode
+    check("make: the check accepts it", tool(good), 0)
+    for name, old, new in (("res/xml/backup.xml", b"", b""), ("res/xml-v28/backup.xml", b"", b""), ("res/xml/extraction.xml", b"", b""), ("AndroidManifest.xml", u("fullBackupContent"), u("fullBackupC0ntent")),
+                           ("AndroidManifest.xml", u("dataExtractionRules"), u("dataExtracti0nRules")), ("res/xml/backup.xml", u("_kyrbis_apk_entry.kr"), u("signing/apk-signing.")),
+                           ("res/xml-v28/backup.xml", u(key), u(key[:-1] + "x")), ("res/xml-v28/backup.xml", u("clientSideEncryption"), u("clientSideEncrypti0n")),
+                           ("res/xml/extraction.xml", u(key), u(key[:-1] + "x")), ("res/xml/extraction.xml", u("disableIfNoEncryptionCapabilities"), u("disableIfNoEncrypti0nCapabilities"))):
+        check(f"make: the check refuses {name} without {old.decode('utf-16-le') or 'being there'}", tool(without(name, old, new)), 1)
+
+    # Which key: krc is a script here that writes down how it was called
+    fake, kr = os.path.join(top, "krc"), os.path.join(top, "kr")
+    os.makedirs(kr + "/src")
+    open(kr + "/src/main.kr", "w").close()
+    open(fake, "w").write(FAKE)
+    os.chmod(fake, 0o755)
+    rules = without("res/xml-v28/backup.xml")
+    keys = os.path.join(tree, "keys")
+
+    def run(*args, **more):
+        for p in (env["LOG"], apk): 
+            if os.path.exists(p): os.remove(p)
+        open(apk, "w").write("an older one")
+        rc, text = make("KRC=" + fake, "KERNRIFT_DIR=" + kr, *args, **{"APK": good, **more})
+        log = open(env["LOG"]).read() if os.path.exists(env["LOG"]) else ""
+        signed = re.findall(r"--apk-key=(\S*)", log) if "--emit=apk" in log else None
+        left = os.path.exists(apk) and open(apk, "rb").read(2) == b"PK"
+        return rc, signed, left, NOTE in text, "error:" in text
+
+    stop, plain = (2, None, False, False, True), (0, [], True, True, False)
+    check("make: no key: krc's own, and a note", run(), plain)
+    check("make: and no keys folder", os.path.exists(keys), False)
+    for v in ("2.12.2", "2.13.0", "3.0", "2.12.10"): check(f"make: krc {v}", run(V=v), plain)
+    for v in ("2.11.0", "2.12.0", "2.9.9", "", "dev"): check(f"make: krc {v!r} would sign with a public key", run(V=v), stop)
+    check("make: a key that was named and is not there: command line", run("KYRBIS_APK_KEY=/none.key"), stop)
+    check("make: environment", run(KYRBIS_APK_KEY="/none.key"), stop)
+    check("make: the default one, named", run("KYRBIS_APK_KEY=keys/kyrbis.key"), stop)
+    check("make: an empty name", (run("KYRBIS_APK_KEY="), run(KYRBIS_APK_KEY="")), (stop, stop))
+    os.makedirs(keys)
+    check("make: an empty keys folder", run(), plain)
+    os.symlink("/none.key", keys + "/kyrbis.key")
+    check("make: the key is a link to nothing", run(), stop)
+    os.remove(keys + "/kyrbis.key")
+    os.makedirs(keys + "/kyrbis.key")
+    check("make: or a folder", run(), stop)
+    os.rmdir(keys + "/kyrbis.key")
+    shutil.copy(own, keys + "/kyrbis.key")
+    check("make: the key is there", run(V="2.11.0"), (0, ["keys/kyrbis.key"], True, False, False))
+    if os.getuid() != 0:
+        os.chmod(keys, 0)
+        check("make: the keys folder is closed", run(), stop)
+        os.chmod(keys, 0o700)
+    shutil.rmtree(keys)
+    os.symlink("/none", keys)
+    check("make: or a link to nothing", run(), stop)
+    os.remove(keys)
+    check("make: no APK without the rules is left, nor an older one", run(APK=rules), (2, [], False, False, True))
+    check("make: krc writes no APK", run(APK="/none"), (2, [], False, False, True))
 
 
 def signer(apk):
