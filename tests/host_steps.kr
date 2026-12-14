@@ -83,6 +83,17 @@ fn core_step(u64 s) -> u64 {
         act_now()
         return 1
     }
+    if ic_streq(s, "isbad") != 0 { println(f"bad {tab_bad(g_tab_cur)}"); return 1 }
+    v = arg(s, "bad", rest); if v != 0 { tab_set_bad(g_tab_cur, 1); ide_say_unsaved(g_tab_cur, 0); return 1 }
+    v = arg(s, "reuse", rest)                                        // all twelve tabs are in use, and this one is the first to go
+    if v != 0 {
+        u64 t = g_tab_cur
+        g_tab_cnt = 12
+        u64 k = 0
+        while k < 12 { if k != t { tab_set_dirty(k, 1) } k = k + 1 }
+        ide_tab_alloc_slot("other.kr")
+        return 1
+    }
     v = arg(s, "flag", rest); if v != 0 { g_act_flags = num(v); return 1 }
     v = arg(s, "ctrl", rest); if v != 0 { ide_core_key(num(v), 1); act_now(); return 1 }
     v = arg(s, "mv", rest); if v != 0 { println(f"mv {ide_host_rename(v, load64(rest))}"); return 1 }

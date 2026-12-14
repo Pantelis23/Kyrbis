@@ -828,6 +828,9 @@ def linux_on(tmp, arch, emu):
     check("console: a file that cannot be opened moves nothing", go("start", "line=big.txt:2: error", "where", "status"), ["line 1", "TOO LARGE (512 KIB IS THE MOST): big.txt"])
 
 
+ACL_DEFAULT = bytes.fromhex("02000000" "01000700ffffffff" "02000700feff0000" "04000500ffffffff" "10000700ffffffff" "20000500ffffffff")   # a folder's: user 65534 rwx
+
+
 def inside(go, get, put, files, new, f, filters):
     """src/save_over.kr: when the old file is written itself, and what each failure leaves."""
     save = lambda *a, **k: go("start", "open=s.kr", "type=a", *a, SAVE, "status", **k)
@@ -857,7 +860,20 @@ def inside(go, get, put, files, new, f, filters):
     node = fresh()
     try: os.setxattr(s, "user.x", b"1")
     except OSError: print("not checked: files with attributes (this disk has none)")
-    else: check("save: a file with attributes, as access lists are, keeps them", (save(), get("s.kr"), os.getxattr(s, "user.x"), os.stat(s).st_ino == node, left()), (ok, "a// s\n", b"1", True, []))
+    else: check("save: a file with attributes, as access lists are, keeps them", (save(), get("s.kr"), os.listxattr(s), os.stat(s).st_ino == node, left()), (ok, "a// s\n", ["user.x"], True, []))
+    fresh()
+    try:
+        for i in range(30): os.setxattr(s, f"user.{i}." + "y" * 100, b"1")
+    except OSError: pass
+    n = len(os.listxattr(s))
+    check("save: a file with very many attributes", (save(), len(os.listxattr(s)), left()), (ok, n, []))
+    node = fresh()
+    try: os.setxattr(files, "system.posix_acl_default", ACL_DEFAULT)
+    except OSError: print("not checked: folders with an access list for new files (this disk has none)")
+    else:
+        os.chmod(s, 0o660)
+        check("save: a file does not get the access list of its folder", (save(), get("s.kr"), os.listxattr(s), os.stat(s).st_ino == node, left()), (ok, "a// s\n", [], True, []))
+        os.removexattr(files, "system.posix_acl_default")
     fresh()
     os.link(s, files + "/twin")
     check("save: both names of a file stay the same file", (save(), get("s.kr"), get("twin"), left()), (ok, "a// s\n", "a// s\n", []))
@@ -901,7 +917,20 @@ def inside(go, get, put, files, new, f, filters):
             check(f"save: a damaged file and a read-only one, {a} first", r, ["quit 0", damaged + ". CLOSE AGAIN TO DROP IT", "quit 1"])
         r = go("start", f"tab=s.kr={f}", ftruncate, SAVE, "chmod=256=" + s, SAVE, "status", "chmod=384=" + s, "close=s.kr", "status")
         check("save: a damaged file that is then read-only is still damaged", r, [damaged, damaged + ". CLOSE AGAIN TO DROP IT"])
+        r = go("start", f"tab=s.kr={f}", ftruncate, SAVE, "type=b", "chmod=256=" + s, SAVE, "status")
+        check("save: nor does typing make it whole", r, [damaged])
+        os.chmod(s, 0o600)
         os.chmod(files + "/ro.kr", 0o600); os.unlink(files + "/ro.kr")
+    r = go("start", f"tab=s.kr={f}", "bad=0", "status", SAVE, "status", "type=b", "chmod=256=" + s, SAVE, "status", "chmod=384=" + s) if os.getuid() != 0 else None
+    check("save: a file that was damaged and then saved is whole", r, None if r is None else [damaged] + ok + bad)
+    for what, step in (("opened again", "open=s.kr"), ("in a tab that had another one", "reuse=s.kr")):
+        r = go("start", "open=s.kr", "bad=1", step, "isbad")
+        check(f"save: a file {what} is whole", r, ["bad 0"])
+    greek = "\u03a9" * 40 + "a.kr"
+    put(greek, "// g\n"); os.link(files + "/" + greek, files + "/twin2")
+    r = go("start", f"tab={greek}={f}", ftruncate, SAVE, "status")
+    check("save: a long name is not cut inside a letter", r, ["COULD NOT SAVE ..." + greek[-31:] + ": THE FILE IS DAMAGED, ONLY THIS TAB HAS THE TEXT"])
+    os.unlink(files + "/twin2"); os.unlink(files + "/" + greek)
     long = "d" * 60 + "/" + "e" * 40 + ".kr"
     put(long, "// l\n"); os.link(files + "/" + long, files + "/twin2")
     r = go("start", f"tab={long}={f}", ftruncate, "quit", "status")
@@ -917,6 +946,12 @@ PINNED = [
     ("win_files.kr", 'return wf_bool("FlushFileBuffers", fd, 0, 0, 0, 0)'),
     ("win_files.kr", "a[0] = real; a[1] = tmp; a[2] = was; a[3] = 0;"),
     ("win_files.kr", "u64 how = 3 "),
+    ("win_files.kr", "return wf_handle(path, access, 1, how)"),
+    ("win_files.kr", "store32(was + n, 0x646C6F2E) "),
+    ("main_linux.kr", "if n == 0 - 34 { return 0 }"),
+    ("main_macos.kr", "if acl == 0 { acl = acl_get_file(tmp, 0x100) }"),
+    ("main_macos.kr", "u64 pool = call_ptr(p_pool_push)"),
+    ("main_macos.kr", "if scr[2] >= 480 && scr[2] < win_w { win_w = scr[2] }"),
     ("win_files.kr", "if (flags & 0x40) != 0 { how = 2; if (flags & 0x80) != 0 { how = 1 } }"),
     ("win_files.kr", "if r != 0 || n >= 1000 || (wf_attr(path) & 0x400) != 0 { return 0 }"),
     ("win_files.kr", "!= 0 { lx_unlink(was); return 0 }"),

@@ -414,7 +414,11 @@ fn ide_say_unsaved(u64 i, u64 r) {
     u64 sp = ic_strcpy(g_status_msg, "COULD NOT SAVE ", 150)
     u64 name = tab_fname(i)
     u64 n = ic_strlen(name)
-    if n > 62 { sp = ic_strcat(g_status_msg, sp, "...", 150); name = name + n - 59 }
+    if n > 62 {
+        sp = ic_strcat(g_status_msg, sp, "...", 150)
+        name = name + n - 59
+        while (load8(name) & 0xC0) == 0x80 { name = name + 1 }               // not in the middle of a letter
+    }
     sp = ic_strcat(g_status_msg, sp, name, 150)
     if tab_bad(i) != 0 { ic_strcat(g_status_msg, sp, ": THE FILE IS DAMAGED, ONLY THIS TAB HAS THE TEXT", 158) }
     else if r == 2 { ic_strcat(g_status_msg, sp, ": THAT FILE EXISTS, RENAME THIS ONE", 158) }

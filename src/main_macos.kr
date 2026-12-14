@@ -158,9 +158,11 @@ fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
     if fstat(fd, st) != 0 || load32(st + 16) != uid || load32(st + 20) != gid { return 0 }
     return 1
 }
-// Gives the new file the old one's attributes. An access list may forbid to delete or rename, so a file with one is kept.
+// Gives the new file the old one's attributes. An access list may forbid to delete or rename, so a file with one is kept;
+// and the new file may have got one from its folder that the old one does not have.
 fn lx_alike(u64 real, u64 tmp) -> u64 {
     u64 acl = acl_get_file(real, 0x100)                   // ACL_TYPE_EXTENDED
+    if acl == 0 { acl = acl_get_file(tmp, 0x100) }
     if acl != 0 { acl_free(acl); return 0 }
     if copyfile(real, tmp, 0, 4) < 0 { return 0 }         // COPYFILE_XATTR
     return 1
