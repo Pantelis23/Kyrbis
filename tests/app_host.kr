@@ -13,6 +13,8 @@
 //   noclip           Android does not take the clip; backup=<0|1> what apk_backup_possible says
 //   req=<n>          g_key_req; facts fp2 earlier size   print what the panel goes by
 //   wiped=<key>      how many copies of it the last step has left in memory
+//   find=<key>       the same, right after apk_key_find
+//   install=<key>    the same, right after apk_key_install of apk-signing.new
 //   log              from now on print what is done to files: @open, @write, @fsync, @mkdir, @rename, @unlink, and @krc
 //   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count
 //   state key        print; make = what the first export does with the key; note = the panel and its message; panel=<n> busy=<n> set g_key_ui, g_run_busy
@@ -195,6 +197,16 @@ fn leftovers(u64 key) -> u64 {
     return find_text(here - 65536, 65000, key + 24) + find_text(g_clip_buf, 4096, key + 24)
 }
 
+// Calls it so far down the stack that leftovers sees all of it
+fn deep(u64 install) {
+    u8[2048] room
+    u8[KEY_PATH] p
+    store8(room, 0)
+    if install == 0 { apk_key_find(p); return }
+    key_stage(p)
+    apk_key_install(p)
+}
+
 fn step(u64 s) {
     u64[1] rest
     u64 v = 0
@@ -219,6 +231,8 @@ fn step(u64 s) {
     if ic_streq(s, "earlier") != 0 { println(f"earlier {g_key_kept_n}"); say(g_key_kept_fp); return }
     if ic_streq(s, "size") != 0 { println(f"size {own_files_size()}"); return }
     if ic_streq(s, "fp2") != 0 { say(g_key_fp2); return }
+    v = arg(s, "find", rest); if v != 0 { deep(0); v = leftovers(v); println(f"left {v}"); return }
+    v = arg(s, "install", rest); if v != 0 { deep(1); v = leftovers(v); println(f"left {v}"); return }
     v = arg(s, "wiped", rest); if v != 0 { println(f"left {leftovers(v)}"); return }
     v = arg(s, "backup", rest); if v != 0 { backup = num(v); return }
     v = arg(s, "req", rest); if v != 0 { g_key_req = num(v); return }

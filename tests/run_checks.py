@@ -1903,7 +1903,12 @@ def key_panel(a):
         for n, t in (("1", KEY1), ("2", KEY2), ("3", KEY3)):
             place(a, {OLD: KEY1, k + "01": KEY2})
             check(f"memory: {what} leaves no key ({n})", a.go("sdk=28", *steps, f"wiped={t}")[-1], "left 0")
+    place(a, {STAGE: KEY3, OLD: KEY1[:20], **{KEPT + f"bad{n:02}": "x" for n in range(1, 100)}})
+    check("memory: nor does a RESTORE that is refused", a.go("sdk=28", f"install={KEY3}"), ["left 0"])
+    r = a.go("sdk=28", RESTORE, "do", "con")
+    check("RESTORE: no number is free for the key that is here", r[1:], ["error: the key that is here could not be kept; nothing was changed"])
     place(a, {OLD: KEY1, NEW: KEY2})
+    for t in (KEY1, KEY2): check("memory: nor does a look at the two places", a.go(f"find={t}")[-1], "left 0")
     for t in (KEY1, KEY2): check("memory: nor does the choice between two", a.go("sdk=28", "req=2", PICK, "do", f"wiped={t}")[-1], "left 0")
     a.reset()
 
@@ -1951,11 +1956,11 @@ def old_outputs(a):
     for how, name in ((zipfile.ZIP_DEFLATED, "packed"), (zipfile.ZIP_STORED, "order")):
         with zipfile.ZipFile(os.path.join(a.dir, name), "w") as w:
             if name == "order": w.writestr("a", "x")
-            w.writestr("AndroidManifest.xml", z.read("AndroidManifest.xml"), how)
+            w.writestr("AndroidManifest.xml", z.read("AndroidManifest.xml"), how, 0)     # level 0: its text is there as it is
     shutil.rmtree(a.nb + "/out")
     put(first, made[first]); put("ide_out.elf", b"x")
     put(third, made[third]); os.makedirs(a.nb + "/out"); open(a.nb + "/out/" + third, "w").write("another")
-    stay = {"other.apk": made[first], "x.apk": b"PK\3\4", "sub/" + second: made[second], "notes.txt": b"x", third: made[third]}
+    stay = {"other.apk": made[first], "x.apk": b"PK\3\4", "sub/" + second: made[second], "Secant.apk": made[second], "notes.txt": b"x", third: made[third]}
     for n, b in stay.items(): put(n, b)
     os.symlink(os.path.join(a.files, "sub", second), os.path.join(a.files, second))
     a.go("boot", "do")
