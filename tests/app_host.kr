@@ -3,16 +3,14 @@
 // The libc functions it uses on Android are plain system calls here, the clipboard is the file <files dir>/../clip, and
 // an exported APK is copied to <files dir>/../out. krc itself runs through the real loader. Steps:
 //   start            open the project, as the first onCreate does
-//   tab=<name>=<f>   puts the text of the file <f> into the tab <name>, as typing would
-//   open=<name> dir=<path> del=<name> tpl=<n> new=<name> rename=<name> close=<name>
 //   act=<n>          what the render thread does with these action flags; the job it starts stays waiting
 //   do               what the compile thread does
-//   full noexport   from now on no file can grow / the copy to Downloads fails
+//   full noexport badlist   from now on no file can grow / the copy to Downloads fails / no folder can be read to its end
 //   intruder         a key file appears while krc makes the first key
-//   type=<text> undo  in the open tab
 //   clipbuf          the length and first byte of the editor's own clipboard
 //   syncs            how many files and folders were synced to the disk since the last time
-//   tabs con status state key files   print; make = apk_key_make; panel=<n> busy=<n> set g_key_ui, g_run_busy
+//   state key        print; make = apk_key_make; panel=<n> busy=<n> set g_key_ui, g_run_busy
+// and those of host_steps.kr.
 import "../src/font_data_24.kr"
 import "../src/fb_renderer.kr"
 import "../src/elf_check.kr"
@@ -22,12 +20,14 @@ import "../src/project.kr"
 import "../src/key_store.kr"
 import "../src/apk_job.kr"
 import "../src/ide_core.kr"
+import "host_steps.kr"
 import "std/args.kr"
 
 static u64[1] err
 static u64 g_running = 1
 static u64 noexport = 0
 static u64 intruder = 0
+static u64 badlist = 0
 fn sc(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) -> i64 {
     i64 r = syscall_raw(n, a, b, c, d, e, f)
     if r < 0 { store64(err, 0 - r); return 0 - 1 }
@@ -83,6 +83,7 @@ fn opendir(u64 path) -> u64 {
 fn readdir(u64 d) -> u64 {
     if load64(d + 8) >= load64(d + 16) {
         i64 n = sc(61, load64(d), d + 24, 32768, 0, 0, 0)
+        if badlist != 0 && n == 0 { store64(err, 5); return 0 }
         if n <= 0 { return 0 }
         store64(d + 8, 0); store64(d + 16, n)
     }
@@ -119,34 +120,19 @@ fn apk_export_to_downloads(u64 src, u64 name) -> u64 {
     return 1
 }
 
-static u8[1024] val
-// The text after `name=` in this step, up to the next `=`; 0 when the step is another one. *rest is what follows.
-fn arg(u64 step, u64 name, u64 rest) -> u64 {
-    u64 n = ic_strlen(name)
-    u64 i = 0
-    while i < n { if load8(step + i) != load8(name + i) { return 0 } i = i + 1 }
-    if load8(step + n) != '=' { return 0 }
-    ic_strcpy(val, step + n + 1, 1024)
-    store64(rest, 0)
-    i = 0
-    while load8(val + i) != 0 {
-        if load8(val + i) == '=' { store8(val + i, 0); store64(rest, val + i + 1); break }
-        i = i + 1
-    }
-    return val
-}
-fn num(u64 s) -> u64 { u64 v = 0; u64 i = 0; while load8(s + i) != 0 { v = v * 10 + load8(s + i) - 48; i = i + 1 } return v }
-
 fn act_now() { u64 a = g_act_flags; g_act_flags = 0; apk_actions(a) }
-fn prompt(u64 mode, u64 text) {
-    ic_prompt_open(mode, text)
-    ic_prompt_submit()
-    act_now()
+fn h_read(u64 path, u64 buf, u64 cap) -> u64 {
+    i64 fd = open(path, 0, 0)
+    u64 n = read(fd, buf, cap)
+    close(fd)
+    return n
 }
+fn h_chmod(u64 path, u64 mode) { sc(53, 0 - 100, path, mode, 0, 0, 0) }
 
 fn step(u64 s) {
     u64[1] rest
     u64 v = 0
+    if core_step(s) != 0 { return }
     if ic_streq(s, "start") != 0 { ic_strcpy(g_data_dir, g_int_dir, 512); ide_project_start(); return }
     if ic_streq(s, "do") != 0 { println(f"job {job_do(alloc(16384))} busy {g_run_busy}"); return }
     if ic_streq(s, "full") != 0 {
@@ -156,50 +142,17 @@ fn step(u64 s) {
         sc(164, 1, lim, 0, 0, 0, 0)
         return
     }
+    if ic_streq(s, "badlist") != 0 { badlist = 1; return }
     if ic_streq(s, "noexport") != 0 { noexport = 1; return }
     if ic_streq(s, "intruder") != 0 { intruder = 1; return }
-    if ic_streq(s, "tabs") != 0 {
-        u64 i = 0
-        while i < g_tab_cnt {
-            if i == g_tab_cur { print_str(">") }
-            print_str(tab_fname(i)); println(f" {tab_len(i)} {tab_dirty(i)}")
-            i = i + 1
-        }
-        return
-    }
     if ic_streq(s, "clipbuf") != 0 { println(f"clip {g_clip_len} {load8(g_clip_buf)}"); return }
-    if ic_streq(s, "undo") != 0 { ic_undo(); return }
     if ic_streq(s, "syncs") != 0 { println(f"syncs {syncs}"); syncs = 0; return }
-    if ic_streq(s, "con") != 0 { write(1, g_con_buf, g_con_len); return }
-    if ic_streq(s, "status") != 0 { say(g_status_msg); return }
     if ic_streq(s, "state") != 0 { println(f"run {g_run_state} exit {g_run_exit}"); return }
     if ic_streq(s, "key") != 0 { println(f"key {g_key_state} exists {apk_key_exists()}"); say(g_key_fp); return }
-    if ic_streq(s, "files") != 0 { u64 i = 0; while i < g_proj_cnt { say(g_proj_pool + i * 128); i = i + 1 } return }
     if ic_streq(s, "make") != 0 { u64 o = alloc(16384); if apk_key_make(o, 16380) == 0 { say(g_key_fp) } else { say(o) } return }
     v = arg(s, "act", rest); if v != 0 { apk_actions(num(v)); return }
-    v = arg(s, "tpl", rest); if v != 0 { ide_load_template(num(v)); act_now(); return }
-    v = arg(s, "type", rest); if v != 0 { while load8(v) != 0 { ide_core_key(load8(v), 0); v = v + 1 } return }
-    v = arg(s, "new", rest); if v != 0 { prompt(2, v); return }
-    v = arg(s, "rename", rest); if v != 0 { prompt(1, v); return }
-    v = arg(s, "dir", rest); if v != 0 { prompt(4, v); return }
-    v = arg(s, "open", rest); if v != 0 { ic_strcpy(g_req_open_fname, v, 124); apk_actions(8); return }
-    v = arg(s, "del", rest); if v != 0 { ic_strcpy(g_req_del_fname, v, 124); apk_actions(64); return }
-    v = arg(s, "close", rest); if v != 0 { ide_tab_close_saved(ide_tab_find(v)); act_now(); return }
     v = arg(s, "panel", rest); if v != 0 { g_key_ui = num(v); return }
     v = arg(s, "busy", rest); if v != 0 { g_run_busy = num(v); return }
-    v = arg(s, "tab", rest)
-    if v != 0 {
-        ide_host_open(v)
-        u64 t = ide_tab_alloc_slot(v)
-        if t > 11 { return }
-        i64 fd = open(load64(rest), 0, 0)
-        u64 n = read(fd, tab_buf(t), 500000)
-        close(fd)
-        store8(tab_buf(t) + n, 0)
-        tab_set_len(t, n)
-        tab_set_dirty(t, 1)
-        return
-    }
     say("BAD step"); say(s)
     exit(96)
 }

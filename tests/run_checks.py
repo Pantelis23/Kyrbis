@@ -33,10 +33,14 @@ BUILD_TMP = []
 
 
 def build(name, arch, out):
-    text = open(os.path.join(ROOT, "tests", name)).read()
-    text = text.replace('"std/', f'"{STD}/').replace('"../src/', f'"{ROOT}/src/')
+    shell = open(os.path.join(ROOT, "src/main_linux.kr")).read()
+    check("build: the Linux shell has its main", shell.count("\nfn main() -> u64 {"), 1)
+    shell = shell.replace("\nfn main() -> u64 {", "\nfn shell_main() -> u64 {")
+    for n, text in ((name, None), ("host_steps.kr", None), ("main_linux.kr", re.sub(r'import "(?=\w+\.kr")', f'import "{ROOT}/src/', shell))):
+        text = text or open(os.path.join(ROOT, "tests", n)).read()
+        text = text.replace('"../src/main_linux.kr"', '"main_linux.kr"').replace('"std/', f'"{STD}/').replace('"../src/', f'"{ROOT}/src/')
+        open(os.path.join(BUILD_TMP[0], n), "w").write(text)
     src = os.path.join(BUILD_TMP[0], name)
-    open(src, "w").write(text)
     krc("--arch=" + arch, "--target=linux", src, "-o", out)
 
 
@@ -52,6 +56,7 @@ def main():
         threads(tmp)
         jni()
         shells(tmp)
+        linux_files(tmp)
         elf(tmp, run)
         app(tmp)
         fork_build(tmp)
@@ -485,10 +490,13 @@ def project_names(a):
         r = a.go("start", "open=lib.kr", "rename=" + n, "status", SAVE)
         check(f"names: RENAME to {n} is refused", (r == ["THERE IS A FILE OF THAT NAME ALREADY"] or n == "lib.kr", files() == was), (True, True))
     for n in ("./main.kr", "../x.kr", "/x.kr", "a//b.kr", "lib/", ".", "..", "a/../main.kr", "x.", "x ", "lib./x.kr", "C:x.kr", "main.kr::$DATA",
-              "_kyrbis_apk_entry.kr", "std\\..\\main.kr"):
+              "_kyrbis_apk_entry.kr", "std\\..\\main.kr", "a\tb.kr", "nul.kr", "NUL", "con.x.kr", "lib/Aux.kr", "prn .kr", "com1.kr", "LPT9", "conin$", "nul/x.kr"):
         want = ["THAT IS NOT A NAME FOR A FILE IN THE PROJECT"]
         r = a.go("start", "new=" + n, "status", SAVE), a.go("start", "open=lib.kr", "rename=" + n, "status", SAVE)
         check(f"names: {n} is refused", (r, files() == was, os.path.exists(os.path.join(a.dir, "x.kr"))), ((want, want), True, False))
+    r = a.go("start", "new=nulx.kr", "new=com.kr", "new=com10.kr", "new=cons.kr", "new=lpt.kr", "files")
+    check("names: not every name that begins so", [n for n in ("nulx.kr", "com.kr", "com10.kr", "cons.kr", "lpt.kr") if a.get(n) is None], [])
+    for n in ("nulx.kr", "com.kr", "com10.kr", "cons.kr", "lpt.kr"): os.remove(os.path.join(a.files, n))
     os.mkdir(os.path.join(a.files, "Lib.KR"))          # taken on the disk, and listed in another case only
     check("names: the same name in another case", a.go("start", "open=lib.kr", "open=main.kr", "new=Lib.KR", "tabs"), ["main.kr 8 0", ">lib.kr 7 0"])
     os.rmdir(os.path.join(a.files, "Lib.KR"))
@@ -497,7 +505,7 @@ def project_names(a):
     check("names: a folder", (r[0], len(r), r[1][-6:], files() == was), (">main.kr 8 0", 2, "folder", True))
     r = a.go("start", "new=lib/deep/x.kr", "tabs", "status", "rename=other/y.kr", "tabs")
     check("names: folders are made", (r[0], a.get("lib/deep/x.kr"), a.get("other/y.kr")), ("main.kr 8 0", None, "// KernRift module\n\n"))
-    r = a.go("start", "new=n.kr", "del=n.kr", "rename=m.kr", "tabs", "status")
+    r = a.go("start", "new=n.kr", "rename=main.kr/m.kr", "tabs", "status")
     check("names: a rename that fails changes nothing", (r[1], r[2]), (">n.kr 20 0", "COULD NOT RENAME n.kr"))
     for n in ("/sys/devices/system/cpu/online", "/sys/kernel/uevent_seqnum"):        # 4096 bytes, says lseek, but fewer come
         if os.path.exists(n):
@@ -585,6 +593,223 @@ def project_dirs(a):
     a.reset()
 
 
+    closing(a)
+    deleting(a)
+    folders(a)
+    console(a.go, a.files, a.reset)
+
+
+def closing(a):
+    """Closing tabs and the program, and the second request that drops what cannot be saved."""
+    a.put("main.kr", "// mine\n"); a.put("b.kr", "// b\n")
+    f = a.put(os.path.join(a.dir, "f"), "// edited\n")
+    x, y = f"tab=x.kr={f}", f"tab=y.kr={f}"
+    drop = lambda n: f"COULD NOT SAVE {n}. CLOSE AGAIN TO DROP IT"
+    for how in ("x", "ctrl=119", "close=main.kr"):
+        a.put("main.kr", "// mine\n")
+        r = a.go("start", "open=b.kr", f"tab=main.kr={f}", how, "tabs")
+        check(f"closing: {how} saves the tab", (r, a.get("main.kr")), ([">b.kr 5 0"], "// edited\n"))
+        r = a.go("start", "open=b.kr", "open=main.kr", "type=a", "full", how, "status", how, "tabs")
+        check(f"closing: {how} twice drops it", (r, a.get("main.kr")), ([drop("main.kr"), ">b.kr 5 0"], "// edited\n"))
+    r = a.go("start", x, y, "full", "close=x.kr", "close=y.kr", "status", "tabs")
+    check("closing: twice is for one tab only", (r[0], len(r)), (drop("y.kr"), 4))
+    r = a.go("start", x, y, "full", "close=x.kr", "close=x.kr", "close=y.kr", "status", "tabs")
+    check("closing: nor for the one that takes its place", (r[0], r[1:]), (drop("y.kr"), ["main.kr 10 0", ">y.kr 10 1"]))
+    check("closing: a new file is listed then", a.go("start", x, "files", "close=x.kr", "files").count("x.kr"), 1)
+    os.remove(os.path.join(a.files, "x.kr"))
+    check("closing: the program saves", (a.go("start", x, "quit", "quit"), a.get("x.kr")), (["quit 1", "quit 1"], "// edited\n"))
+    os.remove(os.path.join(a.files, "x.kr"))
+    r = a.go("start", x, "full", "quit", "status", "type=a", "quit", "close=x.kr", "quit", "quit")
+    check("closing: the program asks twice", (r, a.get("x.kr")), (["quit 0", drop("x.kr"), "quit 0", "quit 0", "quit 1"], None))
+    check("closing: a template's request to be saved ends with it", a.go("flag=2", "start", "flags"), ["flags 0"])
+    check("closing: the tab that is never shown has an end", a.go("scratch"), ["scratch 1"])
+    for i in range(12): a.put(f"t{i}.kr", "// t\n")
+    r = a.go("start", *(f"open=t{i}.kr" for i in range(11)), "type=a b", SAVE, "open=t11.kr", "undo", "tabs")
+    check("closing: no undo when a tab is used again", (len(r), ">t11.kr 5 0" in r), (12, True))
+    a.reset()
+    a.put("main.kr", "// mine\n"); a.put(os.path.join(a.dir, "f"), "// edited\n")
+    r = a.go("start", x, "rename=w.kr", "tabs", "status")
+    check("closing: a new file gets another name before it is written", (r, a.get("w.kr")), (["main.kr 8 0", ">w.kr 10 0", "SAVED ALL OPEN TABS"], "// edited\n"))
+    os.chmod(os.path.join(a.files, "w.kr"), 0o444)
+    if os.getuid() != 0:
+        r = a.go("start", "open=w.kr", "type=a", SAVE, "status")
+        check("closing: a read-only file is not replaced", (r, a.get("w.kr")), (["COULD NOT SAVE w.kr"], "// edited\n"))
+    a.reset()
+
+
+def deleting(a):
+    a.put("main.kr", "// mine\n"); a.put("lib/x.kr", "// x\n")
+    r = a.go("start", "open=lib/x.kr", "type=a", "del=lib/x.kr", "tabs", "files")
+    check("deleting: the tab goes too", (r, a.get("lib/x.kr")), ([">main.kr 8 0", "main.kr"], None))
+    r = a.go("start", "del=main.kr", "tabs", "files", SAVE, "quit")
+    check("deleting: the only open file does not come back", (r, a.get("main.kr")), ([">new_1.kr 0 0", "quit 1"], None))
+    a.put("main.kr", "// mine\n"); a.put("lib/x.kr", "// x\n")
+    if os.getuid() != 0:
+        r = a.go("start", "open=lib/x.kr", "type=a", f"chmod={0o500}={a.files}/lib", "del=lib/x.kr", "status", "tabs", f"chmod={0o700}={a.files}/lib")
+        check("deleting: a file that cannot be deleted keeps its tab", (r, a.get("lib/x.kr")), (["COULD NOT DELETE lib/x.kr", "main.kr 8 0", ">lib/x.kr 6 1"], "// x\n"))
+    a.reset()
+
+
+def folders(a):
+    """OPEN DIR and back."""
+    a.put("main.kr", "// mine\n"); a.put("a.kr", "// a\n")
+    f = a.put(os.path.join(a.dir, "f"), "// edited\n")
+    other, csv = os.path.join(a.dir, "other"), a.put(os.path.join(a.dir, "csv", "data.csv"), "precious\n")
+    a.put(other + "/main.kr", "// other\n")
+    there = os.path.dirname(csv)
+    back = "COULD NOT SAVE data.csv: THAT FILE EXISTS, RENAME THIS ONE THERE; THE FOLDER WAS NOT CHANGED"
+    r = a.go("start", "open=a.kr", "new=data.csv", "dir=" + there, "status", "tabs", "type=b", SAVE, "status")
+    check("folders: one that cannot take all tabs keeps none", (r, sorted(os.listdir(there)), open(csv).read(), a.get("data.csv")),
+          ([back, "main.kr 8 0", "a.kr 5 0", ">data.csv 20 0", "SAVED ALL OPEN TABS"], ["data.csv"], "precious\n", "// KernRift module\n\nb"))
+    os.remove(os.path.join(a.files, "data.csv"))
+    if os.getuid() != 0:
+        r = a.go("start", "new=data.csv", f"chmod={0o300}={a.files}", "dir=" + there, "type=b", SAVE, "status", f"chmod={0o700}={a.files}")
+        check("folders: the way back works also when the old one cannot be listed", (r, open(csv).read(), a.get("data.csv")),
+              (["SAVED ALL OPEN TABS"], "precious\n", "// KernRift module\n\nb"))
+    r = a.go("start", f"tab=main.kr={f}", "full", "dir=" + other, "type=ab", "dir=" + other, "status", "tabs", "dir=" + other, "tabs")
+    check("folders: what was typed since is not dropped unasked", r, ["COULD NOT SAVE main.kr. OPEN DIR AGAIN TO DROP IT", ">main.kr 12 1", ">main.kr 9 0"])
+    r = a.go("start", "badlist", "dir=" + other, "status")
+    check("folders: one that cannot be read to its end", r, ["CANNOT OPEN THE FOLDER " + other])
+    long = os.path.join(a.dir, *["l" * 60] * 5)
+    a.put(long + "/main.kr", "// long\n")
+    if len(long) < 500:
+        check("folders: one whose name is longer than the line", a.go("start", "enter=" + long, "files"), ["enter 0", *a.go("start", "files")])
+    os.mkdir(os.path.join(a.files, "sub"))
+    r = a.go("start", "open=sub", "status", "tabs")
+    check("folders: a folder is not a file", (r[0][-3:], r[1:]), ("sub", [">main.kr 8 0"]))
+    if os.path.isdir("/sys/kernel"):                                       # a folder that says it is 0 bytes long
+        os.symlink("/sys/kernel", os.path.join(a.files, "sys"))
+        check("folders: nor is an empty one", a.go("start", "open=sys", "status", "tabs"), ["COULD NOT OPEN sys", ">main.kr 8 0"])
+        os.remove(os.path.join(a.files, "sys"))
+    a.put("n" * 130 + ".kr", "")
+    check("folders: a name that is too long is not listed", [n for n in a.go("start", "files") if n[0] == "n"], [])
+    check("folders: a rename replaces nothing", (a.go("start", "mv=a.kr=main.kr"), a.get("main.kr")), (["mv 0"], "// mine\n"))
+    a.reset()
+
+
+def console(go, files, reset):
+    """A click on a line of krc's output: the file is one tab, however krc names it."""
+    reset()
+    for n in ("main.kr", "lib.kr", "src/x.kr"):
+        os.makedirs(os.path.dirname(os.path.join(files, n)), exist_ok=True)
+        open(os.path.join(files, n), "w").write("// 1\n// 2\n// 3\n")
+    for n in (files + "/main.kr", "main.kr", "./main.kr"):
+        check(f"console: main.kr as {'the folder + ' if n[0] == '/' else ''}{os.path.basename(n)}", go("start", "open=lib.kr", f"line={n}:2:4: error: x", "where", "tabs"),
+              ["line 2", ">main.kr 15 0", "lib.kr 15 0"])
+    check("console: a file that is not open", go("start", f"line={files}/src/x.kr:3: error", "where", "tabs"), ["line 3", "main.kr 15 0", ">src/x.kr 15 0"])
+    for n in ("/etc/passwd", "../x.kr", files + "/../x.kr", files + "x/main.kr", files + "src/x.kr", "none.kr", "note", "/main.kr"):
+        check(f"console: {n[-12:]} is not a file of the project", go("start", f"line={n}:2: error", "where", "tabs", "status"), ["line 1", ">main.kr 15 0", *go("start", "status")])
+    reset()
+
+
+def linux_files(tmp):
+    """src/main_linux.kr's files, with the real functions: what is on the disk when a save fails."""
+    arch = {"x86_64": "x86_64", "aarch64": "arm64"}.get(os.uname().machine)
+    if arch is None or sys.platform != "linux": return                   # shells() has said so
+    exe, d = os.path.join(tmp, "lhost"), os.path.join(tmp, "lproj")
+    build("linux_host.kr", arch, exe)
+    files = d + "/p"
+
+    def reset():
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(files)
+
+    def go(*steps, at=files, cwd=None):
+        r = subprocess.run(["timeout", "20", exe, at, *steps], capture_output=True, cwd=cwd)
+        t = r.stdout.decode(errors="replace").splitlines()
+        return t if r.returncode == 0 else [r.returncode, *t]
+
+    def get(n):
+        p = os.path.join(files, n)
+        return open(p).read() if os.path.exists(p) else None
+
+    def put(p, text):
+        p = os.path.join(files, p)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(text)
+        return p
+    reset()
+    old, new = "// old\n" * 1200, "// new\n" * 1100                      # both longer than the 4096 bytes that `full` allows
+    f = put("../new", new)
+    put("main.kr", old)
+    put("b.kr", "// b\n")
+    r = go("start", "open=b.kr", f"tab=main.kr={f}", "full", "close=main.kr", "status", "close=main.kr", "tabs")
+    check("linux: a save that fails leaves the old file whole", (r, get("main.kr") == old, sorted(os.listdir(files))),
+          (["COULD NOT SAVE main.kr. CLOSE AGAIN TO DROP IT", ">b.kr 5 0"], True, ["b.kr", "main.kr"]))
+    r = go("start", f"tab=z.kr={f}", "full", SAVE, "status")
+    check("linux: and no half new one", (r, sorted(os.listdir(files))), (["COULD NOT SAVE z.kr"], ["b.kr", "main.kr"]))
+    os.makedirs(d + "/real")
+    os.replace(files + "/main.kr", d + "/real/m")
+    os.chmod(d + "/real/m", 0o751)
+    os.symlink("../real/m", files + "/main.kr")
+    go("start", f"tab=main.kr={f}", SAVE)
+    check("linux: a link stays one, and the permissions stay", (os.path.islink(files + "/main.kr"), get("main.kr") == new, oct(os.stat(files + "/main.kr").st_mode & 0o7777),
+          os.listdir(d + "/real"), sorted(os.listdir(files))), (True, True, "0o751", ["m"], ["b.kr", "main.kr"]))
+    if os.getuid() != 0:
+        node = os.stat(d + "/real/m").st_ino
+        os.chmod(files, 0o500)
+        r = go("start", "type=a", SAVE, "status")
+        os.chmod(files, 0o700)
+        check("linux: the new file is made beside the one the link points to", (r, get("main.kr") == "a" + new, os.stat(d + "/real/m").st_ino != node), (["SAVED ALL OPEN TABS"], True, True))
+        put("main.kr", new)
+        os.chmod(d + "/real/m", 0o444)
+        r = go("start", "type=a", SAVE, "status")
+        check("linux: a read-only file is not replaced", (r, get("main.kr") == new), (["COULD NOT SAVE main.kr"], True))
+        os.chmod(d + "/real/m", 0o644)
+        open(d + "/real/m", "w").write(old)
+        os.chmod(d + "/real", 0o500)                                      # no file can be made beside it
+        r = go("start", f"tab=main.kr={f}", "full", SAVE, "status")
+        check("linux: written inside, the old text comes back", (r, get("main.kr") == old), (["COULD NOT SAVE main.kr"], True))
+        r = go("start", f"tab=main.kr={f}", SAVE, "status")
+        check("linux: written inside, shorter than before", (r, get("main.kr") == new), (["SAVED ALL OPEN TABS"], True))
+        os.chmod(d + "/real", 0o700)
+    put("new2", "precious")
+    check("linux: a new file replaces none", (go("start", "mv=b.kr=new2", "new=new2", SAVE, "tabs")[0], get("new2"), get("b.kr")), ("mv 0", "precious", "// b\n"))
+    os.mkdir(files + "/sub")
+    r = go("start", "open=sub", "status", "tabs")
+    check("linux: a folder is not a file", (r[0][-3:], r[1:]), ("sub", [f">main.kr {len(new)} 0"]))        # some say it is large
+    for n in ("/sys/devices/system/cpu/online", "/sys/kernel/uevent_seqnum"):
+        if os.path.exists(n):
+            os.symlink(n, files + "/short.txt")
+            check("linux: nor half a file", go("start", "open=short.txt", "status"), ["COULD NOT OPEN short.txt"])
+            break
+    other = d + "/other"
+    put(other + "/data.csv", "precious\n")
+    r = go("start", "new=data.csv", "dir=" + other, "status", "type=b", SAVE)
+    check("linux: OPEN DIR and back", (r, open(other + "/data.csv").read(), os.listdir(other), get("data.csv")),
+          (["COULD NOT SAVE data.csv: THAT FILE EXISTS, RENAME THIS ONE THERE; THE FOLDER WAS NOT CHANGED"], "precious\n", ["data.csv"], "// KernRift module\n\nb"))
+    check("linux: one that is no folder", go("start", "dir=" + other + "/data.csv", "status", "tabs")[:1], ["CANNOT OPEN THE FOLDER " + other + "/data.csv"])
+    check("linux: nor does it stay half entered", go("start", "enter=" + other + "/data.csv", "files"), ["enter 0", *go("start", "files")])
+    r = go("start", "del=b.kr", "files")
+    check("linux: delete", ("b.kr" in r, os.path.exists(files + "/b.kr")), (False, False))
+    console(go, files, reset)
+    open(files + "/main.kr", "w").write("// 1\n// 2\n")
+    for at, cwd, n in ((".", files, "./main.kr"), ("./p", d, "./p/main.kr"), ("p", d, "./p/main.kr"), ("./p/", d, "./p//main.kr"), ("p", d, "p\\main.kr")):
+        check(f"console: folder {at}, {n}", go("start", f"line={n}:2:1: error", "where", "tabs", at=at, cwd=cwd), ["line 2", ">main.kr 10 0"])
+
+
+# What cannot be run here: these lines were read and tried once, and must not change unnoticed.
+PINNED = [
+    ("main_win.kr", "if (w64_c1(p_GetFileAttributesA, path) & 0xFFFFFFFF) != 0xFFFFFFFF { return 1 }"),
+    ("main_win.kr", "if (w64_call(p_ReplaceFileA, args, 6) & 0xFFFFFFFF) == 0 { ok = 0 }"),
+    ("main_win.kr", "if et == 4 { if ide_quit() != 0 { win_x11_close(xw); return 0 } }"),
+    ("main_linux.kr", "if et == 4 { if ide_quit() != 0 { kr_x11_close(xw); return 0 } }"),
+    ("main_linux.kr", "if (act & 128)  != 0 { ide_project_change(g_req_dir_path); lx_refresh_git() }"),
+    ("main_macos.kr", "if access(p2, 0) == 0 { return 0 }"),
+    ("main_macos.kr", "if ide_quit() != 0 { break }"),
+    ("main_macos.kr", 'win, mac_sel("setReleasedWhenClosed:"), 0)'),
+    ("main_ide_apk.kr", 'store64(cbs + 24, fn_addr("on_pause"))'),
+    ("main_ide_apk.kr", "if pausing != 0 { if ide_unsaved() != 0 { act = act | 2 } }"),
+    ("main_ide_apk.kr", "if pausing != 0 { g_pausing = 0 }"),
+    ("main_ide_apk.kr", "if g_iq_cur == q { AInputQueue_detachLooper(q); g_iq_cur = 0 }"),
+    ("main_ide_apk.kr", "if g_activity == a { g_activity = 0 }"),
+    ("main_ide_apk.kr", "if secret != 0 {"),
+    ("apk_job.kr", "if load32(__errno()) != 2 || g_job_wrap == 0 { return 6 }"),
+    ("apk_job.kr", "fn job_give(u64 kind) { a64_dsb_ish(); g_job = kind }"),
+    ("key_store.kr", "else if k == 100 || apk_key_damaged(path) == 0 || rename(path, bad) != 0 {"),
+]
+
+
 def shells(tmp):
     """What the Android, Windows and macOS shells do with a project at the start, and what the render thread may touch."""
     for name, entry in (("main_ide_apk.kr", "ANativeActivity_onCreate"), ("main_win.kr", "main"), ("main_macos.kr", "main"), ("main_linux.kr", "main")):
@@ -598,10 +823,16 @@ def shells(tmp):
     for name, make in (("main_win.kr", 'w64_c2(p_CreateDirA, "workspace", 0)'), ("main_macos.kr", "mkdir(g_mac_proj_dir, 0x1ED)"), ("main_linux.kr", "lx_mkdir(g_proj_dir, 0x1ED)")):
         check(f"shells: {name}: the folder is made first", re.search(re.escape(make) + r"[^}]*ide_project_start\(\)",
               open(os.path.join(ROOT, "src", name)).read()) is not None, True)
+        for act, call in ((2, "save_all_tabs()"), (16, "ide_host_scan()"), (8, "ide_open_requested()"), (64, "ide_delete_requested()")):
+            n = {"main_win.kr": "win_", "main_macos.kr": "mac_", "main_linux.kr": "lx_"}[name]
+            check(f"shells: {name}: {call} is wired", len(re.findall(rf"if \(act & {act}\)\s+!= 0 \{{\s*{re.escape(n + call if act == 2 else call)}", open(os.path.join(ROOT, "src", name)).read())), 1)
+    for name, line in PINNED:
+        check(f"shells: {name}: {line[:60]}", re.sub(r"//.*", "", open(os.path.join(ROOT, "src", name)).read()).count(line), 1)
     # A file that appears after the folder was listed: a fresh file is made in a way that fails then
-    for name, way in (("project.kr", "0x800C1"), ("main_linux.kr", "fl = 193 "), ("main_macos.kr", "fl = 0x0A01 "), ("main_win.kr", "store64(args + 32, 1) ")):
+    for name, way in (("project.kr", "0x800C1"), ("main_win.kr", "")):
         save = open(os.path.join(ROOT, "src", name)).read().split("fn ide_host_save(")[1].split("\n}\n")[0]
-        check(f"shells: {name}: a fresh file never replaces one", re.search(r"if fresh != 0 \{[^}]*" + re.escape(way), save) is not None, True)
+        check(f"shells: {name}: a fresh file never replaces one", (re.search(r"if fresh != 0 \{[^}]*" + re.escape(way), save) if way else
+              save.find("if fresh == 0 && win_exists(path)") < save.find("over = 1") < save.find("store64(args + 32, 1)") < save.find("if over != 0 { store64(args + 32, 2) }")) not in (None, False), True)
     text = re.sub(r"//.*", "", open(os.path.join(ROOT, "src/main_ide_apk.kr")).read())
     loop = text[text.index("fn apk_render_thread("):]
     check("shells: the render thread does what the editor asked for", (loop.count("apk_actions(act)"), loop.index("u64 act = g_act_flags") < loop.find("apk_actions(act)")), (1, True))

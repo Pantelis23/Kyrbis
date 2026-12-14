@@ -29,6 +29,8 @@ static u64 p_GetExitCodeProc = 0
 static u64 p_Sleep           = 0
 static u64 p_MoveFileA       = 0
 static u64 p_DeleteFileA     = 0
+static u64 p_ReplaceFileA    = 0
+static u64 p_FlushFile       = 0
 static u64 p_GlobalAlloc     = 0
 static u64 p_GlobalLock      = 0
 static u64 p_GlobalUnlock    = 0
@@ -55,6 +57,8 @@ fn win_ide_init_k32() {
     p_Sleep           = GetProcAddress(k32, "Sleep")
     p_MoveFileA       = GetProcAddress(k32, "MoveFileA")
     p_DeleteFileA     = GetProcAddress(k32, "DeleteFileA")
+    p_ReplaceFileA    = GetProcAddress(k32, "ReplaceFileA")
+    p_FlushFile       = GetProcAddress(k32, "FlushFileBuffers")
     p_GlobalAlloc     = GetProcAddress(k32, "GlobalAlloc")
     p_GlobalLock      = GetProcAddress(k32, "GlobalLock")
     p_GlobalUnlock    = GetProcAddress(k32, "GlobalUnlock")
@@ -150,6 +154,7 @@ fn win_exists(u64 path) -> u64 {
     if (w64_c1(p_GetFileAttributesA, path) & 0xFFFFFFFF) != 0xFFFFFFFF { return 1 }
     return 0
 }
+fn ide_host_dir() -> u64 { return "workspace" }
 fn ide_host_exists(u64 name) -> u64 {
     u8[512] path
     win_path(path, name)
@@ -177,30 +182,51 @@ fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
     return 1
 }
 
+// A file that exists is replaced by a whole new one, which is written beside it first. ReplaceFile keeps the old one's
+// attributes and permissions.
 fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
     u8[512] path
+    u8[512] tmp
     u64[8] args
     u32[2] written
     win_path(path, name)
     win_make_parents(path)
-    store64(args + 0,  path)
+    u64 out = path
+    u64 over = 0
+    if fresh == 0 && win_exists(path) != 0 {
+        if (w64_c1(p_GetFileAttributesA, path) & 1) != 0 { return 0 }          // read-only
+        over = 1
+        ic_strcat(tmp, ic_strcpy(tmp, path, 500), ".kyrbis-tmp", 512)
+        out = tmp
+    }
+    store64(args + 0,  out)
     store64(args + 8,  0x40000000)          // GENERIC_WRITE
     store64(args + 16, 0)
     store64(args + 24, 0)
-    store64(args + 32, 2)                   // CREATE_ALWAYS
-    if fresh != 0 { store64(args + 32, 1) } // CREATE_NEW
+    store64(args + 32, 1)                   // CREATE_NEW
+    if over != 0 { store64(args + 32, 2) }  // CREATE_ALWAYS, for the new one beside it
     store64(args + 40, 0x80)                // FILE_ATTRIBUTE_NORMAL
     store64(args + 48, 0)
     u64 h = w64_call(p_CreateFileA, args, 7)
     if h == 0 || h == 0xFFFFFFFFFFFFFFFF {
-        if fresh != 0 && win_exists(path) != 0 { return 2 }
+        if over == 0 && win_exists(path) != 0 { return 2 }
         return 0
     }
     store32(written, 0)
     u64 ok = 1
     if (w64_c5(p_WriteFile, h, buf, len, written, 0) & 0xFFFFFFFF) == 0 || load32(written) != len { ok = 0 }
-    w64_c1(p_CloseHandle, h)
-    if ok == 0 && fresh != 0 { w64_c1(p_DeleteFileA, path) }
+    if (w64_c1(p_FlushFile, h) & 0xFFFFFFFF) == 0 { ok = 0 }
+    if (w64_c1(p_CloseHandle, h) & 0xFFFFFFFF) == 0 { ok = 0 }
+    if ok != 0 && over != 0 {
+        store64(args + 0, path)
+        store64(args + 8, tmp)
+        store64(args + 16, 0)
+        store64(args + 24, 0)
+        store64(args + 32, 0)
+        store64(args + 40, 0)
+        if (w64_call(p_ReplaceFileA, args, 6) & 0xFFFFFFFF) == 0 { ok = 0 }
+    }
+    if ok == 0 { w64_c1(p_DeleteFileA, out) }
     return ok
 }
 
@@ -243,11 +269,10 @@ fn ide_host_open(u64 fname) {
     if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
 }
 
-fn win_delete_file(u64 nm) {
+fn ide_host_delete(u64 nm) {
     u8[512] p1
-    u64 l1 = ic_strcpy(p1, "workspace\\", 400); ic_strcat(p1, l1, nm, 500)
+    win_path(p1, nm)
     w64_c1(p_DeleteFileA, p1)
-    ide_host_scan()
 }
 
 fn win_search_disk_project() {
@@ -541,7 +566,7 @@ fn main() -> u64 {
     while 1 == 1 {
         while win_x11_poll_event(xw, ev) != 0 {
             u64 et = load64(ev + 0)
-            if et == 4 { win_x11_close(xw); return 0 }
+            if et == 4 { if ide_quit() != 0 { win_x11_close(xw); return 0 } }
             if et == 9 {
                 // WM_CHAR
                 u64 ch = load64(ev + 8)
@@ -616,10 +641,9 @@ fn main() -> u64 {
         if (act & 2)  != 0 { win_save_all_tabs() }
         if (act & 16) != 0 { ide_host_scan() }
         if (act & 8)  != 0 {
-            ide_host_open(g_req_open_fname)
-            if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+            ide_open_requested()
         }
-        if (act & 64)  != 0 { win_delete_file(g_req_del_fname) }
+        if (act & 64)  != 0 { ide_delete_requested() }
         if (act & 128)  != 0 { ic_strcpy(g_status_msg, "OPEN DIR DOES NOT WORK ON WINDOWS YET", 150) }
         if (act & 256)  != 0 { win_os_clip_copy() }
         if (act & 512)  != 0 { win_os_clip_paste() }

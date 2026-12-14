@@ -61,7 +61,7 @@ fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
         fd = open(path, 0x800C1, 0x1A4)                   // O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC
         if fd < 0 { if ide_host_exists(name) != 0 { return 2 } return 0 }
         close(fd)
-    }
+    } else if access(path, 0) == 0 && access(path, 2) != 0 { return 0 }       // read-only: a rename would replace it
     ic_strcat(tmp, ic_strcpy(tmp, path, 512), ".kyrbis-tmp", 512)
     fd = open(tmp, 0x80241, 0x1A4)                        // O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0644
     u64 ok = 0
@@ -161,20 +161,18 @@ fn ide_host_open(u64 fname) {
 }
 
 fn ide_host_dir() -> u64 { return g_data_dir }
+fn ide_host_back(u64 dir) { ic_strcpy(g_data_dir, dir, 512); ide_host_scan() }
 fn ide_host_enter(u64 dir) -> u64 {
     if load8(dir) == 0 || ic_strlen(dir) > 240 { return 0 }          // longer than OPEN DIR's line
     u8[512] old
     ic_strcpy(old, g_data_dir, 512)
     ic_strcpy(g_data_dir, dir, 512)
     if ide_host_scan() != 0 { return 1 }
-    ic_strcpy(g_data_dir, old, 512)
-    ide_host_scan()
+    ide_host_back(old)
     return 0
 }
 
-fn apk_delete_file(u64 nm) {
+fn ide_host_delete(u64 nm) {
     u8[512] p1
-    if proj_path(p1, g_data_dir, nm) == 0 { return }
-    unlink(p1)
-    ide_host_scan()
+    if proj_path(p1, g_data_dir, nm) != 0 { unlink(p1) }
 }

@@ -341,11 +341,8 @@ fn apk_key_new() {
 fn apk_actions(u64 act) {
     if (act & 2)  != 0 { apk_save_all_tabs() }
     if (act & 16) != 0 { ide_host_scan() }
-    if (act & 8)  != 0 {
-        ide_host_open(g_req_open_fname)
-        if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
-    }
-    if (act & 64)    != 0 { apk_delete_file(g_req_del_fname) }
+    if (act & 8)  != 0 { ide_open_requested() }
+    if (act & 64)    != 0 { ide_delete_requested() }
     if (act & 128)   != 0 { ide_project_change(g_req_dir_path) }
     if (act & 256)   != 0 { apk_os_clip_copy() }
     if (act & 512)   != 0 { apk_os_clip_fetch(); ide_paste_now() }

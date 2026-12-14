@@ -2,10 +2,12 @@ KRC ?= krc
 KERNRIFT_DIR ?= ../KernRift
 KRC_SRC ?= $(KERNRIFT_DIR)/src/main.kr
 KRC_STD ?= $(KERNRIFT_DIR)/std
+# The key that signs Kyrbis.apk. keys/ is not in the repository and must not be: who has the key can make updates
+KYRBIS_APK_KEY ?= keys/kyrbis.key
 
 SHARED = src/ide_core.kr src/kr_scan.kr src/fb_renderer.kr src/font_data_24.kr
 
-.PHONY: all linux linux-arm64 win macos apk clean install check FORCE
+.PHONY: all linux linux-arm64 win macos apk publish-apk clean install check FORCE
 
 all: linux linux-arm64 win macos apk
 
@@ -35,8 +37,8 @@ build/krc_arm64.elf: $(KRC_SRC) $(wildcard $(KERNRIFT_DIR)/src/*.kr)
 
 # Always built: make cannot see that KYRBIS_APK_KEY names another key than the last time
 Kyrbis.apk: FORCE build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/elf_check.kr src/apk_key.kr src/key_store.kr src/project.kr src/open_dir.kr src/apk_job.kr src/jni_keyboard.kr $(SHARED)
-	@if [ -z "$(KYRBIS_APK_KEY)" ]; then echo "error: Kyrbis.apk needs a signing key: make apk KYRBIS_APK_KEY=<file>"; \
-		echo "  make one for your own builds with: krc --apk-keygen=<file>"; exit 1; fi
+	@if [ ! -f "$(KYRBIS_APK_KEY)" ]; then echo "error: no signing key $(KYRBIS_APK_KEY); another one: make apk KYRBIS_APK_KEY=<file>"; \
+		echo "  make one for your own builds with: mkdir -p keys && krc --apk-keygen=keys/kyrbis.key"; exit 1; fi
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
 		--apk-key="$(KYRBIS_APK_KEY)" \
 		--apk-pkg=org.heniokhos.kyrbis \
@@ -58,13 +60,16 @@ Kyrbis.apk: FORCE build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pi
 
 apk: Kyrbis.apk
 
+publish-apk:
+	KRC="$(KRC)" KERNRIFT_DIR="$(KERNRIFT_DIR)" KYRBIS_APK_KEY="$(KYRBIS_APK_KEY)" tools/publish_apk.sh "$(TAG)"
+
 FORCE:
 
 check:
 	KRC="$(KRC)" KRC_STD="$(KRC_STD)" python3 tests/run_checks.py
 
 install:
-	@test -f Kyrbis.apk || { echo "error: no Kyrbis.apk yet: make apk KYRBIS_APK_KEY=<file>"; exit 1; }
+	@test -f Kyrbis.apk || { echo "error: no Kyrbis.apk yet: make apk"; exit 1; }
 	adb install -r Kyrbis.apk
 
 clean:

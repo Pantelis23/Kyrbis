@@ -12,25 +12,32 @@
 import "fb_renderer.kr"
 import "font_data_24.kr"
 import "ide_core.kr"
+import "save_over.kr"
 
 extern fn dlopen(u64 path, u64 mode) -> u64
 extern fn dlsym(u64 handle, u64 sym) -> u64
-extern fn open(u64 path, u64 flags, u64 mode) -> i64
+// What C calls int is i32 here: only then is -1 less than 0
+extern fn open(u64 path, u64 flags, u64 mode) -> i32
 extern fn read(i64 fd, u64 buf, u64 count) -> i64
 extern fn write(i64 fd, u64 buf, u64 count) -> i64
-extern fn close(i64 fd) -> i64
-extern fn mkdir(u64 path, u64 mode) -> i64
-extern fn unlink(u64 path) -> i64
-extern fn rename(u64 oldp, u64 newp) -> i64
-extern fn access(u64 path, i64 mode) -> i64
-extern fn chmod(u64 path, u64 mode) -> i64
-extern fn usleep(u64 usec) -> i64
+extern fn lseek(i64 fd, i64 off, u64 whence) -> i64
+extern fn close(i64 fd) -> i32
+extern fn fsync(i64 fd) -> i32
+extern fn ftruncate(i64 fd, u64 n) -> i32
+extern fn fchmod(i64 fd, u64 mode) -> i32
+extern fn stat(u64 path, u64 st) -> i32
+extern fn realpath(u64 path, u64 out1024) -> u64
+extern fn mkdir(u64 path, u64 mode) -> i32
+extern fn unlink(u64 path) -> i32
+extern fn rename(u64 oldp, u64 newp) -> i32
+extern fn access(u64 path, i64 mode) -> i32
+extern fn usleep(u64 usec) -> i32
 extern fn opendir(u64 path) -> u64
 extern fn readdir(u64 dirp) -> u64
-extern fn closedir(u64 dirp) -> i64
+extern fn closedir(u64 dirp) -> i32
 extern fn popen(u64 cmd, u64 mode) -> u64
 extern fn fread(u64 ptr, u64 sz, u64 n, u64 fp) -> u64
-extern fn pclose(u64 fp) -> i64
+extern fn pclose(u64 fp) -> i32
 
 // ---- macOS Runtime Function Pointers (resolved via dlsym) ----
 static u64 p_objc_getClass  = 0
@@ -83,6 +90,7 @@ fn ide_host_scan() -> u64 {
     return 1
 }
 
+fn ide_host_dir() -> u64 { return g_mac_proj_dir }
 fn ide_host_exists(u64 name) -> u64 {
     u8[512] path
     mac_join_path(path, g_mac_proj_dir, name)
@@ -110,29 +118,45 @@ fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
     return 1
 }
 
-// A file that exists is written in place, so its permissions and links stay as they are.
+// ---- What save_over.kr wants ----
+// open() takes the mode as a variable argument, which Apple's arm64 reads from the stack: it does not get ours. The files
+// that save_over.kr makes get theirs from lx_fchmod.
+fn lx_open(u64 path, u64 flags, u64 mode) -> i64 {
+    u64 fl = flags & 3                                    // O_WRONLY, O_RDWR
+    if (flags & 0x40) != 0 { fl = fl | 0x200 }            // O_CREAT
+    if (flags & 0x80) != 0 { fl = fl | 0x800 }            // O_EXCL
+    return open(path, fl, mode)
+}
+fn lx_read(i64 fd, u64 b, u64 n) -> i64        { return read(fd, b, n) }
+fn lx_write(i64 fd, u64 b, u64 n) -> i64       { return write(fd, b, n) }
+fn lx_lseek(i64 fd, i64 off, u64 w) -> i64     { return lseek(fd, off, w) }
+fn lx_close(i64 fd) -> i64                     { return close(fd) }
+fn lx_fsync(i64 fd) -> i64                     { return fsync(fd) }
+fn lx_ftruncate(i64 fd, u64 n) -> i64          { return ftruncate(fd, n) }
+fn lx_fchmod(i64 fd, u64 mode) -> i64          { return fchmod(fd, mode) }
+fn lx_unlink(u64 path) -> i64                  { return unlink(path) }
+fn lx_rename(u64 a, u64 b) -> i64              { return rename(a, b) }
+fn lx_access(u64 path, u64 how) -> i64         { return access(path, how) }
+fn lx_exists(u64 path) -> u64                  { if access(path, 0) == 0 { return 1 } return 0 }
+fn lx_real(u64 path, u64 out1024, u64 out_mode) -> u64 {
+    u8[256] st
+    if stat(path, st) != 0 || realpath(path, out1024) == 0 || ic_strlen(out1024) >= 1000 { return 0 }
+    store64(out_mode, load16(st + 4) & 0xFFF)             // st_mode, after the 32-bit st_dev
+    return 1
+}
+
 fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
     u8[512] path
     mac_join_path(path, g_mac_proj_dir, name)
     mac_make_parents(path)
-    u64 fl = 0x0601                         // Darwin's O_WRONLY|O_CREAT|O_TRUNC
-    if fresh != 0 { fl = 0x0A01 }           // O_WRONLY|O_CREAT|O_EXCL
-    i64 fd = open(path, fl, 0x1A4)
-    if fd < 0 {
-        if fresh != 0 && access(path, 0) == 0 { return 2 }
-        return 0
-    }
-    // open() takes the mode as a variable argument, which Apple's arm64 reads from the stack: it did not get ours
-    if fresh != 0 { chmod(path, 0x1A4) }
-    u64 done = 0
-    while done < len {
-        i64 n = write(fd, buf + done, len - done)
-        if n <= 0 { break }
-        done = done + n
-    }
-    if close(fd) == 0 && done == len { return 1 }
-    if fresh != 0 { unlink(path) }
-    return 0
+    if fresh == 0 && lx_exists(path) != 0 { return save_over(path, buf, len) }
+    return save_new(path, buf, len)
+}
+
+fn ide_host_delete(u64 nm) {
+    u8[512] p1
+    mac_join_path(p1, g_mac_proj_dir, nm)
+    unlink(p1)
 }
 
 fn mac_save_all_tabs() -> u64 {
@@ -412,6 +436,7 @@ fn main() -> i64 {
     f64 rx = 100.0; f64 ry = 100.0; f64 rw = 1280.0; f64 rh = 800.0
     win = call_ptr(p_objc_msgSend, win, mac_sel("initWithContentRect:styleMask:backing:defer:"), rx, ry, rw, rh, 15, 2, 0)
     call_ptr(p_objc_msgSend, win, mac_sel("setTitle:"), mac_nsstr("Kyrbis"))
+    call_ptr(p_objc_msgSend, win, mac_sel("setReleasedWhenClosed:"), 0)       // it is asked afterwards, and may come back
     call_ptr(p_objc_msgSend, win, mac_sel("center"))
     call_ptr(p_objc_msgSend, win, mac_sel("makeKeyAndOrderFront:"), 0)
     call_ptr(p_objc_msgSend, app, mac_sel("activateIgnoringOtherApps:"), 1)
@@ -434,6 +459,7 @@ fn main() -> i64 {
     u64 sel_chrs = mac_sel("characters")
     u64 sel_utf8 = mac_sel("UTF8String")
     u64 sel_vis  = mac_sel("isVisible")
+    u64 sel_mini = mac_sel("isMiniaturized")
     u64 sel_setc = mac_sel("setContents:")
     u64 sel_vfk  = mac_sel("valueForKey:")
     u64 sel_desc = mac_sel("description")
@@ -443,7 +469,11 @@ fn main() -> i64 {
 
     // 5. Main Event + Render Loop
     while g_mac_running != 0 {
-        if call_ptr(p_objc_msgSend, win, sel_vis) == 0 { break }
+        // Closed, not only put away in the Dock
+        if (call_ptr(p_objc_msgSend, win, sel_vis) & 0xFF) == 0 && (call_ptr(p_objc_msgSend, win, sel_mini) & 0xFF) == 0 {
+            if ide_quit() != 0 { break }
+            call_ptr(p_objc_msgSend, win, mac_sel("makeKeyAndOrderFront:"), 0)
+        }
 
         while 1 == 1 {
             u64 ev = call_ptr(p_objc_msgSend, app, sel_next, 0xFFFFFFFFFFFFFFFF, past, mode_def, 1)
@@ -520,15 +550,9 @@ fn main() -> i64 {
         if (act & 2)   != 0 { mac_save_all_tabs() }
         if (act & 16)  != 0 { ide_host_scan() }
         if (act & 8)   != 0 {
-            ide_host_open(g_req_open_fname)
-            if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+            ide_open_requested()
         }
-        if (act & 64)  != 0 {
-            u8[512] p1
-            mac_join_path(p1, g_mac_proj_dir, g_req_del_fname)
-            unlink(p1)
-            ide_host_scan()
-        }
+        if (act & 64)  != 0 { ide_delete_requested() }
         if (act & 128)  != 0 { ic_strcpy(g_status_msg, "OPEN DIR DOES NOT WORK ON MACOS YET", 150) }
         if (act & 256)  != 0 { mac_clip_copy() }
         if (act & 512)  != 0 { mac_clip_paste() }

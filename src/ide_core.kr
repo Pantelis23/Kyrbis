@@ -47,7 +47,8 @@ fn ic_base_off() -> i64 { return (22 * g_zoom_q8) / 256 }
 static u64 g_tabs      = 0
 static u64 g_tab_cnt   = 0
 const u64 TAB_SCRATCH = 12   // a 13th tab that is never shown: see ide_builtin_wrapper
-static u64 g_twice = 0         // number + 1 of the tab that could not be saved when it was to be closed
+static u64 g_twice = 0         // number + 1 of the tab that could not be saved when it was to be closed; 255 = the program
+static u8[256] g_dir_again     // the folder that was to be opened when the open tabs could not be saved
 static u64 g_tab_cur   = 0
 static u64 g_new_seq   = 1
 
@@ -267,7 +268,7 @@ fn tab_scr_x(u64 idx) -> i64 { return load64(tab_ptr(idx) + 56) }
 fn tab_set_len(u64 idx, u64 v)   { store64(tab_ptr(idx) + 8,  v) }
 fn tab_set_cur(u64 idx, u64 v)   { store64(tab_ptr(idx) + 16, v) }
 fn tab_set_scr(u64 idx, i64 v)   { store64(tab_ptr(idx) + 24, v) }
-fn tab_set_dirty(u64 idx, u64 v) { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 2) | v); g_twice = 0 }
+fn tab_set_dirty(u64 idx, u64 v) { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 2) | v); g_twice = 0; store8(g_dir_again, 0) }
 fn tab_set_new(u64 idx, u64 v)   { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 1) | (v << 1)) }
 fn tab_set_sel(u64 idx, i64 v)   { store64(tab_ptr(idx) + 48, v) }
 fn tab_set_scr_x(u64 idx, i64 v) { store64(tab_ptr(idx) + 56, v) }
@@ -364,6 +365,7 @@ fn ide_tab_add_line(u64 idx, u64 line) {
 fn ide_tab_close(u64 idx) {
     if g_tab_cnt <= 1 || idx >= g_tab_cnt { return }
     g_twice = 0
+    store8(g_dir_again, 0)
     ide_undo_forget()
     u64 old_buf = tab_buf(idx)
     u64 old_fn  = tab_fname(idx)
@@ -389,6 +391,8 @@ fn ide_tab_close(u64 idx) {
 //   ide_host_rename(old, new)              1 = done; `new` is never replaced
 //   ide_host_open(name)                    reads the file into a tab, or says in the status line why not
 //   ide_host_scan()                        lists the folder (ide_proj_clear, ide_proj_add); 0 = it cannot be read
+//   ide_host_delete(name)                  deletes the file, when it can
+//   ide_host_dir()                         the folder, as krc is given it
 
 // Saves one tab. 1 = saved; else the status line says why not, and the tab stays marked as unsaved. A tab whose file was
 // never read or written does not replace a file that is there all the same.
@@ -447,6 +451,34 @@ fn ide_tab_close_saved(u64 idx) {
     ide_tab_close(idx)
 }
 
+// The program is to end: saves what has changed. 0 = that failed, and it goes on; asked again right away, it ends.
+fn ide_quit() -> u64 {
+    if ide_unsaved() == 0 { return 1 }
+    u64 again = 0
+    if g_twice == 255 { again = 1 }
+    if ide_save_tabs() == 0 || again != 0 { return 1 }
+    ic_strcat(g_status_msg, ic_strlen(g_status_msg), ". CLOSE AGAIN TO DROP IT", 158)
+    g_twice = 255
+    return 0
+}
+
+// nul.kr, con, ...: Windows takes these for a device, whatever follows the first dot. `s` has `n` bytes.
+fn ic_win_device(u64 s, u64 n) -> u64 {
+    u64 k = 0
+    while k < n && load8(s + k) != 46 { k = k + 1 }
+    while k > 0 && load8(s + k - 1) == 32 { k = k - 1 }
+    if k < 3 || k > 7 { return 0 }
+    u8[8] w
+    u64 i = 0
+    while i < k { store8(w + i, ic_lower(load8(s + i))); i = i + 1 }
+    store8(w + k, 0)
+    if k == 4 && load8(w + 3) >= 48 && load8(w + 3) <= 57 {
+        store8(w + 3, 0)
+        return ic_streq(w, "com") | ic_streq(w, "lpt")
+    }
+    return ic_streq(w, "con") | ic_streq(w, "prn") | ic_streq(w, "aux") | ic_streq(w, "nul") | ic_streq(w, "conin$") | ic_streq(w, "conout$")
+}
+
 // Makes \ in a file name / and tells whether it names a file inside the project: no empty part, no "." or "..", nothing
 // that Windows would change or read as something else. One file must not have two names here.
 fn ide_name_ok(u64 name) -> u64 {
@@ -461,6 +493,7 @@ fn ide_name_ok(u64 name) -> u64 {
             if i == part { return 0 }
             u64 last = load8(name + i - 1)
             if last == 46 || last == 32 { return 0 }
+            if ic_win_device(name + part, i - part) != 0 { return 0 }
             part = i + 1
             if c == 0 { return 1 }
         }
@@ -561,8 +594,59 @@ fn ide_project_show(u64 back) -> u64 {
     ide_host_scan()
     if failed == 0 { return 1 }
     t = 0
-    while back != 0 && t < g_tab_cnt { store64(tab_ptr(t) + 32, was[t]); t = t + 1 }
+    while back != 0 && t < g_tab_cnt {
+        if tab_dirty(t) == 0 { ide_host_delete(tab_fname(t)) }        // made there just now; half a project must not stay
+        store64(tab_ptr(t) + 32, was[t])
+        t = t + 1
+    }
     return 0
+}
+
+// DELETE: the file goes first, then its tab. When it was the only one, an empty one takes its place.
+fn ide_delete_requested() {
+    u64 nm = g_req_del_fname
+    ide_host_delete(nm)
+    if ide_host_exists(nm) != 0 {
+        ic_strcat(g_status_msg, ic_strcpy(g_status_msg, "COULD NOT DELETE ", 150), nm, 150)
+        return
+    }
+    ide_host_scan()
+    i64 t = ide_tab_find(nm)
+    if t < 0 { return }
+    if g_tab_cnt > 1 { ide_tab_close(t); return }
+    g_tab_cnt = 0
+    ide_undo_forget()
+    ide_project_opened()
+}
+
+// Opens the file that was asked for, at its line when there is one.
+fn ide_open_requested() {
+    ide_host_open(g_req_open_fname)
+    if g_pending_goto_line > 0 && ic_streq(tab_fname(g_tab_cur), g_req_open_fname) != 0 { ic_goto_line(g_pending_goto_line) }
+    g_pending_goto_line = 0
+}
+
+// krc names a file with the project's folder in front. Makes `name` the name it has in the project; 0 = it is not one of
+// the project's files.
+fn ide_name_from_krc(u64 name) -> u64 {
+    u64 d = ide_host_dir()
+    u64 i = 0
+    while load8(name + i) != 0 { if load8(name + i) == 92 { store8(name + i, 47) } i = i + 1 }
+    u64 p = 0
+    while load8(d) == 46 && load8(d + 1) == 47 { d = d + 2 }
+    while load8(name + p) == 46 && load8(name + p + 1) == 47 { p = p + 2 }
+    u64 n = ic_strlen(d)
+    while n > 1 && load8(d + n - 1) == 47 { n = n - 1 }
+    i = 0
+    while i < n && load8(name + p + i) == load8(d + i) { i = i + 1 }
+    if n > 0 && i == n && load8(name + p + n) == 47 { p = p + n }
+    else if load8(name + p) == 47 { return 0 }
+    while load8(name + p) == 47 || (load8(name + p) == 46 && load8(name + p + 1) == 47) { p = p + 1 }
+    i = 0
+    while load8(name + p + i) != 0 { store8(name + i, load8(name + p + i)); i = i + 1 }
+    store8(name + i, 0)
+    if i > 123 || ide_name_ok(name) == 0 { return 0 }
+    return ide_name_taken(name)
 }
 
 // At the start: opens the project that is in the folder. The example project is in the tabs; it is written only into a
@@ -4302,10 +4386,6 @@ fn ide_core_click(i64 x, i64 y) {
                 u64 fnm = g_proj_pool + fi * 128
                 if x >= mx + mw - 64 {
                     ic_strcpy(g_req_del_fname, fnm, 124)
-                    i64 ti = ide_tab_find(fnm)
-                    if ti >= 0 {
-                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1); tab_set_new(ti, 1) }    // the last tab stays
-                    }
                     g_act_flags = g_act_flags | 64
                     return
                 }
@@ -4367,10 +4447,6 @@ fn ide_core_click(i64 x, i64 y) {
                 u64 fnm = g_proj_pool + fi * 128
                 if x >= sidew - 28 {
                     ic_strcpy(g_req_del_fname, fnm, 124)
-                    i64 ti = ide_tab_find(fnm)
-                    if ti >= 0 {
-                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1); tab_set_new(ti, 1) }    // the last tab stays
-                    }
                     g_act_flags = g_act_flags | 64
                     return
                 }
@@ -4497,7 +4573,7 @@ fn ide_core_click(i64 x, i64 y) {
                 if load8(g_con_buf + k) == 58 { col_pos = k; break }
                 k = k + 1
             }
-            if col_pos > ls + 3 && col_pos - ls < 120 {
+            if col_pos > ls + 3 && col_pos - ls < 500 {
                 u64 ln = 0
                 u64 d = col_pos + 1
                 while d < p {
@@ -4506,20 +4582,15 @@ fn ide_core_click(i64 x, i64 y) {
                     else { break }
                 }
                 if ln > 0 {
-                    u8[128] cf
+                    u8[512] cf
                     u64 fn_len = col_pos - ls
                     ic_memcpy(cf, g_con_buf + ls, fn_len)
                     store8(cf + fn_len, 0)
-                    i64 ti = ide_tab_find(cf)
-                    if ti >= 0 {
-                        g_tab_cur = ti
-                        ic_goto_line(ln)
-                    } else {
-                        ic_strcpy(g_req_open_fname, cf, 124)
-                        g_pending_goto_line = ln
-                        g_act_flags = g_act_flags | 8
+                    if ide_name_from_krc(cf) != 0 {
+                        ide_show_file(cf)
+                        if (g_act_flags & 8) != 0 { g_pending_goto_line = ln } else { ic_goto_line(ln) }
+                        return
                     }
-                    return
                 }
             }
         }

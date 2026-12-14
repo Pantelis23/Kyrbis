@@ -9,6 +9,7 @@ import "fb_renderer.kr"
 import "x11_wire.kr"
 import "ide_core.kr"
 import "open_dir.kr"
+import "save_over.kr"
 
 // ---- Core Host Callbacks required by ide_core.kr ----
 fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
@@ -32,9 +33,21 @@ fn lx_lseek(i64 fd, i64 off, u64 whence) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(62, fd, off, whence, 0, 0, 0) }
     return syscall_raw(8, fd, off, whence, 0, 0, 0)
 }
-fn lx_close(i64 fd) {
-    if get_arch_id() == 2 { syscall_raw(57, fd, 0, 0, 0, 0, 0); return }
-    syscall_raw(3, fd, 0, 0, 0, 0, 0)
+fn lx_close(i64 fd) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(57, fd, 0, 0, 0, 0, 0) }
+    return syscall_raw(3, fd, 0, 0, 0, 0, 0)
+}
+fn lx_fsync(i64 fd) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(82, fd, 0, 0, 0, 0, 0) }
+    return syscall_raw(74, fd, 0, 0, 0, 0, 0)
+}
+fn lx_ftruncate(i64 fd, u64 n) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(46, fd, n, 0, 0, 0, 0) }
+    return syscall_raw(77, fd, n, 0, 0, 0, 0)
+}
+fn lx_fchmod(i64 fd, u64 mode) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(52, fd, mode, 0, 0, 0, 0) }
+    return syscall_raw(91, fd, mode, 0, 0, 0, 0)
 }
 fn lx_mkdir(u64 path, u64 mode) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(34, 0 - 100, path, mode, 0, 0, 0) }
@@ -48,11 +61,36 @@ fn lx_unlink(u64 path) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(35, 0 - 100, path, 0, 0, 0, 0) }
     return syscall_raw(87, path, 0, 0, 0, 0, 0)
 }
+fn lx_access(u64 path, u64 how) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(48, 0 - 100, path, how, 0, 0, 0) }
+    return syscall_raw(21, path, how, 0, 0, 0, 0)
+}
 fn lx_exists(u64 path) -> u64 {
-    i64 r = 0
-    if get_arch_id() == 2 { r = syscall_raw(48, 0 - 100, path, 0, 0, 0, 0) } else { r = syscall_raw(21, path, 0, 0, 0, 0, 0) }
-    if r == 0 { return 1 }
+    if lx_access(path, 0) == 0 { return 1 }
     return 0
+}
+// The file behind `path`, without links, and its permissions. 0 = there is none.
+fn lx_real(u64 path, u64 out1024, u64 out_mode) -> u64 {
+    i64 fd = lx_open(path, 0x280000, 0)     // O_PATH|O_CLOEXEC
+    if fd < 0 { return 0 }
+    u8[32] link
+    ic_append_u64(link, ic_strcpy(link, "/proc/self/fd/", 30), fd, 30)
+    u8[256] st
+    i64 n = 0
+    i64 r = 0
+    if get_arch_id() == 2 {
+        r = syscall_raw(80, fd, st, 0, 0, 0, 0)
+        store64(out_mode, load32(st + 16) & 0xFFF)
+        n = syscall_raw(78, 0 - 100, link, out1024, 1024, 0, 0)
+    } else {
+        r = syscall_raw(5, fd, st, 0, 0, 0, 0)
+        store64(out_mode, load32(st + 24) & 0xFFF)
+        n = syscall_raw(89, link, out1024, 1024, 0, 0, 0)
+    }
+    lx_close(fd)
+    if r < 0 || n <= 0 || n >= 1000 { return 0 }
+    store8(out1024 + n, 0)
+    return 1
 }
 fn lx_getdents64(i64 fd, u64 buf, u64 sz) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(61, fd, buf, sz, 0, 0, 0) }
@@ -396,28 +434,12 @@ fn lx_make_parents(u64 path) {
     }
 }
 
-// A file that exists is written in place, so its permissions and links stay as they are.
 fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
     u8[512] path
     lx_path(path, name)
     lx_make_parents(path)
-    u64 fl = 577                            // O_WRONLY|O_CREAT|O_TRUNC
-    if fresh != 0 { fl = 193 }              // O_WRONLY|O_CREAT|O_EXCL
-    i64 fd = lx_open(path, fl, 0x1A4)
-    if fd < 0 {
-        if fresh != 0 && lx_exists(path) != 0 { return 2 }
-        return 0
-    }
-    u64 done = 0
-    while done < len {
-        i64 n = lx_write(fd, buf + done, len - done)
-        if n <= 0 { break }
-        done = done + n
-    }
-    lx_close(fd)
-    if done == len { return 1 }
-    if fresh != 0 { lx_unlink(path) }
-    return 0
+    if fresh == 0 && lx_exists(path) != 0 { return save_over(path, buf, len) }
+    return save_new(path, buf, len)
 }
 
 fn lx_save_all_tabs() -> u64 {
@@ -468,11 +490,10 @@ fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
     return 1
 }
 
-fn lx_delete_file(u64 nm) {
+fn ide_host_delete(u64 nm) {
     u8[512] p1
-    u64 l1 = ic_strcpy(p1, g_proj_dir, 400); l1 = ic_strcat(p1, l1, "/", 405); ic_strcat(p1, l1, nm, 500)
+    lx_path(p1, nm)
     lx_unlink(p1)
-    ide_host_scan()
 }
 
 fn lx_run_cmd(u64 exe, u64 argv_ptrs, u64 out_buf, u64 out_cap, u64 out_exit) -> u64 {
@@ -837,6 +858,7 @@ fn lx_search_disk_project() {
 }
 
 fn ide_host_dir() -> u64 { return g_proj_dir }
+fn ide_host_back(u64 dir) { ic_strcpy(g_proj_dir, dir, 256); ide_host_scan() }
 fn ide_host_enter(u64 dir) -> u64 {
     if load8(dir) == 0 || ic_strlen(dir) > 240 { return 0 }          // cut short it would be another folder
     u8[256] old
@@ -844,8 +866,7 @@ fn ide_host_enter(u64 dir) -> u64 {
     ic_strcpy(g_proj_dir, dir, 256)
     lx_mkdir(g_proj_dir, 0x1ED)
     if ide_host_scan() != 0 { return 1 }
-    ic_strcpy(g_proj_dir, old, 256)
-    ide_host_scan()
+    ide_host_back(old)
     return 0
 }
 
@@ -889,7 +910,7 @@ fn main() -> u64 {
     while 1 == 1 {
         while x11_poll_event(xw, ev) != 0 {
             u64 et = load64(ev + 0)
-            if et == 4 { kr_x11_close(xw); return 0 } // WM_DELETE_WINDOW
+            if et == 4 { if ide_quit() != 0 { kr_x11_close(xw); return 0 } } // WM_DELETE_WINDOW
             if et == 1 { lx_x11_key(load64(ev + 8), load64(ev + 16)) }
             else if et == 2 { ide_core_pointer(0, load64(ev + 16), load64(ev + 24)) }
             else if et == 6 { ide_core_pointer(1, load64(ev + 16), load64(ev + 24)) }
@@ -925,11 +946,10 @@ fn main() -> u64 {
         if (act & 2)  != 0 { lx_save_all_tabs(); lx_refresh_git() }
         if (act & 16) != 0 { ide_host_scan(); lx_refresh_git() }
         if (act & 8)  != 0 {
-            ide_host_open(g_req_open_fname)
-            if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
+            ide_open_requested()
             lx_refresh_git()
         }
-        if (act & 64)  != 0 { lx_delete_file(g_req_del_fname); lx_refresh_git() }
+        if (act & 64)  != 0 { ide_delete_requested(); lx_refresh_git() }
         if (act & 128)  != 0 { ide_project_change(g_req_dir_path); lx_refresh_git() }
         if (act & 256)  != 0 { lx_os_clip_copy() }
         if (act & 512)  != 0 { lx_os_clip_paste() }

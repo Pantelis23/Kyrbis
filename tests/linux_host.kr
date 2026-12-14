@@ -1,0 +1,53 @@
+// tests/linux_host.kr -- the Linux program without its window, for run_checks.py, which renames its main():
+//   linux_host <project folder> <step>...      steps: start, full (no file can grow past 4096 bytes), act=<n>, and those
+//                                              of host_steps.kr
+import "../src/main_linux.kr"
+import "host_steps.kr"
+
+fn h_sys(u64 x86, u64 arm, u64 a, u64 b, u64 c, u64 d) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(arm, a, b, c, d, 0, 0) }
+    return syscall_raw(x86, a, b, c, d, 0, 0)
+}
+fn h_read(u64 path, u64 buf, u64 cap) -> u64 {
+    i64 fd = lx_open(path, 0, 0)
+    u64 n = lx_read(fd, buf, cap)
+    lx_close(fd)
+    return n
+}
+fn h_chmod(u64 path, u64 mode) { h_sys(268, 53, 0 - 100, path, mode, 0) }
+
+fn act_now() {
+    u64 act = g_act_flags
+    g_act_flags = 0
+    if (act & 2)   != 0 { lx_save_all_tabs() }
+    if (act & 16)  != 0 { ide_host_scan() }
+    if (act & 8)   != 0 { ide_open_requested() }
+    if (act & 64)  != 0 { ide_delete_requested() }
+    if (act & 128) != 0 { ide_project_change(g_req_dir_path) }
+}
+
+fn step(u64 s) {
+    u64[1] rest
+    if core_step(s) != 0 { return }
+    if ic_streq(s, "start") != 0 { ide_project_start(); return }
+    if ic_streq(s, "full") != 0 {
+        u64[4] ign; ign[0] = 1; ign[1] = 0; ign[2] = 0; ign[3] = 0
+        u64[2] lim; lim[0] = 4096; lim[1] = 4096
+        h_sys(13, 134, 25, ign, 0, 8)                  // SIGXFSZ ignored
+        h_sys(160, 164, 1, lim, 0, 0)                  // RLIMIT_FSIZE
+        return
+    }
+    u64 v = arg(s, "act", rest)
+    if v != 0 { g_act_flags = num(v); act_now(); return }
+    println_str("BAD step"); println_str(s)
+    exit(96)
+}
+
+fn main() -> u64 {
+    g_proj_dir = alloc(256)
+    ide_core_init(0)
+    ic_strcpy(g_proj_dir, load64(cli_argv + 8), 256)
+    u64 i = 2
+    while i < cli_argc { step(load64(cli_argv + i * 8)); i = i + 1 }
+    return 0
+}

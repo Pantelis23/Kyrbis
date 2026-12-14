@@ -10,11 +10,14 @@ All notable changes to **Kyrbis** are documented in this file.
 - A program that does not read its input can no longer block the STOP button.
 - **APK export finds `main` with a token scanner** instead of searching for the bytes `fn main(`. Comments and strings are left alone; any spacing works; calls to `main` and `fn_addr("main")` are renamed too. Compiler errors now have the right line numbers. Clear errors replace silent failures: no `main`, more than one, parameters, a full disk, an `import` in `apk_wrapper.kr`.
 - **Your files are no longer replaced at the start.** On Android and Windows every start wrote the example project over `main.kr`, `math_utils.kr` and `apk_wrapper.kr`; on macOS the first save or run did. Kyrbis now opens the project that is there and writes the examples only into an empty folder.
-- **Saving cannot lose a file quietly.** A file that could not be written completely stays marked as unsaved, the status line names it, and nothing is compiled. On Android the old file stays until the new one is complete. Only files with changes are written. A file over 512 KiB, or one that cannot be read completely, is not opened; before, saving could have cut it short.
+- **Saving cannot lose a file quietly.** A file that could not be written completely stays marked as unsaved, the status line names it, and nothing is compiled. The old file stays until the new one is complete; a read-only file is not replaced. Only files with changes are written. A file over 512 KiB, or one that cannot be read completely, is not opened; before, saving could have cut it short.
 - **Templates, NEW and RENAME never replace a file**, also one that the list does not show (another kind of file, a folder with more than 128 files, another letter case on Windows and macOS): they show it, or refuse. A new file is created only where there is none. `lib/x.kr` makes the folder `lib`. A template that was tapped twice used to be added to the file twice.
-- OPEN DIR stays where it is when the new folder cannot be read or written, and says so. Before, it treated such a folder as an empty project.
-- Closing a tab saves it. With twelve unsaved tabs open, opening another file saves one instead of dropping its changes. On Android, unsaved files are saved when Kyrbis goes to the background. If a file cannot be saved, closing the tab or opening the folder a second time drops the changes.
-- A project without an `apk_wrapper.kr` is exported with the wrapper that comes with Kyrbis.
+- OPEN DIR stays where it is when the new folder cannot be read or written, and says so. Before, it treated such a folder as an empty project. When the open tabs do not all fit into an empty folder, none of them stays there.
+- Closing a tab saves it. With twelve unsaved tabs open, opening another file saves one instead of dropping its changes. On Android, unsaved files are saved when Kyrbis goes to the background. Closing Kyrbis saves too. If a file cannot be saved, closing the tab or Kyrbis, or opening the folder, a second time right away drops the changes.
+- DELETE closes the tab only when the file is gone, and says so when it is not. The only open file used to stay in its tab and was written again at the next save.
+- A click on an error of `krc` opens that file at that line. It did not find the file, and in the folder `.` it opened the file a second time.
+- Names that Windows takes for a device (`nul.kr`, `com1.kr`) are refused.
+- On Android, a project without an `apk_wrapper.kr` is exported with the wrapper that comes with Kyrbis.
 - Opening a file that is open with unsaved changes keeps the changes, opening another folder saves them first, and UNDO after closing a tab no longer puts one file's text into another.
 - Android may close and recreate Kyrbis's window at any time. Its two threads went on using the old window and folder names, which could crash it.
 - When an APK cannot be copied to Downloads, Kyrbis says so, leaves no half APK there and keeps an earlier one.
@@ -27,7 +30,7 @@ All notable changes to **Kyrbis** are documented in this file.
 - On Linux, programs started by Kyrbis get your environment. `krc` needs `HOME` to find your signing key.
 - On Linux and Windows the console shows what `krc` says about the signing key after an APK export.
 - **Kyrbis itself is signed with a new key, which is not public.** Android will not install this version over an older one: uninstall the old one first. Save your projects before you do; those in the app's own storage are deleted with it.
-- `make apk` needs `KYRBIS_APK_KEY=<file>`.
+- `make apk` signs with `keys/kyrbis.key`, which is not in the repository, or with `KYRBIS_APK_KEY=<file>`. The APK of a release is built and signed on the maintainer's machine; GitHub never has the key.
 - `make install` installs the APK that is there and no longer builds one.
 - `make check` tests the scanner, the loader, projects, APK export and the key store on Linux.
 

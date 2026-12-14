@@ -25,6 +25,8 @@ fn ide_host_exists(u64 name) -> u64 { return 0 }
 fn ide_host_rename(u64 a, u64 b) -> u64 { return 1 }
 fn ide_host_open(u64 name) { }
 fn ide_host_scan() -> u64 { return 0 }
+fn ide_host_dir() -> u64 { return "" }
+fn ide_host_delete(u64 name) { }
 
 fn panel_is(u64 what, u64 ui, u64 act) {
     if g_key_ui != ui || (g_act_flags & 0x1F000) != act { println(f"BAD {what}: panel {g_key_ui}, actions {g_act_flags & 0x1F000}"); exit(1) }

@@ -1,0 +1,82 @@
+// src/save_over.kr -- writing a file so that nothing is lost when that fails (Linux and macOS)
+//
+// The shell provides open, read, write, lseek, close, fsync, ftruncate, fchmod, unlink, rename and access as lx_*, with
+// Linux's numbers, and lx_real(path, out1024, out_mode).
+
+fn save_bytes(i64 fd, u64 buf, u64 len) -> u64 {
+    u64 done = 0
+    while done < len {
+        i64 n = lx_write(fd, buf + done, len - done)
+        if n <= 0 { return 0 }
+        done = done + n
+    }
+    return 1
+}
+
+// Writes `fd` to its end, with these permissions, and closes it.
+fn save_fd(i64 fd, u64 buf, u64 len, u64 mode) -> u64 {
+    u64 ok = save_bytes(fd, buf, len)
+    if lx_fchmod(fd, mode) != 0 { ok = 0 }
+    if lx_fsync(fd) != 0 { ok = 0 }
+    if lx_close(fd) != 0 { ok = 0 }                       // a quota or a network disk may say it only now
+    return ok
+}
+
+// A file that must not exist yet. 1 = written, 2 = there is one, 0 = failed and nothing was left.
+fn save_new(u64 path, u64 buf, u64 len) -> u64 {
+    i64 fd = lx_open(path, 193, 0x1A4)                    // O_WRONLY|O_CREAT|O_EXCL
+    if fd < 0 { if lx_exists(path) != 0 { return 2 } return 0 }
+    if save_fd(fd, buf, len, 0x1A4) != 0 { return 1 }
+    lx_unlink(path)
+    return 0
+}
+
+// Where no file can be made beside it, or not be given its name: writes into the file itself. The old text is put back
+// when that fails; its place on the disk was not given up.
+fn save_inside(u64 path, u64 buf, u64 len) -> u64 {
+    i64 fd = lx_open(path, 2, 0)                          // O_RDWR
+    if fd < 0 { return 0 }
+    i64 sz = lx_lseek(fd, 0, 2)
+    if sz < 0 || sz > 0x4000000 { lx_close(fd); return 0 }
+    u64 old = alloc(sz + 1)
+    u64 got = 0
+    lx_lseek(fd, 0, 0)
+    while old != 0 && got < sz {
+        i64 n = lx_read(fd, old + got, sz - got)
+        if n <= 0 { break }
+        got = got + n
+    }
+    u64 ok = 0
+    if old != 0 && got == sz {
+        lx_lseek(fd, 0, 0)
+        ok = save_bytes(fd, buf, len)
+        if ok != 0 { if lx_ftruncate(fd, len) != 0 { ok = 0 } }
+        if lx_fsync(fd) != 0 { ok = 0 }
+        if ok == 0 {
+            lx_lseek(fd, 0, 0)
+            save_bytes(fd, old, sz)
+            lx_ftruncate(fd, sz)
+            lx_fsync(fd)
+        }
+    }
+    if old != 0 { dealloc(old) }
+    if lx_close(fd) != 0 { ok = 0 }
+    return ok
+}
+
+// Writes a whole new file beside the old one and gives it that one's name and permissions. A link goes on pointing to it.
+fn save_over(u64 path, u64 buf, u64 len) -> u64 {
+    if lx_access(path, 2) != 0 { return 0 }               // read-only: the rename would work all the same
+    u8[1024] real
+    u8[1040] tmp
+    u64[1] mode
+    if lx_real(path, real, mode) == 0 { return save_inside(path, buf, len) }
+    ic_strcat(tmp, ic_strcpy(tmp, real, 1024), ".kyrbis-tmp", 1040)
+    lx_unlink(tmp)                                        // of a program that was ended halfway
+    i64 fd = lx_open(tmp, 193, 0x180)
+    if fd < 0 { return save_inside(real, buf, len) }
+    if save_fd(fd, buf, len, load64(mode)) == 0 { lx_unlink(tmp); return 0 }
+    if lx_rename(tmp, real) == 0 { return 1 }
+    lx_unlink(tmp)
+    return save_inside(real, buf, len)
+}

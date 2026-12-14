@@ -46,12 +46,12 @@ make linux        # Linux x86_64 -> ./kyrbis
 make linux-arm64  # Linux ARM64  -> ./kyrbis_arm64
 make win          # Windows x64  -> ./kyrbis.exe
 make macos        # macOS ARM64  -> ./kyrbis_macos_arm64
-make apk KYRBIS_APK_KEY=my.key   # Android APK -> ./Kyrbis.apk (set KERNRIFT_DIR=../KernRift)
-make all KYRBIS_APK_KEY=my.key   # All 5 targets
+make apk          # Android APK  -> ./Kyrbis.apk (needs the KernRift source: KERNRIFT_DIR=../KernRift)
+make all          # All 5 targets
 make check        # tests (Linux; some need qemu-aarch64)
 ```
 
-`krc --apk-keygen=my.key` makes a key file. The key of the published `Kyrbis.apk` is not public, so your own build does not install over it.
+The APK is signed with `keys/kyrbis.key`, or the file in `KYRBIS_APK_KEY`. `mkdir -p keys && krc --apk-keygen=keys/kyrbis.key` makes one; git ignores the folder. The key of the published `Kyrbis.apk` is not public, so your own build does not install over it.
 
 ## License
 

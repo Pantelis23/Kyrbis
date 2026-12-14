@@ -1,0 +1,111 @@
+// tests/host_steps.kr -- the steps that app_host.kr and linux_host.kr share. The host provides act_now() (does what
+// g_act_flags asks for), h_read(path, buf, cap) and h_chmod(path, mode).
+//   tab=<name>=<f>   puts the text of the file <f> into the tab <name>, as typing would
+//   open=<name> dir=<path> del=<name> tpl=<n> new=<name> rename=<name> close=<name>
+//   type=<text> undo  in the open tab; ctrl=<key code>
+//   x                clicks the x of the first tab; line=<text> clicks this line in the console, quit closes the program
+//   mv=<a>=<b> enter=<dir>   call ide_host_rename, ide_host_enter; chmod=<mode, decimal>=<path>
+//   flag=<n>         sets g_act_flags; scratch fills the tab that is never shown; flags tabs con status files where   print
+
+static u8[1024] val
+// The text after `name=` in this step, up to the next `=`; 0 when the step is another one. *rest is what follows.
+fn arg(u64 step, u64 name, u64 rest) -> u64 {
+    u64 n = ic_strlen(name)
+    u64 i = 0
+    while i < n { if load8(step + i) != load8(name + i) { return 0 } i = i + 1 }
+    if load8(step + n) != '=' { return 0 }
+    ic_strcpy(val, step + n + 1, 1024)
+    store64(rest, 0)
+    i = 0
+    while load8(val + i) != 0 {
+        if load8(val + i) == '=' { store8(val + i, 0); store64(rest, val + i + 1); break }
+        i = i + 1
+    }
+    return val
+}
+fn num(u64 s) -> u64 { u64 v = 0; u64 i = 0; while load8(s + i) != 0 { v = v * 10 + load8(s + i) - 48; i = i + 1 } return v }
+
+fn prompt(u64 mode, u64 text) {
+    ic_prompt_open(mode, text)
+    ic_prompt_submit()
+    act_now()
+}
+
+// 1 = it was one of these
+fn core_step(u64 s) -> u64 {
+    u64[1] rest
+    u64 v = 0
+    if ic_streq(s, "tabs") != 0 {
+        u64 i = 0
+        while i < g_tab_cnt {
+            if i == g_tab_cur { print_str(">") }
+            print_str(tab_fname(i)); println(f" {tab_len(i)} {tab_dirty(i)}")
+            i = i + 1
+        }
+        return 1
+    }
+    if ic_streq(s, "where") != 0 { 
+        u64 ln = 1
+        u64 i = 0
+        while i < tab_cur(g_tab_cur) { if load8(tab_buf(g_tab_cur) + i) == 10 { ln = ln + 1 } i = i + 1 }
+        println(f"line {ln}")
+        return 1
+    }
+    if ic_streq(s, "flags") != 0 { println(f"flags {g_act_flags}"); return 1 }
+    if ic_streq(s, "undo") != 0 { ic_undo(); return 1 }
+    if ic_streq(s, "con") != 0 { store8(g_con_buf + g_con_len, 0); print_str(g_con_buf); return 1 }
+    if ic_streq(s, "status") != 0 { println_str(g_status_msg); return 1 }
+    if ic_streq(s, "files") != 0 { u64 i = 0; while i < g_proj_cnt { println_str(g_proj_pool + i * 128); i = i + 1 } return 1 }
+    if ic_streq(s, "quit") != 0 { println(f"quit {ide_quit()}"); return 1 }
+    if ic_streq(s, "x") != 0 {
+        u64 tw = kr_fb_measure_text(fd16_blob(), tab_fname(0), 256) + 36
+        if tab_dirty(0) != 0 { tw = tw + kr_fb_measure_text(fd16_blob(), "*", 256) }
+        if tw < 96 { tw = 96 }
+        if tw > 190 { tw = 190 }
+        ide_core_click(ic_side_w() + tw - 10, ic_tabs_y() + 4)
+        act_now()
+        return 1
+    }
+    if ic_streq(s, "scratch") != 0 {
+        u64[1] n
+        ide_builtin_wrapper(n)
+        u64 i = 0
+        while i < 4000 { ide_tab_add_line(TAB_SCRATCH, "123456789012345678901234567890"); i = i + 1 }
+        println(f"scratch {tab_len(TAB_SCRATCH) < 65536}")
+        return 1
+    }
+    v = arg(s, "line", rest)
+    if v != 0 {
+        g_con_len = ic_strcpy(g_con_buf, v, 1000)
+        g_con_scroll = 0
+        g_term_active = 0
+        ide_core_click(ic_side_w() + 60, ic_con_y() + 44)
+        act_now()
+        return 1
+    }
+    v = arg(s, "flag", rest); if v != 0 { g_act_flags = num(v); return 1 }
+    v = arg(s, "ctrl", rest); if v != 0 { ide_core_key(num(v), 1); act_now(); return 1 }
+    v = arg(s, "mv", rest); if v != 0 { println(f"mv {ide_host_rename(v, load64(rest))}"); return 1 }
+    v = arg(s, "enter", rest); if v != 0 { println(f"enter {ide_host_enter(v)}"); return 1 }
+    v = arg(s, "chmod", rest); if v != 0 { h_chmod(load64(rest), num(v)); return 1 }
+    v = arg(s, "tpl", rest); if v != 0 { ide_load_template(num(v)); act_now(); return 1 }
+    v = arg(s, "type", rest); if v != 0 { while load8(v) != 0 { ide_core_key(load8(v), 0); v = v + 1 } return 1 }
+    v = arg(s, "new", rest); if v != 0 { prompt(2, v); return 1 }
+    v = arg(s, "rename", rest); if v != 0 { prompt(1, v); return 1 }
+    v = arg(s, "dir", rest); if v != 0 { prompt(4, v); return 1 }
+    v = arg(s, "open", rest); if v != 0 { ic_strcpy(g_req_open_fname, v, 124); g_act_flags = g_act_flags | 8; act_now(); return 1 }
+    v = arg(s, "del", rest); if v != 0 { ic_strcpy(g_req_del_fname, v, 124); g_act_flags = g_act_flags | 64; act_now(); return 1 }
+    v = arg(s, "close", rest); if v != 0 { ide_tab_close_saved(ide_tab_find(v)); act_now(); return 1 }
+    v = arg(s, "tab", rest)
+    if v != 0 {
+        ide_host_open(v)
+        u64 t = ide_tab_alloc_slot(v)
+        if t > 11 { return 1 }
+        u64 n = h_read(load64(rest), tab_buf(t), 500000)
+        store8(tab_buf(t) + n, 0)
+        tab_set_len(t, n)
+        tab_set_dirty(t, 1)
+        return 1
+    }
+    return 0
+}

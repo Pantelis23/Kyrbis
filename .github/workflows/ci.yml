@@ -11,7 +11,7 @@ on:
 permissions:
   contents: write
 
-# The compiler that builds Kyrbis and is handed the release key: one fixed KernRift release, started from one fixed binary.
+# The compiler that builds Kyrbis: one fixed KernRift release, started from one fixed binary.
 env:
   KERNRIFT_REF: v2.12.1        # before a release: the commit of that tag, which nobody can move
   SEED_URL: https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
@@ -21,8 +21,6 @@ jobs:
   build:
     name: Build All 5 Targets & Smoke Test
     runs-on: ubuntu-latest
-    # KYRBIS_APK_KEY is a secret of the environment `release`, which only v* tags may use (Settings > Environments)
-    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'ci' }}
     steps:
       - name: Checkout Kyrbis
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -59,26 +57,13 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
           make -C Kyrbis check KERNRIFT_DIR=../KernRift
 
-      # Android installs an update only when it is signed with the same key. A release therefore uses the key in the
-      # secret, and only if it is the one whose certificate is in assets/apk-signing.sha256; every other build makes a
-      # key that is thrown away.
+      # Android installs an update only when it is signed with the same key. That key is not here and never was: the APK of
+      # a release is built and signed by tools/publish_apk.sh on the maintainer's machine. This one is only a test.
       - name: Build all 5 Kyrbis targets
-        env:
-          RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.KYRBIS_APK_KEY || '' }}
         run: |
           KEY="$RUNNER_TEMP/apk.key"
           trap 'rm -f "$KEY"' EXIT
-          case "$GITHUB_REF" in
-            refs/tags/v*)
-              if [ -z "$RELEASE_KEY" ]; then echo "::error::the KYRBIS_APK_KEY secret is not set"; exit 1; fi
-              (umask 077; printf '%s\n' "$RELEASE_KEY" > "$KEY")
-              GOT=$(krc --apk-key-info="$KEY")
-              if [ ! -f Kyrbis/assets/apk-signing.sha256 ]; then echo "::error::assets/apk-signing.sha256, the certificate of the release key, is not there"; exit 1; fi
-              WANT=$(cat Kyrbis/assets/apk-signing.sha256)
-              if [ "$GOT" != "$WANT" ]; then echo "::error::the key's certificate is $GOT, not $WANT"; exit 1; fi ;;
-            *) krc --apk-keygen="$KEY" ;;
-          esac
-          unset RELEASE_KEY
+          krc --apk-keygen="$KEY"
           cd Kyrbis
           make all KERNRIFT_DIR=../KernRift KYRBIS_APK_KEY="$KEY"
           ls -lh kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk
@@ -103,7 +88,6 @@ jobs:
             Kyrbis/kyrbis_arm64
             Kyrbis/kyrbis.exe
             Kyrbis/kyrbis_macos_arm64
-            Kyrbis/Kyrbis.apk
             Kyrbis/LICENSE
             Kyrbis/NOTICE
           retention-days: 14
@@ -127,7 +111,7 @@ jobs:
           otool -L dist/kyrbis_macos_arm64
 
   release:
-    name: Publish GitHub Release
+    name: Draft GitHub Release
     runs-on: ubuntu-latest
     needs: [build, verify-macos]
     if: startsWith(github.ref, 'refs/tags/v')
@@ -138,15 +122,17 @@ jobs:
           name: kyrbis-binaries
           path: dist
 
-      - name: Generate SHA256SUMS and create release
+      # tools/publish_apk.sh adds the APK and publishes it
+      - name: Generate SHA256SUMS and create the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd dist
-          sha256sum kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk > SHA256SUMS.txt
+          sha256sum kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${{ github.repository }}" \
-            kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 Kyrbis.apk LICENSE NOTICE SHA256SUMS.txt \
+            kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 LICENSE NOTICE SHA256SUMS.txt \
+            --draft --verify-tag \
             --title "Kyrbis ${GITHUB_REF_NAME}" \
             --generate-notes
