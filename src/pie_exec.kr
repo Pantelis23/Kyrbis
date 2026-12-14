@@ -261,7 +261,7 @@ fn kr_run_pie_elf_interactive(u64 elf_buf, u64 elf_len, u64 argc, u64 argv_ptrs,
     g_term_stop_req = 0
     g_term_focus    = 1
     g_term_active   = 1
-    if g_is_mobile != 0 && g_kb_open == 0 { g_act_flags = g_act_flags | 4 }
+    if g_is_mobile != 0 { g_kb_wanted = 1 }          // not g_act_flags: the render thread changes that one
 
     u8[512] tmp
     u32[2] wst

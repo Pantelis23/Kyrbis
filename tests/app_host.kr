@@ -4,12 +4,13 @@
 // an exported APK is copied to <files dir>/../out. krc itself runs through the real loader. Steps:
 //   start            open the project, as the first onCreate does
 //   tab=<name>=<f>   puts the text of the file <f> into the tab <name>, as typing would
-//   open=<name> dir=<path> ren=<old>=<new> del=<name> tpl=<n> new=<name> rename=<name> close=<name>
+//   open=<name> dir=<path> del=<name> tpl=<n> new=<name> rename=<name> close=<name>
 //   act=<n>          what the render thread does with these action flags; the job it starts stays waiting
 //   do               what the compile thread does
 //   full noexport   from now on no file can grow / the copy to Downloads fails
 //   intruder         a key file appears while krc makes the first key
 //   type=<text> undo  in the open tab
+//   clipbuf          the length and first byte of the editor's own clipboard
 //   syncs            how many files and folders were synced to the disk since the last time
 //   tabs con status state key files   print; make = apk_key_make; panel=<n> busy=<n> set g_key_ui, g_run_busy
 import "../src/font_data_24.kr"
@@ -44,6 +45,7 @@ fn fsync(i64 fd) -> i32 { syncs = syncs + 1; return sc(82, fd, 0, 0, 0, 0, 0) }
 fn mkdir(u64 p, u64 m) -> i32 { return sc(34, 0 - 100, p, m, 0, 0, 0) }
 fn unlink(u64 p) -> i32 { return sc(35, 0 - 100, p, 0, 0, 0, 0) }
 fn rename(u64 a, u64 b) -> i32 { return sc(38, 0 - 100, a, 0 - 100, b, 0, 0) }
+fn access(u64 p, i64 m) -> i32 { return sc(48, 0 - 100, p, m, 0, 0, 0) }
 fn pipe(u64 fds) -> i32 { return sc(59, fds, 0, 0, 0, 0, 0) }
 fn fork() -> i32 {
     i64 pid = sc(220, 17, 0, 0, 0, 0, 0)
@@ -135,18 +137,17 @@ fn arg(u64 step, u64 name, u64 rest) -> u64 {
 }
 fn num(u64 s) -> u64 { u64 v = 0; u64 i = 0; while load8(s + i) != 0 { v = v * 10 + load8(s + i) - 48; i = i + 1 } return v }
 
+fn act_now() { u64 a = g_act_flags; g_act_flags = 0; apk_actions(a) }
 fn prompt(u64 mode, u64 text) {
     ic_prompt_open(mode, text)
     ic_prompt_submit()
-    u64 a = g_act_flags
-    g_act_flags = 0
-    apk_actions(a)
+    act_now()
 }
 
 fn step(u64 s) {
     u64[1] rest
     u64 v = 0
-    if ic_streq(s, "start") != 0 { apk_open_project(g_int_dir); return }
+    if ic_streq(s, "start") != 0 { ic_strcpy(g_data_dir, g_int_dir, 512); ide_project_start(); return }
     if ic_streq(s, "do") != 0 { println(f"job {job_do(alloc(16384))} busy {g_run_busy}"); return }
     if ic_streq(s, "full") != 0 {
         u64[4] ign; ign[0] = 1; ign[1] = 0; ign[2] = 0; ign[3] = 0
@@ -166,6 +167,7 @@ fn step(u64 s) {
         }
         return
     }
+    if ic_streq(s, "clipbuf") != 0 { println(f"clip {g_clip_len} {load8(g_clip_buf)}"); return }
     if ic_streq(s, "undo") != 0 { ic_undo(); return }
     if ic_streq(s, "syncs") != 0 { println(f"syncs {syncs}"); syncs = 0; return }
     if ic_streq(s, "con") != 0 { write(1, g_con_buf, g_con_len); return }
@@ -175,19 +177,21 @@ fn step(u64 s) {
     if ic_streq(s, "files") != 0 { u64 i = 0; while i < g_proj_cnt { say(g_proj_pool + i * 128); i = i + 1 } return }
     if ic_streq(s, "make") != 0 { u64 o = alloc(16384); if apk_key_make(o, 16380) == 0 { say(g_key_fp) } else { say(o) } return }
     v = arg(s, "act", rest); if v != 0 { apk_actions(num(v)); return }
-    v = arg(s, "tpl", rest); if v != 0 { ide_load_template(num(v)); u64 a = g_act_flags; g_act_flags = 0; apk_actions(a); return }
+    v = arg(s, "tpl", rest); if v != 0 { ide_load_template(num(v)); act_now(); return }
     v = arg(s, "type", rest); if v != 0 { while load8(v) != 0 { ide_core_key(load8(v), 0); v = v + 1 } return }
     v = arg(s, "new", rest); if v != 0 { prompt(2, v); return }
     v = arg(s, "rename", rest); if v != 0 { prompt(1, v); return }
     v = arg(s, "dir", rest); if v != 0 { prompt(4, v); return }
     v = arg(s, "open", rest); if v != 0 { ic_strcpy(g_req_open_fname, v, 124); apk_actions(8); return }
     v = arg(s, "del", rest); if v != 0 { ic_strcpy(g_req_del_fname, v, 124); apk_actions(64); return }
-    v = arg(s, "close", rest); if v != 0 { ide_tab_close(ide_tab_find(v)); return }
+    v = arg(s, "close", rest); if v != 0 { ide_tab_close_saved(ide_tab_find(v)); act_now(); return }
     v = arg(s, "panel", rest); if v != 0 { g_key_ui = num(v); return }
     v = arg(s, "busy", rest); if v != 0 { g_run_busy = num(v); return }
     v = arg(s, "tab", rest)
     if v != 0 {
+        ide_host_open(v)
         u64 t = ide_tab_alloc_slot(v)
+        if t > 11 { return }
         i64 fd = open(load64(rest), 0, 0)
         u64 n = read(fd, tab_buf(t), 500000)
         close(fd)

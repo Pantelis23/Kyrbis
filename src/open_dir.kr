@@ -1,0 +1,40 @@
+// src/open_dir.kr -- OPEN DIR, for the shells that can change the project folder (Android and Linux)
+//
+// The shell provides, besides what ide_core.kr wants:
+//   ide_host_dir()        the open project's folder
+//   ide_host_enter(dir)   makes `dir` the project's folder and lists it; 0 = it cannot be read, or its name does not
+//                         fit, and nothing has changed
+
+static u8[256] g_dir_again     // the folder that was asked for when the open tabs could not be saved
+
+fn ide_project_change(u64 dir) {
+    // What is open now is saved first, where it belongs. If that fails, asking for the same folder again drops it.
+    if ide_save_tabs() != 0 {
+        u64 again = ic_streq(g_dir_again, dir)
+        if again == 0 || load8(dir) == 0 {
+            ic_strcpy(g_dir_again, dir, 256)
+            ic_strcat(g_status_msg, ic_strlen(g_status_msg), ". OPEN DIR AGAIN TO DROP IT", 158)
+            return
+        }
+    }
+    store8(g_dir_again, 0)
+    u8[512] old
+    ic_strcpy(old, ide_host_dir(), 512)
+    u64 p = 0
+    if ide_host_enter(dir) == 0 {
+        p = ic_strcpy(g_status_msg, "CANNOT OPEN THE FOLDER ", 150)
+        ic_strcat(g_status_msg, p, dir, 150)
+        return
+    }
+    store8(g_status_msg, 0)
+    if ide_project_show(1) != 0 {
+        if ic_streq_n(g_status_msg, 19, "SAVED ALL OPEN TABS") != 0 || load8(g_status_msg) == 0 {
+            ic_strcat(g_status_msg, ic_strcpy(g_status_msg, "OPENED DIR ", 150), dir, 150)
+        }
+        return
+    }
+    u8[160] why
+    ic_strcpy(why, g_status_msg, 160)
+    ide_host_enter(old)
+    ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 110), " THERE; THE FOLDER WAS NOT CHANGED", 158)
+}

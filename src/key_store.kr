@@ -75,6 +75,27 @@ fn apk_key_make(u64 out, u64 cap) -> u64 {
     return 0
 }
 
+// 1 = the file was read completely, and it is no key. krc's word is not enough for that: it also ends with 1 when it
+// has no memory, or cannot read the file for the moment, and the panel offers to put a damaged key aside.
+fn apk_key_damaged(u64 path) -> u64 {
+    u8[128] raw
+    u8[65] hex
+    i64 fd = open(path, 0x80000, 0)
+    if fd < 0 { return 0 }
+    u64 got = 0
+    i64 n = 1
+    while n > 0 && got < 128 {
+        n = read(fd, raw + got, 128 - got)
+        if n > 0 { got = got + n }
+    }
+    if close(fd) != 0 || n < 0 { return 0 }
+    u64 bad = 1
+    if got < 128 { if key_from_text(raw, got, hex) != 0 { bad = 1 - key_in_range(hex) } }
+    ic_memset(raw, 0, 128)
+    ic_memset(hex, 0, 65)
+    return bad
+}
+
 // On the compile thread: looks at the key for the panel.
 fn apk_key_look(u64 out, u64 cap) {
     u8[512] path
@@ -82,7 +103,7 @@ fn apk_key_look(u64 out, u64 cap) {
     u64 rc = apk_key_krc("--apk-key-info=", path, out, cap)
     if rc == 0 { g_key_state = 2; return }
     store8(g_key_fp, 0)
-    if rc == 1 { g_key_state = 3 } else { g_key_state = 5 }
+    if rc == 1 && apk_key_damaged(path) != 0 { g_key_state = 3 } else { g_key_state = 5 }
 }
 
 // On the compile thread: the key in apk-signing.new takes the place of the old one, if krc accepts it.
@@ -132,7 +153,7 @@ fn apk_key_renew(u64 out, u64 cap) {
     u64 why = 0
     if g_key_state == 5 { why = "error: the signing key could not be checked; nothing was changed\n" }
     else if g_key_state != 3 { why = "The signing key is in order; it was not replaced.\n" }
-    else if k == 100 || rename(path, bad) != 0 { why = "error: the damaged key file could not be put aside; nothing was changed\n" }
+    else if k == 100 || apk_key_damaged(path) == 0 || rename(path, bad) != 0 { why = "error: the damaged key file could not be put aside; nothing was changed\n" }
     else if apk_key_make(out, cap) != 0 { rename(bad, path); g_key_state = 3; why = out }
     u64 cp = 0
     if why != 0 { g_con_len = ic_strcpy(g_con_buf, why, 32760); g_run_state = 3; return }

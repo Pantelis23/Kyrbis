@@ -30,6 +30,25 @@ fn key_from_text(u64 s, u64 n, u64 out65) -> u64 {
     return 1
 }
 
+// 1 = these 64 hex characters are a private key of P-256: from 1 to its order - 1
+fn key_in_range(u64 hex) -> u64 {
+    u64 order = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+    u64 any = 0
+    u64 less = 0
+    u64 i = 0
+    while i < 64 {
+        u64 c = load8(hex + i)
+        if c >= 65 && c <= 70 { c = c + 32 }
+        if c != 48 { any = 1 }
+        if less == 0 {
+            if c > load8(order + i) { return 0 }
+            if c < load8(order + i) { less = 1 }
+        }
+        i = i + 1
+    }
+    return any & less
+}
+
 // The last line of krc's output, if it is a SHA-256: what --apk-keygen and --apk-key-info print.
 fn key_last_line_sha(u64 s, u64 n, u64 out65) -> u64 {
     while n > 0 && (load8(s + n - 1) == 10 || load8(s + n - 1) == 13) { n = n - 1 }

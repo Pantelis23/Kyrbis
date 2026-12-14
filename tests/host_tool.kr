@@ -8,7 +8,7 @@
 //   host_tool key <file>                  exit code = key_from_text's; prints the key
 //   host_tool sha <file>                  the same for key_last_line_sha
 //   host_tool path <files dir> <name>     exit code = key_path's; prints the path
-//   host_tool ui <width>                  clicks through the signing key panel
+//   host_tool ui <width> <height>                  clicks through the signing key panel
 import "../src/kr_scan.kr"
 import "../src/elf_check.kr"
 import "../src/font_data_24.kr"
@@ -20,7 +20,11 @@ import "std/args.kr"
 fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
 fn ide_mem_free(u64 p) { dealloc(p) }
 fn ide_now_ms() -> u64 { return 0 }
-fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 { return 1 }
+fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 { return 1 }
+fn ide_host_exists(u64 name) -> u64 { return 0 }
+fn ide_host_rename(u64 a, u64 b) -> u64 { return 1 }
+fn ide_host_open(u64 name) { }
+fn ide_host_scan() -> u64 { return 0 }
 
 fn panel_is(u64 what, u64 ui, u64 act) {
     if g_key_ui != ui || (g_act_flags & 0x1F000) != act { println(f"BAD {what}: panel {g_key_ui}, actions {g_act_flags & 0x1F000}"); exit(1) }
@@ -32,9 +36,8 @@ fn panel_open() {
 }
 
 // Draws every state into a buffer with nothing mapped after it, and presses every button.
-fn panel(u64 w) -> u64 {
+fn panel(u64 w, u64 h) -> u64 {
     ide_core_init(1)
-    u64 h = 1280
     u64 room = (w * h * 4 + 4095) & (0 - 4096)
     u64 m = syscall_raw(9, 0, room + 4096, 3, 0x22, 0 - 1, 0)
     if syscall_raw(10, m + room, 4096, 0, 0, 0, 0) != 0 { exit(98) }
@@ -53,6 +56,7 @@ fn panel(u64 w) -> u64 {
         pre = pre + 1
     }
     i64 y = ic_key_y() + ic_key_h() - 30
+    if ic_key_y() < 0 || ic_key_y() + ic_key_h() > h { println("BAD the buttons are off the screen"); return 1 }
     i64 l = 60
     i64 r = w - 36 - 40
     i64 mid = w / 2                                // in the middle button only where the three fill the panel
@@ -167,7 +171,7 @@ fn main() -> u64 {
         if rc != 0 { say(o) }
         return rc
     }
-    if mode == 'u' { return panel(num(sys_arg(2))) }
+    if mode == 'u' { return panel(num(sys_arg(2)), num(sys_arg(3))) }
     u64[PIE_TAB_WORDS] tab
     if mode == 'e' {
         u64 i = 3

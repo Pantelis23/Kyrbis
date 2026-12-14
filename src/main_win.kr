@@ -108,15 +108,17 @@ fn win_os_clip_paste() {
     ide_paste_now()
 }
 
-fn win_scan_project() {
+fn ide_host_scan() -> u64 {
     ide_proj_clear()
     u64 fdata = alloc(512)
     ic_memset(fdata, 0, 512)
+    u64 ok = 0
     u64 h = w64_c2(p_FindFirstFileA, "workspace\\*", fdata)
     if h != 0 && h != 0xFFFFFFFFFFFFFFFF {
+        ok = 1                              // every folder that can be read has at least "."
         while 1 == 1 {
             u64 nm = fdata + 44
-            if ic_is_proj_file(nm, ic_strlen(nm)) != 0 { ide_proj_add(nm) }
+            if ic_is_proj_file(nm, ic_strlen(nm)) != 0 && ic_strlen(nm) < 124 { ide_proj_add(nm) }
             if w64_c2(p_FindNextFileA, h, fdata) == 0 { break }
         }
         w64_c1(p_FindClose, h)
@@ -127,8 +129,8 @@ fn win_scan_project() {
         u8[128] sub
         while 1 == 1 {
             u64 nm = fdata + 44
-            if ic_is_proj_file(nm, ic_strlen(nm)) != 0 {
-                u64 sp = ic_strcpy(sub, "src\\", 20)
+            if ic_is_proj_file(nm, ic_strlen(nm)) != 0 && ic_strlen(nm) < 120 {
+                u64 sp = ic_strcpy(sub, "src/", 20)             // with the same / as a name that is typed
                 ic_strcat(sub, sp, nm, 124)
                 ide_proj_add(sub)
             }
@@ -137,39 +139,79 @@ fn win_scan_project() {
         w64_c1(p_FindClose, h2)
     }
     dealloc(fdata)
+    return ok
 }
 
-// 1 = the whole file is written.
-fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
+fn win_path(u64 out512, u64 name) {
+    u64 p = ic_strcpy(out512, "workspace\\", 400)
+    ic_strcat(out512, p, name, 500)
+}
+fn win_exists(u64 path) -> u64 {
+    if (w64_c1(p_GetFileAttributesA, path) & 0xFFFFFFFF) != 0xFFFFFFFF { return 1 }
+    return 0
+}
+fn ide_host_exists(u64 name) -> u64 {
+    u8[512] path
+    win_path(path, name)
+    return win_exists(path)
+}
+
+// Makes the folders of a name like lib/x.kr
+fn win_make_parents(u64 path) {
+    u64 i = 10                              // after workspace\
+    while load8(path + i) != 0 {
+        u64 c = load8(path + i)
+        if c == 47 || c == 92 { store8(path + i, 0); w64_c2(p_CreateDirA, path, 0); store8(path + i, c) }
+        i = i + 1
+    }
+}
+
+// MoveFile does not replace a file
+fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
+    u8[512] p1
+    u8[512] p2
+    win_path(p1, old_nm)
+    win_path(p2, new_nm)
+    win_make_parents(p2)
+    if (w64_c2(p_MoveFileA, p1, p2) & 0xFFFFFFFF) == 0 { return 0 }
+    return 1
+}
+
+fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
     u8[512] path
     u64[8] args
     u32[2] written
-    u64 p = ic_strcpy(path, "workspace\\", 400)
-    ic_strcat(path, p, name, 500)
+    win_path(path, name)
+    win_make_parents(path)
     store64(args + 0,  path)
-    store64(args + 8,  0x40000000) // GENERIC_WRITE
+    store64(args + 8,  0x40000000)          // GENERIC_WRITE
     store64(args + 16, 0)
     store64(args + 24, 0)
-    store64(args + 32, 2)          // CREATE_ALWAYS
-    store64(args + 40, 0x80)       // FILE_ATTRIBUTE_NORMAL
+    store64(args + 32, 2)                   // CREATE_ALWAYS
+    if fresh != 0 { store64(args + 32, 1) } // CREATE_NEW
+    store64(args + 40, 0x80)                // FILE_ATTRIBUTE_NORMAL
     store64(args + 48, 0)
     u64 h = w64_call(p_CreateFileA, args, 7)
-    if h == 0 || h == 0xFFFFFFFFFFFFFFFF { return 0 }
+    if h == 0 || h == 0xFFFFFFFFFFFFFFFF {
+        if fresh != 0 && win_exists(path) != 0 { return 2 }
+        return 0
+    }
     store32(written, 0)
     u64 ok = 1
     if (w64_c5(p_WriteFile, h, buf, len, written, 0) & 0xFFFFFFFF) == 0 || load32(written) != len { ok = 0 }
     w64_c1(p_CloseHandle, h)
+    if ok == 0 && fresh != 0 { w64_c1(p_DeleteFileA, path) }
     return ok
 }
 
 fn win_save_all_tabs() -> u64 {
     w64_c2(p_CreateDirA, "workspace", 0)
     u64 failed = ide_save_tabs()
-    win_scan_project()
+    ide_host_scan()
     return failed
 }
 
-fn win_open_disk_file(u64 fname) {
+fn ide_host_open(u64 fname) {
     if ide_tab_keep(fname) != 0 { return }
     u8[512] path
     u64 p = ic_strcpy(path, "workspace\\", 400)
@@ -193,7 +235,7 @@ fn win_open_disk_file(u64 fname) {
             store32(got, 0)
             u64 ok = w64_c5(p_ReadFile, h, tmp, sz, got, 0) & 0xFFFFFFFF
             // Half a file in a tab would be saved over the whole one
-            if ok != 0 && load32(got) == sz { ide_tab_load_bytes(fname, tmp, sz); why = 0 }
+            if ok != 0 && load32(got) == sz { ide_tab_load_bytes(fname, tmp, sz); why = 0 }   // or it has said why not
             dealloc(tmp)
         }
         w64_c1(p_CloseHandle, h)
@@ -201,29 +243,11 @@ fn win_open_disk_file(u64 fname) {
     if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
 }
 
-// The workspace folder's main file; the template is written there only when the folder has no files.
-fn win_open_workspace() {
-    win_scan_project()
-    u64 pick = ide_project_pick()
-    if pick == 0 { win_save_all_tabs(); return }
-    win_open_disk_file(pick)
-    ide_project_opened()
-}
-
-fn win_rename_file(u64 old_nm, u64 new_nm) {
-    u8[512] p1
-    u8[512] p2
-    u64 l1 = ic_strcpy(p1, "workspace\\", 400); ic_strcat(p1, l1, old_nm, 500)
-    u64 l2 = ic_strcpy(p2, "workspace\\", 400); ic_strcat(p2, l2, new_nm, 500)
-    w64_c2(p_MoveFileA, p1, p2)
-    win_save_all_tabs()
-}
-
 fn win_delete_file(u64 nm) {
     u8[512] p1
     u64 l1 = ic_strcpy(p1, "workspace\\", 400); ic_strcat(p1, l1, nm, 500)
     w64_c1(p_DeleteFileA, p1)
-    win_scan_project()
+    ide_host_scan()
 }
 
 fn win_search_disk_project() {
@@ -394,7 +418,7 @@ fn win_write_label(u64 name) -> u64 {
 fn win_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
-    win_scan_project()
+    ide_host_scan()
     u64 atab = ide_tab_active()
     u8[64] app_lbl
     u8[64] apk_slug
@@ -442,7 +466,7 @@ fn win_compile_and_run() {
     g_run_state = 1
     g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
-    win_scan_project()
+    ide_host_scan()
 
     u64 entry = ide_pick_entry_tab()
     u8[512] cmd
@@ -483,7 +507,7 @@ fn win_run_make() {
     g_run_state = 1
     g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
-    win_scan_project()
+    ide_host_scan()
     u64[1] m_exit
     u64 t0 = ide_now_ms()
     u64 mlen = win_run_cmd("make -C workspace", g_con_buf, 32760, m_exit)
@@ -501,7 +525,8 @@ fn main() -> u64 {
     if win_init_apis() < 0 { return 1 }
     win_ide_init_k32()
     ide_core_init(0) // desktop mode
-    win_open_workspace()
+    w64_c2(p_CreateDirA, "workspace", 0)
+    ide_project_start()
 
     u64 win_w = 1280
     u64 win_h = 820
@@ -589,13 +614,13 @@ fn main() -> u64 {
         u64 act = g_act_flags
         g_act_flags = 0
         if (act & 2)  != 0 { win_save_all_tabs() }
-        if (act & 16) != 0 { win_scan_project() }
+        if (act & 16) != 0 { ide_host_scan() }
         if (act & 8)  != 0 {
-            win_open_disk_file(g_req_open_fname)
+            ide_host_open(g_req_open_fname)
             if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
         }
-        if (act & 32)  != 0 { win_rename_file(g_req_old_fname, g_req_new_fname) }
         if (act & 64)  != 0 { win_delete_file(g_req_del_fname) }
+        if (act & 128)  != 0 { ic_strcpy(g_status_msg, "OPEN DIR DOES NOT WORK ON WINDOWS YET", 150) }
         if (act & 256)  != 0 { win_os_clip_copy() }
         if (act & 512)  != 0 { win_os_clip_paste() }
         if (act & 1024) != 0 { win_build_apk() }

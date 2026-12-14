@@ -13,7 +13,7 @@ permissions:
 
 # The compiler that builds Kyrbis and is handed the release key: one fixed KernRift release, started from one fixed binary.
 env:
-  KERNRIFT_REF: v2.12.1
+  KERNRIFT_REF: v2.12.1        # before a release: the commit of that tag, which nobody can move
   SEED_URL: https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
   SEED_SHA256: c745db1d65264f8b71345e209909a8187807d8121485f53e565668fe2156b676
 
@@ -25,16 +25,21 @@ jobs:
     environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'ci' }}
     steps:
       - name: Checkout Kyrbis
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: Kyrbis
 
       - name: Checkout KernRift
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Heniokhos-Systems/KernRift
           ref: ${{ env.KERNRIFT_REF }}
           path: KernRift
+
+      - name: A release is built from a fixed commit of KernRift
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if ! [[ "$KERNRIFT_REF" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::KERNRIFT_REF is $KERNRIFT_REF, not a commit"; exit 1; fi
 
       - name: Bootstrap krc from KernRift v2.11.0 seed
         run: |
@@ -68,6 +73,7 @@ jobs:
               if [ -z "$RELEASE_KEY" ]; then echo "::error::the KYRBIS_APK_KEY secret is not set"; exit 1; fi
               (umask 077; printf '%s\n' "$RELEASE_KEY" > "$KEY")
               GOT=$(krc --apk-key-info="$KEY")
+              if [ ! -f Kyrbis/assets/apk-signing.sha256 ]; then echo "::error::assets/apk-signing.sha256, the certificate of the release key, is not there"; exit 1; fi
               WANT=$(cat Kyrbis/assets/apk-signing.sha256)
               if [ "$GOT" != "$WANT" ]; then echo "::error::the key's certificate is $GOT, not $WANT"; exit 1; fi ;;
             *) krc --apk-keygen="$KEY" ;;
@@ -89,7 +95,7 @@ jobs:
           test "$RC" -eq 124
 
       - name: Upload built binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kyrbis-binaries
           path: |
@@ -108,7 +114,7 @@ jobs:
     needs: build
     steps:
       - name: Download binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: kyrbis-binaries
           path: dist
@@ -127,7 +133,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Download binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: kyrbis-binaries
           path: dist

@@ -45,8 +45,7 @@ fn getauxval(u64 key) -> u64 { return 4096 }
 // What ide_core.kr provides
 static u64 g_running       = 1
 static u64 g_is_mobile     = 0
-static u64 g_kb_open       = 0
-static u64 g_act_flags     = 0
+static u64 g_kb_wanted     = 0
 static u64 g_con_buf       = 0
 static u64 g_con_len       = 0
 static u64 g_con_scroll    = 0

@@ -15,6 +15,8 @@ static u64 g_job_src    = 0   // a copy of the program's main file ...
 static u64 g_job_len    = 0
 static u8[128] g_job_name     // ... its name in the project ...
 static u8[512] g_job_dir      // ... and the project's folder
+static u64 g_job_wrap   = 0   // the wrapper that comes with Kyrbis: for a project without its own apk_wrapper.kr
+static u64[1] g_job_wlen
 static u64 g_job_native = 0   // 1 = it is a NativeActivity itself
 
 // The last step of a hand-over: everything stored before it is visible to the other thread first.
@@ -34,7 +36,7 @@ fn job_start(u64 kind) {
     g_con_scroll = 0
     if g_krc_buf == 0 || g_krc_len < 64 { job_error("error: bundled krc_arm64.elf asset not loaded\n"); g_run_busy = 0; return }
     if ide_save_for_run() == 0 { return }
-    apk_scan_project()
+    ide_host_scan()
     u64 t = ide_tab_active()
     g_job_native = 0
     if kind == JOB_APK {
@@ -49,6 +51,7 @@ fn job_start(u64 kind) {
     store8(g_job_src + g_job_len, 0)
     ic_strcpy(g_job_name, tab_fname(t), 128)
     ic_strcpy(g_job_dir, g_data_dir, 512)
+    if kind == JOB_APK { g_job_wrap = ide_builtin_wrapper(g_job_wlen) }
     job_give(kind)
 }
 
@@ -61,16 +64,20 @@ fn apk_wrapper_error(u64 code) -> u64 {
     if code == 7 { return "error: APK export: `main` takes parameters, but an app starts it without any\n" }
     if code == 4 { return "error: APK export: out of memory\n" }
     if code == 8 { return "error: APK export: apk_wrapper.kr has an import; put it in your program instead (imports must come first)\n" }
-    if code == 6 { return "error: APK export: cannot read apk_wrapper.kr (missing, unreadable or larger than 512 KiB)\n" }
+    if code == 6 { return "error: APK export: cannot read apk_wrapper.kr (unreadable or larger than 512 KiB)\n" }
     return "error: APK export: cannot write the generated source file\n"
 }
 
-// Appends the project's apk_wrapper.kr. Returns 0, or a code for apk_wrapper_error.
+// Appends the project's apk_wrapper.kr, or Kyrbis's own when the project has none. Returns 0, or a code for apk_wrapper_error.
 fn apk_append_wrapper(i64 fd) -> u64 {
     u8[512] wpath
     if proj_path(wpath, g_job_dir, "apk_wrapper.kr") == 0 { return 6 }
     i64 wfd = open(wpath, 0x80000, 0)
-    if wfd < 0 { return 6 }
+    if wfd < 0 {
+        if load32(__errno()) != 2 || g_job_wrap == 0 { return 6 }                                  // 2 = ENOENT
+        if apk_write_all(fd, g_job_wrap, load64(g_job_wlen)) == 0 { return 5 }
+        return 0
+    }
     u64 wbuf = malloc(524288)                  // a tab holds no more either
     if wbuf == 0 { close(wfd); return 4 }
     u64 wlen = 0
@@ -284,7 +291,7 @@ fn job_do(u64 comp_out) -> u64 {
 fn apk_key_refresh() {
     u64 e = apk_key_exists()
     if e == 0 { g_key_state = 1; store8(g_key_fp, 0); return }
-    if e == 2 { g_key_state = 3; store8(g_key_fp, 0); return }
+    if e == 2 { g_key_state = 5; store8(g_key_fp, 0); return }           // not "damaged": it may be a good one
     if g_key_state == 2 && load8(g_key_fp) != 0 { return }
     if g_krc_buf == 0 || g_krc_len < 64 { g_key_state = 5; return }
     if g_run_busy != 0 { g_key_state = 4; return }
@@ -333,14 +340,13 @@ fn apk_key_new() {
 // What ide_core asked for, on the render thread; the keyboard (4) is the shell's.
 fn apk_actions(u64 act) {
     if (act & 2)  != 0 { apk_save_all_tabs() }
-    if (act & 16) != 0 { apk_scan_project() }
+    if (act & 16) != 0 { ide_host_scan() }
     if (act & 8)  != 0 {
-        apk_open_disk_file(g_req_open_fname)
+        ide_host_open(g_req_open_fname)
         if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
     }
-    if (act & 32)    != 0 { apk_rename_file(g_req_old_fname, g_req_new_fname) }
     if (act & 64)    != 0 { apk_delete_file(g_req_del_fname) }
-    if (act & 128)   != 0 { apk_change_project(g_req_dir_path) }
+    if (act & 128)   != 0 { ide_project_change(g_req_dir_path) }
     if (act & 256)   != 0 { apk_os_clip_copy() }
     if (act & 512)   != 0 { apk_os_clip_fetch(); ide_paste_now() }
     if (act & 2048)  != 0 { apk_search_disk_project() }

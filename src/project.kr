@@ -2,6 +2,8 @@
 //
 // Everything here runs on the render thread, which owns the tabs.
 
+import "open_dir.kr"
+
 static u8[512] g_int_dir    // the app's private files folder; it never changes
 static u8[512] g_data_dir   // the open project's folder: g_int_dir, or one the user chose
 
@@ -31,30 +33,70 @@ fn apk_sync_dir(u64 dir) {
     if fd >= 0 { fsync(fd); close(fd) }
 }
 
-// Writes a new file beside the old one and renames it over that, so a full disk or a crash leaves the old one.
-fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
+fn ide_host_exists(u64 name) -> u64 {
+    u8[512] path
+    if proj_path(path, g_data_dir, name) == 0 { return 0 }
+    if access(path, 0) == 0 { return 1 }
+    return 0
+}
+
+// Makes the folders of a name like lib/x.kr. The project's own folder is not made: it may be an unmounted card.
+fn apk_make_parents(u64 path) {
+    u64 i = ic_strlen(g_data_dir) + 1
+    while load8(path + i) != 0 {
+        if load8(path + i) == 47 { store8(path + i, 0); mkdir(path, 0x1ED); store8(path + i, 47) }
+        i = i + 1
+    }
+}
+
+// Writes a new file beside the old one and renames it over that, so a full disk or a crash leaves the old one. A fresh
+// file gets its name first, empty, which fails when there is a file already.
+fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
     u8[512] path
     u8[512] tmp
-    if proj_path(path, g_data_dir, name) == 0 || ic_strlen(path) + 5 > 512 { return 0 }
-    ic_strcat(tmp, ic_strcpy(tmp, path, 512), ".tmp", 512)
-    i64 fd = open(tmp, 0x80241, 0x1A4)                    // O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0644
-    if fd < 0 { return 0 }
-    u64 ok = apk_write_all(fd, buf, len)
-    if fsync(fd) != 0 { ok = 0 }
-    if close(fd) != 0 { ok = 0 }
-    if ok != 0 { if rename(tmp, path) != 0 { ok = 0 } }
-    if ok == 0 { unlink(tmp) }
+    if proj_path(path, g_data_dir, name) == 0 || ic_strlen(path) + 12 > 512 { return 0 }
+    apk_make_parents(path)
+    i64 fd = 0
+    if fresh != 0 {
+        fd = open(path, 0x800C1, 0x1A4)                   // O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC
+        if fd < 0 { if ide_host_exists(name) != 0 { return 2 } return 0 }
+        close(fd)
+    }
+    ic_strcat(tmp, ic_strcpy(tmp, path, 512), ".kyrbis-tmp", 512)
+    fd = open(tmp, 0x80241, 0x1A4)                        // O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0644
+    u64 ok = 0
+    if fd >= 0 {
+        ok = apk_write_all(fd, buf, len)
+        if fsync(fd) != 0 { ok = 0 }
+        if close(fd) != 0 { ok = 0 }
+        if ok != 0 { if rename(tmp, path) != 0 { ok = 0 } }
+        if ok == 0 { unlink(tmp) }
+    }
+    if ok == 0 && fresh != 0 { unlink(path) }
     return ok
 }
 
-fn apk_scan_dir_rec(u64 base, u64 rel, u64 depth) {
+fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
+    u8[512] p1
+    u8[512] p2
+    if proj_path(p1, g_data_dir, old_nm) == 0 || proj_path(p2, g_data_dir, new_nm) == 0 { return 0 }
+    if access(p2, 0) == 0 { return 0 }
+    apk_make_parents(p2)
+    if rename(p1, p2) != 0 { return 0 }
+    return 1
+}
+
+// 1 = read to its end; folders inside that cannot be read are left out
+fn apk_scan_dir_rec(u64 base, u64 rel, u64 depth) -> u64 {
     u8[512] full
-    if load8(rel) == 0 { ic_strcpy(full, base, 512) } else if proj_path(full, base, rel) == 0 { return }
+    if load8(rel) == 0 { ic_strcpy(full, base, 512) } else if proj_path(full, base, rel) == 0 { return 0 }
     u64 dp = opendir(full)
-    if dp == 0 { return }
+    if dp == 0 { return 0 }
+    u64 ok = 1
     while 1 == 1 {
+        store32(__errno(), 0)
         u64 ent = readdir(dp)
-        if ent == 0 { break }
+        if ent == 0 { if load32(__errno()) != 0 { ok = 0 } break }
         u64 dtype = load8(ent + 18)
         u64 nm = ent + 19
         if load8(nm) == 46 { continue }
@@ -74,20 +116,23 @@ fn apk_scan_dir_rec(u64 base, u64 rel, u64 depth) {
         }
     }
     closedir(dp)
+    return ok
 }
 
-fn apk_scan_project() {
+// 1 = the folder could be read to its end
+fn ide_host_scan() -> u64 {
     ide_proj_clear()
-    if load8(g_data_dir) != 0 { apk_scan_dir_rec(g_data_dir, "", 0) }
+    if load8(g_data_dir) == 0 { return 0 }
+    return apk_scan_dir_rec(g_data_dir, "", 0)
 }
 
 fn apk_save_all_tabs() -> u64 {
     u64 failed = ide_save_tabs()
-    apk_scan_project()
+    ide_host_scan()
     return failed
 }
 
-fn apk_open_disk_file(u64 fname) {
+fn ide_host_open(u64 fname) {
     if ide_tab_keep(fname) != 0 { return }
     u8[512] path
     if proj_path(path, g_data_dir, fname) == 0 { return }
@@ -105,8 +150,9 @@ fn apk_open_disk_file(u64 fname) {
                 if n <= 0 { break }
                 got = got + n
             }
+            if sz == 0 && tmp != 0 { if read(fd, tmp, 1) != 0 { got = 1 } }           // a folder
             // Half a file in a tab would be saved over the whole one
-            if tmp != 0 && got == sz { ide_tab_load_bytes(fname, tmp, got); why = 0 }
+            if tmp != 0 && got == sz { ide_tab_load_bytes(fname, tmp, got); why = 0 }   // or it has said why not
             if tmp != 0 { free(tmp) }
         }
         close(fd)
@@ -114,32 +160,21 @@ fn apk_open_disk_file(u64 fname) {
     if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
 }
 
-// Opens the folder `dir`: its main file, or, when it is empty, the open tabs are saved there.
-fn apk_open_project(u64 dir) {
-    if dir != g_data_dir { ic_strcpy(g_data_dir, dir, 512) }
-    apk_scan_project()
-    u64 pick = ide_project_pick()
-    if pick == 0 { apk_save_all_tabs(); return }
-    apk_open_disk_file(pick)
-    ide_project_opened()
-}
-
-// The user's OPEN DIR: what is open now is saved first, where it belongs.
-fn apk_change_project(u64 dir) {
-    if apk_save_all_tabs() == 0 { apk_open_project(dir) }
-}
-
-fn apk_rename_file(u64 old_nm, u64 new_nm) {
-    u8[512] p1
-    u8[512] p2
-    if proj_path(p1, g_data_dir, old_nm) == 0 || proj_path(p2, g_data_dir, new_nm) == 0 { return }
-    rename(p1, p2)
-    apk_save_all_tabs()
+fn ide_host_dir() -> u64 { return g_data_dir }
+fn ide_host_enter(u64 dir) -> u64 {
+    if load8(dir) == 0 || ic_strlen(dir) > 240 { return 0 }          // longer than OPEN DIR's line
+    u8[512] old
+    ic_strcpy(old, g_data_dir, 512)
+    ic_strcpy(g_data_dir, dir, 512)
+    if ide_host_scan() != 0 { return 1 }
+    ic_strcpy(g_data_dir, old, 512)
+    ide_host_scan()
+    return 0
 }
 
 fn apk_delete_file(u64 nm) {
     u8[512] p1
     if proj_path(p1, g_data_dir, nm) == 0 { return }
     unlink(p1)
-    apk_scan_project()
+    ide_host_scan()
 }

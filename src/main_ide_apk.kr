@@ -61,6 +61,7 @@ extern fn closedir(u64 dp) -> i32
 extern fn mkdir(u64 path, u64 mode) -> i32
 extern fn rename(u64 oldp, u64 newp) -> i32
 extern fn unlink(u64 path) -> i32
+extern fn access(u64 path, i64 mode) -> i32
 extern fn fsync(i64 fd) -> i32
 extern fn __errno() -> u64
 extern fn pipe(u64 fds) -> i32
@@ -109,6 +110,7 @@ static u64 g_krc_asset = 0
 static u64 g_threads_started = 0
 static u64 g_ide_inited      = 0
 static u64 g_win_cfg         = 0
+static u64 g_pausing         = 0   // on_pause waits for the render thread to save
 
 fn apk_log(u64 msg) { }
 
@@ -224,6 +226,7 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
                 u64 fn_get_cls    = load64(t + 31 * 8)
                 u64 fn_get_mid    = load64(t + 33 * 8)
                 u64 fn_call_obj_a = load64(t + 36 * 8)
+                u64 fn_call_int_a = load64(t + 51 * 8)
                 u64 fn_call_voi_a = load64(t + 63 * 8)
                 u64 fn_get_smid   = load64(t + 113 * 8)
                 u64 fn_call_so_a  = load64(t + 116 * 8)
@@ -290,6 +293,12 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
                                             if (call_ptr(fn_exc_check, env) & 0xFF) != 0 { ok = 0 }
                                         }
                                     }
+                                    if ok == 0 {                // no half APK in Downloads
+                                        call_ptr(fn_exc_clear, env)
+                                        u64 m_del = call_ptr(fn_get_mid, env, cr_c, "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I")
+                                        store64(args + 0, out_uri); store64(args + 8, 0); store64(args + 16, 0)
+                                        if m_del != 0 { call_ptr(fn_call_int_a, env, cr, m_del, args) }
+                                    }
                                 }
                             }
                         }
@@ -304,17 +313,16 @@ fn apk_export_to_downloads(u64 src_path, u64 disp_name) -> u64 {
     if ok == 0 {
         mkdir("/sdcard/Download/Kyrbis", 0x1ED)
         u8[256] dst
+        u8[256] tmp
         u64 dp = ic_strcpy(dst, "/sdcard/Download/Kyrbis/", 180)
-        ic_strcat(dst, dp, disp_name, 250)
-        i64 ofd = open(dst, 577, 0x1A4)
+        ic_strcat(dst, dp, disp_name, 240)
+        ic_strcat(tmp, ic_strcpy(tmp, dst, 240), ".kyrbis-tmp", 255)       // an earlier APK stays until this one is whole
+        i64 ofd = open(tmp, 0x80241, 0x1A4)
         if ofd >= 0 {
-            u64 sent = 0
-            while sent < got {
-                i64 wn = write(ofd, fbuf + sent, got - sent)
-                if wn <= 0 { break }
-                sent = sent + wn
-            }
-            if close(ofd) == 0 && sent == got { ok = 1 }
+            ok = apk_write_all(ofd, fbuf, got)
+            if close(ofd) != 0 { ok = 0 }
+            if ok != 0 { if rename(tmp, dst) != 0 { ok = 0 } }
+            if ok == 0 { unlink(tmp) }
         }
     }
     free(fbuf)
@@ -577,7 +585,9 @@ fn apk_render_thread(u64 arg) -> u64 {
         ALooper_pollOnce(0, 0, 0, 0)
         pthread_mutex_lock(g_ui_lock)
         if g_iq != g_iq_cur {
-            g_iq_cur = g_iq                                    // the old one was detached by on_iq_destroyed
+            // A new activity's queue can come before the old one goes; on_iq_destroyed has not detached that one then
+            if g_iq_cur != 0 { AInputQueue_detachLooper(g_iq_cur) }
+            g_iq_cur = g_iq
             if g_iq_cur != 0 { AInputQueue_attachLooper(g_iq_cur, looper, 1, 0, 0) }
         }
         apk_poll_input()
@@ -586,7 +596,12 @@ fn apk_render_thread(u64 arg) -> u64 {
         // Dispatch pending actions from ide_core
         u64 act = g_act_flags
         g_act_flags = 0
+        if g_kb_wanted != 0 { g_kb_wanted = 0; if g_kb_open == 0 { act = act | 4 } }
+        u64 pausing = g_pausing
+        if pausing != 0 { if ide_unsaved() != 0 { act = act | 2 } }
         apk_actions(act)
+        a64_dsb_ish()
+        if pausing != 0 { g_pausing = 0 }
         if (act & 4)  != 0 {
             g_kb_open = 1 - g_kb_open
             pthread_mutex_lock(g_ui_lock)
@@ -689,6 +704,13 @@ fn on_iq_destroyed(u64 a, u64 q)  {
     if g_iq == q { g_iq = 0 }
     pthread_mutex_unlock(g_ui_lock)
 }
+// The app goes to the background, where Android may end it without a word: the render thread saves what has changed.
+// Waits for that, for a second at most.
+fn on_pause(u64 a) {
+    g_pausing = 1
+    u64 n = 0
+    while g_pausing != 0 && n < 100 { usleep(10000); n = n + 1 }
+}
 fn on_destroy(u64 a) {
     pthread_mutex_lock(g_ui_lock)
     if g_activity == a { g_activity = 0 }                      // a new activity may be there already
@@ -726,7 +748,8 @@ fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
         g_ide_inited = 1
         ide_core_init(1) // mobile mode
         ic_strcpy(g_int_dir, load64(activity + 32), 512)
-        apk_open_project(g_int_dir)                            // with the templates, when nothing is there yet
+        ic_strcpy(g_data_dir, g_int_dir, 512)
+        ide_project_start()
     }
 
     if g_krc_buf == 0 {
@@ -745,6 +768,7 @@ fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
     jni_enable_focus_ui_thread(activity)
 
     u64 cbs = load64(activity + 0)
+    store64(cbs + 24, fn_addr("on_pause"))
     store64(cbs + 40, fn_addr("on_destroy"))
     store64(cbs + 56, fn_addr("on_win_created"))
     store64(cbs + 64, fn_addr("on_win_resized"))

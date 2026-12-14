@@ -8,6 +8,7 @@ import "font_data_24.kr"
 import "fb_renderer.kr"
 import "x11_wire.kr"
 import "ide_core.kr"
+import "open_dir.kr"
 
 // ---- Core Host Callbacks required by ide_core.kr ----
 fn ide_mem_alloc(u64 sz) -> u64 { return alloc(sz) }
@@ -46,6 +47,12 @@ fn lx_rename(u64 oldp, u64 newp) -> i64 {
 fn lx_unlink(u64 path) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(35, 0 - 100, path, 0, 0, 0, 0) }
     return syscall_raw(87, path, 0, 0, 0, 0, 0)
+}
+fn lx_exists(u64 path) -> u64 {
+    i64 r = 0
+    if get_arch_id() == 2 { r = syscall_raw(48, 0 - 100, path, 0, 0, 0, 0) } else { r = syscall_raw(21, path, 0, 0, 0, 0, 0) }
+    if r == 0 { return 1 }
+    return 0
 }
 fn lx_getdents64(i64 fd, u64 buf, u64 sz) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(61, fd, buf, sz, 0, 0, 0) }
@@ -316,7 +323,8 @@ fn lx_refresh_git() {
     g_last_git_tab = g_tab_cur
 }
 
-fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) {
+// 1 = read to its end; folders inside that cannot be read are left out
+fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) -> u64 {
     u8[512] full
     u64 fp = ic_strcpy(full, base, 400)
     if load8(rel) != 0 {
@@ -324,10 +332,12 @@ fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) {
         ic_strcat(full, fp, rel, 500)
     }
     i64 fd = lx_open(full, 0x10000, 0) // O_RDONLY | O_DIRECTORY
-    if fd < 0 { return }
+    if fd < 0 { return 0 }
+    u64 ok = 1
     u64 dbuf = alloc(8192)
     while 1 == 1 {
         i64 n = lx_getdents64(fd, dbuf, 8192)
+        if n < 0 { ok = 0 }
         if n <= 0 { break }
         u64 pos = 0
         while pos < n {
@@ -347,7 +357,7 @@ fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) {
                     if ic_streq(nm, "build") == 0 && ic_streq(nm, "dist") == 0 && ic_streq(nm, "target") == 0 {
                         lx_scan_dir_rec(base, sub, depth + 1)
                     }
-                } else if ic_is_proj_file(nm, nl) != 0 {
+                } else if ic_is_proj_file(nm, nl) != 0 && ic_strlen(sub) < 124 {      // a tab's name is no longer
                     ide_proj_add(sub)
                 }
             }
@@ -357,21 +367,47 @@ fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) {
     }
     dealloc(dbuf)
     lx_close(fd)
+    return ok
 }
 
-fn lx_scan_project() {
+fn ide_host_scan() -> u64 {
     ide_proj_clear()
-    lx_scan_dir_rec(g_proj_dir, "", 0)
+    return lx_scan_dir_rec(g_proj_dir, "", 0)
 }
 
-// 1 = the whole file is written. It is written in place, so its permissions and links stay as they are.
-fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
+fn lx_path(u64 out512, u64 name) {
+    u64 p = ic_strcpy(out512, g_proj_dir, 260)
+    p = ic_strcat(out512, p, "/", 262)
+    ic_strcat(out512, p, name, 400)
+}
+
+fn ide_host_exists(u64 name) -> u64 {
     u8[512] path
-    u64 p = ic_strcpy(path, g_proj_dir, 400)
-    p = ic_strcat(path, p, "/", 405)
-    ic_strcat(path, p, name, 500)
-    i64 fd = lx_open(path, 577, 0x1A4) // O_WRONLY|O_CREAT|O_TRUNC
-    if fd < 0 { return 0 }
+    lx_path(path, name)
+    return lx_exists(path)
+}
+
+// Makes the folders of a name like lib/x.kr
+fn lx_make_parents(u64 path) {
+    u64 i = ic_strlen(g_proj_dir) + 1
+    while load8(path + i) != 0 {
+        if load8(path + i) == 47 { store8(path + i, 0); lx_mkdir(path, 0x1ED); store8(path + i, 47) }
+        i = i + 1
+    }
+}
+
+// A file that exists is written in place, so its permissions and links stay as they are.
+fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
+    u8[512] path
+    lx_path(path, name)
+    lx_make_parents(path)
+    u64 fl = 577                            // O_WRONLY|O_CREAT|O_TRUNC
+    if fresh != 0 { fl = 193 }              // O_WRONLY|O_CREAT|O_EXCL
+    i64 fd = lx_open(path, fl, 0x1A4)
+    if fd < 0 {
+        if fresh != 0 && lx_exists(path) != 0 { return 2 }
+        return 0
+    }
     u64 done = 0
     while done < len {
         i64 n = lx_write(fd, buf + done, len - done)
@@ -380,17 +416,18 @@ fn ide_host_save(u64 name, u64 buf, u64 len) -> u64 {
     }
     lx_close(fd)
     if done == len { return 1 }
+    if fresh != 0 { lx_unlink(path) }
     return 0
 }
 
 fn lx_save_all_tabs() -> u64 {
     lx_mkdir(g_proj_dir, 0x1ED)
     u64 failed = ide_save_tabs()
-    lx_scan_project()
+    ide_host_scan()
     return failed
 }
 
-fn lx_open_disk_file(u64 fname) {
+fn ide_host_open(u64 fname) {
     if ide_tab_keep(fname) != 0 { return }
     u8[512] path
     u64 p = ic_strcpy(path, g_proj_dir, 400)
@@ -410,8 +447,9 @@ fn lx_open_disk_file(u64 fname) {
                 if n <= 0 { break }
                 got = got + n
             }
+            if sz == 0 { if lx_read(fd, tmp, 1) != 0 { got = 1 } }                   // a folder
             // Half a file in a tab would be saved over the whole one
-            if got == sz { ide_tab_load_bytes(fname, tmp, got); why = 0 }
+            if got == sz { ide_tab_load_bytes(fname, tmp, got); why = 0 }   // or it has said why not
             dealloc(tmp)
         }
         lx_close(fd)
@@ -419,20 +457,22 @@ fn lx_open_disk_file(u64 fname) {
     if why != 0 { ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 150), fname, 150) }
 }
 
-fn lx_rename_file(u64 old_nm, u64 new_nm) {
+fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
     u8[512] p1
     u8[512] p2
-    u64 l1 = ic_strcpy(p1, g_proj_dir, 400); l1 = ic_strcat(p1, l1, "/", 405); ic_strcat(p1, l1, old_nm, 500)
-    u64 l2 = ic_strcpy(p2, g_proj_dir, 400); l2 = ic_strcat(p2, l2, "/", 405); ic_strcat(p2, l2, new_nm, 500)
-    lx_rename(p1, p2)
-    lx_save_all_tabs()
+    lx_path(p1, old_nm)
+    lx_path(p2, new_nm)
+    if lx_exists(p2) != 0 { return 0 }
+    lx_make_parents(p2)
+    if lx_rename(p1, p2) != 0 { return 0 }
+    return 1
 }
 
 fn lx_delete_file(u64 nm) {
     u8[512] p1
     u64 l1 = ic_strcpy(p1, g_proj_dir, 400); l1 = ic_strcat(p1, l1, "/", 405); ic_strcat(p1, l1, nm, 500)
     lx_unlink(p1)
-    lx_scan_project()
+    ide_host_scan()
 }
 
 fn lx_run_cmd(u64 exe, u64 argv_ptrs, u64 out_buf, u64 out_cap, u64 out_exit) -> u64 {
@@ -500,7 +540,7 @@ fn lx_os_clip_paste() {
 fn lx_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
-    lx_scan_project()
+    ide_host_scan()
     u64 atab = ide_tab_active()
     u8[64] app_lbl
     u8[64] apk_slug
@@ -564,7 +604,7 @@ fn lx_compile_and_run() {
     g_run_state = 1
     g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
-    lx_scan_project()
+    ide_host_scan()
 
     u64 entry = ide_pick_entry_tab()
     u8[512] src_path
@@ -646,7 +686,7 @@ fn lx_run_make() {
     g_run_state = 1
     g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
-    lx_scan_project()
+    ide_host_scan()
     u8[300] krc_arg
     u64 kp = ic_strcpy(krc_arg, "KRC=", 20)
     ic_strcat(krc_arg, kp, g_krc_bin, 295)
@@ -796,15 +836,17 @@ fn lx_search_disk_project() {
     dealloc(tmp)
 }
 
-fn lx_open_project_dir(u64 dir) {
-    ic_strcpy(g_proj_dir, dir, 250)
+fn ide_host_dir() -> u64 { return g_proj_dir }
+fn ide_host_enter(u64 dir) -> u64 {
+    if load8(dir) == 0 || ic_strlen(dir) > 240 { return 0 }          // cut short it would be another folder
+    u8[256] old
+    ic_strcpy(old, g_proj_dir, 256)
+    ic_strcpy(g_proj_dir, dir, 256)
     lx_mkdir(g_proj_dir, 0x1ED)
-    lx_scan_project()
-    u64 pick = ide_project_pick()
-    if pick == 0 { lx_save_all_tabs(); return }
-    lx_open_disk_file(pick)
-    ide_project_opened()
-    lx_refresh_git()
+    if ide_host_scan() != 0 { return 1 }
+    ic_strcpy(g_proj_dir, old, 256)
+    ide_host_scan()
+    return 0
 }
 
 fn main() -> u64 {
@@ -822,11 +864,13 @@ fn main() -> u64 {
     lx_read_env()
     ide_core_init(0) // desktop mode
     lx_load_cfg()
-    if cli_argc > 1 && cli_argv != 0 {
-        lx_open_project_dir(load64(cli_argv + 8))
-    } else {
-        lx_open_project_dir("./workspace")
-    }
+    u64 dir = "./workspace"
+    if cli_argc > 1 && cli_argv != 0 { dir = load64(cli_argv + 8) }
+    if ic_strlen(dir) > 240 { println_str("Kyrbis: the folder's name is too long"); return 1 }
+    ic_strcpy(g_proj_dir, dir, 256)
+    lx_mkdir(g_proj_dir, 0x1ED)
+    ide_project_start()
+    lx_refresh_git()
 
     u64 win_w = 1280
     u64 win_h = 820
@@ -879,15 +923,14 @@ fn main() -> u64 {
         u64 act = g_act_flags
         g_act_flags = 0
         if (act & 2)  != 0 { lx_save_all_tabs(); lx_refresh_git() }
-        if (act & 16) != 0 { lx_scan_project(); lx_refresh_git() }
+        if (act & 16) != 0 { ide_host_scan(); lx_refresh_git() }
         if (act & 8)  != 0 {
-            lx_open_disk_file(g_req_open_fname)
+            ide_host_open(g_req_open_fname)
             if g_pending_goto_line > 0 { ic_goto_line(g_pending_goto_line); g_pending_goto_line = 0 }
             lx_refresh_git()
         }
-        if (act & 32)  != 0 { lx_rename_file(g_req_old_fname, g_req_new_fname); lx_refresh_git() }
         if (act & 64)  != 0 { lx_delete_file(g_req_del_fname); lx_refresh_git() }
-        if (act & 128)  != 0 { if lx_save_all_tabs() == 0 { lx_open_project_dir(g_req_dir_path) } }
+        if (act & 128)  != 0 { ide_project_change(g_req_dir_path); lx_refresh_git() }
         if (act & 256)  != 0 { lx_os_clip_copy() }
         if (act & 512)  != 0 { lx_os_clip_paste() }
         if (act & 1024) != 0 { lx_build_apk() }

@@ -46,6 +46,8 @@ fn ic_base_off() -> i64 { return (22 * g_zoom_q8) / 256 }
 //   +0: buf(512KiB), +8: len, +16: cur, +24: scroll_y, +32: dirty, +40: fname(128B), +48: sel_anchor(i64, -1=none), +56: scroll_x(i64 px)
 static u64 g_tabs      = 0
 static u64 g_tab_cnt   = 0
+const u64 TAB_SCRATCH = 12   // a 13th tab that is never shown: see ide_builtin_wrapper
+static u64 g_twice = 0         // number + 1 of the tab that could not be saved when it was to be closed
 static u64 g_tab_cur   = 0
 static u64 g_new_seq   = 1
 
@@ -131,7 +133,6 @@ static i64 g_err_line   = 0 // 1-based, 0 = none
 //   4   = TOGGLE_KB (Android)
 //   8   = OPEN_DISK_FILE (g_req_open_fname)
 //   16  = RESCAN_FILES
-//   32  = RENAME_FILE (g_req_old_fname -> g_req_new_fname)
 //   64  = DELETE_FILE (g_req_del_fname)
 //   128 = CHANGE_DIR (g_req_dir_path)
 //   256 = OS_CLIP_COPY (g_clip_buf, g_clip_len)
@@ -143,10 +144,9 @@ static i64 g_err_line   = 0 // 1-based, 0 = none
 //   16384 = KEY_RESTORE (shell takes the signing key from the OS clipboard)
 //   32768 = KEY_INFO (shell sets g_key_state and g_key_fp)
 //   65536 = KEY_NEW (shell puts a damaged key file aside and makes a new key)
-static u64 g_act_flags         = 0
+static u64 g_act_flags         = 0 // only for the thread that owns the tabs
+static u64 g_kb_wanted         = 0 // set by the thread that runs a program: show the keyboard
 static u64 g_req_open_fname    = 0 // 128B
-static u64 g_req_old_fname     = 0 // 128B
-static u64 g_req_new_fname     = 0 // 128B
 static u64 g_req_del_fname     = 0 // 128B
 static u64 g_req_dir_path      = 0 // 256B
 static u64 g_req_search        = 0 // 128B
@@ -258,7 +258,8 @@ fn tab_buf(u64 idx) -> u64 { return load64(tab_ptr(idx) + 0) }
 fn tab_len(u64 idx) -> u64 { return load64(tab_ptr(idx) + 8) }
 fn tab_cur(u64 idx) -> u64 { return load64(tab_ptr(idx) + 16) }
 fn tab_scr(u64 idx) -> i64 { return load64(tab_ptr(idx) + 24) }
-fn tab_dirty(u64 idx) -> u64 { return load64(tab_ptr(idx) + 32) }
+fn tab_dirty(u64 idx) -> u64 { return load64(tab_ptr(idx) + 32) & 1 }         // it has changes that are not saved
+fn tab_new(u64 idx) -> u64 { return (load64(tab_ptr(idx) + 32) >> 1) & 1 }    // its file was neither read nor written yet
 fn tab_fname(u64 idx) -> u64 { return load64(tab_ptr(idx) + 40) }
 fn tab_sel(u64 idx) -> i64 { return load64(tab_ptr(idx) + 48) }
 fn tab_scr_x(u64 idx) -> i64 { return load64(tab_ptr(idx) + 56) }
@@ -266,7 +267,8 @@ fn tab_scr_x(u64 idx) -> i64 { return load64(tab_ptr(idx) + 56) }
 fn tab_set_len(u64 idx, u64 v)   { store64(tab_ptr(idx) + 8,  v) }
 fn tab_set_cur(u64 idx, u64 v)   { store64(tab_ptr(idx) + 16, v) }
 fn tab_set_scr(u64 idx, i64 v)   { store64(tab_ptr(idx) + 24, v) }
-fn tab_set_dirty(u64 idx, u64 v) { store64(tab_ptr(idx) + 32, v) }
+fn tab_set_dirty(u64 idx, u64 v) { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 2) | v); g_twice = 0 }
+fn tab_set_new(u64 idx, u64 v)   { store64(tab_ptr(idx) + 32, (load64(tab_ptr(idx) + 32) & 1) | (v << 1)) }
 fn tab_set_sel(u64 idx, i64 v)   { store64(tab_ptr(idx) + 48, v) }
 fn tab_set_scr_x(u64 idx, i64 v) { store64(tab_ptr(idx) + 56, v) }
 
@@ -285,6 +287,8 @@ fn ide_tab_find(u64 name) -> i64 {
 // An undo step is kept with the number of its tab, so it must not outlive that tab.
 fn ide_undo_forget() { g_undo_pos = 0; g_undo_top = 0 }
 
+// The tab `name`, or an empty new one. 255 = all tabs are in use, and the changes in the one that would make room
+// could not be saved.
 fn ide_tab_alloc_slot(u64 name) -> u64 {
     i64 ex = ide_tab_find(name)
     if ex >= 0 { g_tab_cur = ex; return ex }
@@ -294,6 +298,7 @@ fn ide_tab_alloc_slot(u64 name) -> u64 {
         idx = g_tab_cur
         u64 i = 0
         while i < 12 && tab_dirty(idx) != 0 { if tab_dirty(i) == 0 { idx = i } i = i + 1 }
+        if tab_dirty(idx) != 0 && ide_save_tab(idx) != 1 { return 255 }
         ide_undo_forget()
     } else { g_tab_cnt = g_tab_cnt + 1 }
     u64 tp = tab_ptr(idx)
@@ -308,6 +313,7 @@ fn ide_tab_alloc_slot(u64 name) -> u64 {
     tab_set_scr(idx, 0)
     tab_set_scr_x(idx, 0)
     tab_set_dirty(idx, 0)
+    tab_set_new(idx, 1)
     tab_set_sel(idx, 0 - 1)
     g_tab_cur = idx
     return idx
@@ -322,8 +328,10 @@ fn ide_tab_keep(u64 name) -> u64 {
     return 1
 }
 
-fn ide_tab_load_bytes(u64 name, u64 data, u64 len) {
+// Puts a file that was read from the disk into a tab. 0 = there is no room for one; the status line says why.
+fn ide_tab_load_bytes(u64 name, u64 data, u64 len) -> u64 {
     u64 idx = ide_tab_alloc_slot(name)
+    if idx >= 12 { return 0 }
     u64 buf = tab_buf(idx)
     if len >= 524287 { len = 524287 }
     if len > 0 { ic_memcpy(buf, data, len) }
@@ -333,15 +341,17 @@ fn ide_tab_load_bytes(u64 name, u64 data, u64 len) {
     tab_set_scr(idx, 0)
     tab_set_scr_x(idx, 0)
     tab_set_dirty(idx, 0)
+    tab_set_new(idx, 0)
     tab_set_sel(idx, 0 - 1)
+    return 1
 }
 
 fn ide_tab_add_line(u64 idx, u64 line) {
-    if idx >= 12 { return }                     // a template whose file exists already: see ide_tpl_slot
+    if idx > TAB_SCRATCH || tab_buf(idx) == 0 { return }     // a template whose file exists already: see ide_tpl_slot
     u64 buf = tab_buf(idx)
     u64 len = tab_len(idx)
     u64 n = ic_strlen(line)
-    if len + n + 2 >= 524287 { return }
+    if len + n + 2 >= 524287 || (idx == TAB_SCRATCH && len + n + 2 >= 65536) { return }
     ic_memcpy(buf + len, line, n)
     len = len + n
     store8(buf + len, 10)
@@ -353,6 +363,7 @@ fn ide_tab_add_line(u64 idx, u64 line) {
 
 fn ide_tab_close(u64 idx) {
     if g_tab_cnt <= 1 || idx >= g_tab_cnt { return }
+    g_twice = 0
     ide_undo_forget()
     u64 old_buf = tab_buf(idx)
     u64 old_fn  = tab_fname(idx)
@@ -369,26 +380,40 @@ fn ide_tab_close(u64 idx) {
     if g_tab_cur >= g_tab_cnt { g_tab_cur = g_tab_cnt - 1 }
 }
 
-// ---- Saving and opening a project (the shell does the file access) ----
+// ---- Saving and opening a project ----
+//
+// The shell does the file access, with names relative to the project's folder:
+//   ide_host_save(name, buf, len, fresh)   1 = the whole file is written. With fresh = 1 it must not exist yet: then
+//                                          2 = it does, and it was not changed
+//   ide_host_exists(name)                  1 = there is a file or folder of that name, also one that is not listed
+//   ide_host_rename(old, new)              1 = done; `new` is never replaced
+//   ide_host_open(name)                    reads the file into a tab, or says in the status line why not
+//   ide_host_scan()                        lists the folder (ide_proj_clear, ide_proj_add); 0 = it cannot be read
 
-// Saves every tab with unsaved changes through the shell's ide_host_save(name, buf, len), which returns 1 when the
-// whole file is written. Returns how many could not be saved; those stay marked as unsaved.
+// Saves one tab. 1 = saved; else the status line says why not, and the tab stays marked as unsaved. A tab whose file was
+// never read or written does not replace a file that is there all the same.
+fn ide_save_tab(u64 i) -> u64 {
+    u64 r = ide_host_save(tab_fname(i), tab_buf(i), tab_len(i), tab_new(i))
+    if r == 1 { tab_set_dirty(i, 0); tab_set_new(i, 0); return 1 }
+    u64 sp = ic_strcpy(g_status_msg, "COULD NOT SAVE ", 150)
+    sp = ic_strcat(g_status_msg, sp, tab_fname(i), 150)
+    if r == 2 { ic_strcat(g_status_msg, sp, ": THAT FILE EXISTS, RENAME THIS ONE", 158) }
+    return r
+}
+
+fn ide_unsaved() -> u64 {
+    u64 i = 0
+    while i < g_tab_cnt { if tab_dirty(i) != 0 { return 1 } i = i + 1 }
+    return 0
+}
+
+// Saves every tab with unsaved changes. Returns how many could not be saved.
 fn ide_save_tabs() -> u64 {
     u64 failed = 0
-    u64 sp = 0
-    u64 i = 0
-    while i < g_tab_cnt {
-        if tab_dirty(i) != 0 {
-            if ide_host_save(tab_fname(i), tab_buf(i), tab_len(i)) != 0 { tab_set_dirty(i, 0) }
-            else {
-                if failed == 0 {
-                    sp = ic_strcpy(g_status_msg, "COULD NOT SAVE ", 150)
-                    ic_strcat(g_status_msg, sp, tab_fname(i), 150)
-                }
-                failed = failed + 1
-            }
-        }
-        i = i + 1
+    u64 i = g_tab_cnt
+    while i > 0 {                               // backwards: the message about the first one stays
+        i = i - 1
+        if tab_dirty(i) != 0 { if ide_save_tab(i) != 1 { failed = failed + 1 } }
     }
     if failed == 0 { ic_strcpy(g_status_msg, "SAVED ALL OPEN TABS", 150) }
     return failed
@@ -399,15 +424,68 @@ fn ide_save_for_run() -> u64 {
     if ide_save_tabs() == 0 { return 1 }
     u64 p = ic_strcpy(g_con_buf, "error: ", 32760)
     p = ic_strcat(g_con_buf, p, g_status_msg, 32760)
-    g_con_len = ic_strcat(g_con_buf, p, " (is the disk full?); nothing was started\n", 32760)
+    g_con_len = ic_strcat(g_con_buf, p, "\nNothing was started. Is the disk full, or the folder read-only?\n", 32760)
     g_run_exit = 1
     g_run_state = 3
     g_run_busy = 0
     return 0
 }
 
-// 1 = the project has a file of this name: an open tab, or one that the last look at the folder found.
-fn ide_name_taken(u64 name) -> u64 {
+// Closing a tab saves it. When that fails, closing it again right away drops the changes.
+fn ide_tab_close_saved(u64 idx) {
+    if g_tab_cnt <= 1 || idx >= g_tab_cnt { return }
+    if tab_dirty(idx) != 0 {
+        u64 again = 0
+        if g_twice == idx + 1 { again = 1 }
+        if ide_save_tab(idx) == 1 { g_act_flags = g_act_flags | 16 }
+        else if again == 0 {
+            ic_strcat(g_status_msg, ic_strlen(g_status_msg), ". CLOSE AGAIN TO DROP IT", 158)
+            g_twice = idx + 1
+            return
+        }
+    }
+    ide_tab_close(idx)
+}
+
+// Makes \ in a file name / and tells whether it names a file inside the project: no empty part, no "." or "..", nothing
+// that Windows would change or read as something else. One file must not have two names here.
+fn ide_name_ok(u64 name) -> u64 {
+    u64 i = 0
+    u64 part = 0                                // where this part of the path starts
+    if ic_streq(name, "_kyrbis_apk_entry.kr") != 0 { return 0 }              // written by every APK export
+    while 1 == 1 {
+        u64 c = load8(name + i)
+        if c == 92 { c = 47; store8(name + i, 47) }
+        if c == 58 || (c > 0 && c < 32) { return 0 }
+        if c == 0 || c == 47 {
+            if i == part { return 0 }
+            u64 last = load8(name + i - 1)
+            if last == 46 || last == 32 { return 0 }
+            part = i + 1
+            if c == 0 { return 1 }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn ic_lower(u64 c) -> u64 { if c >= 65 && c <= 90 { return c + 32 } return c }
+
+// Like `name`, in any letter case: the tab or file of the project, or 0.
+fn ide_name_like(u64 name) -> u64 {
+    u64 i = 0
+    while i < g_tab_cnt + g_proj_cnt {
+        u64 f = 0
+        if i < g_tab_cnt { f = tab_fname(i) } else { f = g_proj_pool + (i - g_tab_cnt) * 128 }
+        u64 k = 0
+        while load8(f + k) != 0 && ic_lower(load8(f + k)) == ic_lower(load8(name + k)) { k = k + 1 }
+        if load8(f + k) == 0 && load8(name + k) == 0 { return f }
+        i = i + 1
+    }
+    return 0
+}
+
+fn ide_name_listed(u64 name) -> u64 {
     if ide_tab_find(name) >= 0 { return 1 }
     u64 i = 0
     while i < g_proj_cnt {
@@ -417,22 +495,29 @@ fn ide_name_taken(u64 name) -> u64 {
     return 0
 }
 
-// Shows a file of the project: its tab, or else the shell is asked to open it.
+// 1 = the project has a file of this name: an open tab, or anything on the disk.
+fn ide_name_taken(u64 name) -> u64 {
+    if ide_name_listed(name) != 0 { return 1 }
+    return ide_host_exists(name)
+}
+
+// Shows a file of the project that exists: its tab, or else the shell is asked to open it. On a disk that does not
+// tell Main.kr from main.kr, that is the one already known under its other name.
 fn ide_show_file(u64 name) {
+    if ide_name_listed(name) == 0 {
+        u64 like = ide_name_like(name)
+        if like != 0 { name = like }
+    }
     i64 t = ide_tab_find(name)
     if t >= 0 { g_tab_cur = t; return }
     ic_strcpy(g_req_open_fname, name, 124)
     g_act_flags = g_act_flags | 8
 }
 
-// When the shell has listed a project folder: closes the tabs and returns the file to open first (main.kr, else a .kr
-// file, else any), or 0 when the folder has no files. Then the shell saves the open tabs there.
+// When a project folder is listed: closes the tabs and returns the file to open first (main.kr, else a .kr file, else
+// any), or 0 when the folder has no files.
 fn ide_project_pick() -> u64 {
-    if g_proj_cnt == 0 {
-        u64 t = 0
-        while t < g_tab_cnt { tab_set_dirty(t, 1); t = t + 1 }
-        return 0
-    }
+    if g_proj_cnt == 0 { return 0 }
     g_tab_cnt = 0
     g_tab_cur = 0
     g_act_flags = 0           // a template asks to be saved
@@ -462,6 +547,29 @@ fn ide_project_opened() {
         k = k + 1
     }
     ide_tab_alloc_slot(nm)
+}
+
+// Shows the folder that the shell has just listed: its main file, or, when it has no files, the open tabs are saved
+// there as new files. 0 = that failed; with back = 1 the tabs then belong to the folder before, as they did.
+fn ide_project_show(u64 back) -> u64 {
+    u64 pick = ide_project_pick()
+    if pick != 0 { ide_host_open(pick); ide_project_opened(); return 1 }
+    u64[12] was
+    u64 t = 0
+    while t < g_tab_cnt { was[t] = load64(tab_ptr(t) + 32); store64(tab_ptr(t) + 32, 3); t = t + 1 }
+    u64 failed = ide_save_tabs()
+    ide_host_scan()
+    if failed == 0 { return 1 }
+    t = 0
+    while back != 0 && t < g_tab_cnt { store64(tab_ptr(t) + 32, was[t]); t = t + 1 }
+    return 0
+}
+
+// At the start: opens the project that is in the folder. The example project is in the tabs; it is written only into a
+// folder without files.
+fn ide_project_start() {
+    if ide_host_scan() == 0 { ic_strcpy(g_status_msg, "THE PROJECT FOLDER CANNOT BE READ", 150); return }
+    ide_project_show(0)
 }
 
 fn ide_tab_has_main(u64 idx) -> u64 {
@@ -636,6 +744,19 @@ fn ide_extract_apk_wrapper(u64 buf, u64 len) -> u64 {
         i = i + 1
     }
     return 2
+}
+
+// The wrapper that comes with Kyrbis, for a project without an apk_wrapper.kr. Returns its text and stores the length.
+fn ide_builtin_wrapper(u64 lenp) -> u64 {
+    u64 tp = tab_ptr(TAB_SCRATCH)
+    if load64(tp) == 0 {
+        store64(tp, ide_mem_alloc(65536))
+        if load64(tp) == 0 { store64(lenp, 0); return 0 }
+        tab_set_len(TAB_SCRATCH, 0)
+        ide_fill_apk_wrapper_tab(TAB_SCRATCH)
+    }
+    store64(lenp, tab_len(TAB_SCRATCH))
+    return load64(tp)
 }
 
 fn ide_fill_apk_wrapper_tab(u64 t) {
@@ -1254,7 +1375,7 @@ fn ide_core_init(u64 is_mobile) {
     if is_mobile != 0 { g_safe_top = 96; g_safe_bot = 56 }
     else { g_safe_top = 0; g_safe_bot = 0 }
     if g_tabs == 0 {
-        g_tabs           = ide_mem_alloc(12 * 64)
+        g_tabs           = ide_mem_alloc(13 * 64)
         g_proj_pool      = ide_mem_alloc(128 * 128)
         g_con_buf        = ide_mem_alloc(32768)
         g_term_in_buf    = ide_mem_alloc(512)
@@ -1263,8 +1384,6 @@ fn ide_core_init(u64 is_mobile) {
         store8(g_term_tx_buf, 0)
         g_status_msg     = ide_mem_alloc(160)
         g_req_open_fname = ide_mem_alloc(128)
-        g_req_old_fname  = ide_mem_alloc(128)
-        g_req_new_fname  = ide_mem_alloc(128)
         g_req_del_fname  = ide_mem_alloc(128)
         g_req_dir_path   = ide_mem_alloc(256)
         g_req_search     = ide_mem_alloc(128)
@@ -1287,7 +1406,7 @@ fn ide_core_init(u64 is_mobile) {
         g_undo_lens      = ide_mem_alloc(16 * 8)
         g_undo_curs      = ide_mem_alloc(16 * 8)
         g_undo_tabs      = ide_mem_alloc(16 * 8)
-        ic_memset(g_tabs, 0, 12 * 64)
+        ic_memset(g_tabs, 0, 13 * 64)
         ic_memset(g_proj_pool, 0, 128 * 128)
         ic_memset(g_con_buf, 0, 32768)
         ic_memset(g_status_msg, 0, 160)
@@ -2082,18 +2201,23 @@ fn ic_prompt_submit() {
         // Rename active tab + file on disk
         u64 old_name = tab_fname(g_tab_cur)
         if ic_streq(old_name, g_prompt_buf) != 0 { return }
+        if ide_name_ok(g_prompt_buf) == 0 { ic_strcpy(g_status_msg, "THAT IS NOT A NAME FOR A FILE IN THE PROJECT", 150); return }
         if ide_name_taken(g_prompt_buf) != 0 { ic_strcpy(g_status_msg, "THERE IS A FILE OF THAT NAME ALREADY", 150); return }
-        ic_strcpy(g_req_old_fname, old_name, 124)
-        ic_strcpy(g_req_new_fname, g_prompt_buf, 124)
+        if tab_new(g_tab_cur) == 0 && ide_host_rename(old_name, g_prompt_buf) == 0 {
+            ic_strcat(g_status_msg, ic_strcpy(g_status_msg, "COULD NOT RENAME ", 150), old_name, 150)
+            return
+        }
         ic_strcpy(old_name, g_prompt_buf, 124)
         tab_set_dirty(g_tab_cur, 1)
-        g_act_flags = g_act_flags | 32
+        g_act_flags = g_act_flags | 2
         ic_strcpy(g_status_msg, "RENAMED TO ", 150)
         ic_strcat(g_status_msg, 11, g_prompt_buf, 150)
     } else if mode == 2 {
         // Create named file
+        if ide_name_ok(g_prompt_buf) == 0 { ic_strcpy(g_status_msg, "THAT IS NOT A NAME FOR A FILE IN THE PROJECT", 150); return }
         if ide_name_taken(g_prompt_buf) != 0 { ide_show_file(g_prompt_buf); return }
         u64 nt = ide_tab_alloc_slot(g_prompt_buf)
+        if nt >= 12 { return }
         ide_tab_add_line(nt, "// KernRift module")
         ide_tab_add_line(nt, "")
         tab_set_dirty(nt, 1)
@@ -2108,9 +2232,7 @@ fn ic_prompt_submit() {
     } else if mode == 4 {
         // Open project directory
         ic_strcpy(g_req_dir_path, g_prompt_buf, 250)
-        g_act_flags = g_act_flags | 128
-        ic_strcpy(g_status_msg, "OPENED DIR ", 150)
-        ic_strcat(g_status_msg, 11, g_prompt_buf, 150)
+        g_act_flags = g_act_flags | 128                        // the shell says how it went
     } else if mode == 5 {
         // Go-to-Line (Ctrl+G)
         u64 ln = 0
@@ -2902,7 +3024,7 @@ fn ide_core_key_mod(u64 ch, u64 ctrl, u64 shift, u64 alt) {
             ic_prompt_open(2, nf)
             return
         }
-        if ch == 119 || ch == 87 { ide_tab_close(g_tab_cur); return }      // Ctrl+W Close Tab
+        if ch == 119 || ch == 87 { ide_tab_close_saved(g_tab_cur); return }      // Ctrl+W Close Tab
         if ch == 102 || ch == 70 {
             if shift != 0 || ch == 70 { ic_prompt_open(7, "") }            // Ctrl+Shift+F Project Search
             else { ic_prompt_open(3, "") }                                 // Ctrl+F Find
@@ -3154,9 +3276,19 @@ fn ic_draw_code_line(i64 x0, i64 base_y, u64 s, u64 len, i64 cur_col, u64 show_c
 // ---- Signing key panel ----
 
 fn ic_key_x() -> i64 { return 36 }
-fn ic_key_y() -> i64 { return ic_bar_y() + 66 }
+fn ic_key_y() -> i64 {                                                // moved up, to the top if need be, on a low screen
+    i64 y = ic_bar_y() + 66
+    if y + ic_key_h() > g_ch - 8 { y = g_ch - 8 - ic_key_h() }
+    if y < 4 { y = 4 }
+    return y
+}
 fn ic_key_w() -> i64 { return g_cw - 72 }
-fn ic_key_h() -> i64 { if g_cw < 600 { return 460 } return 330 }     // room for the lines that wrap
+fn ic_key_h() -> i64 {                                                // room for the lines that wrap
+    i64 h = 330
+    if g_cw < 600 { h = 460 }
+    if h > g_ch - 12 { h = g_ch - 12 }
+    return h
+}
 fn ic_key_bw() -> i64 {                                               // a button: three fit side by side
     i64 b = (ic_key_w() - 60) / 3
     if b > 130 { return 130 }
@@ -3269,6 +3401,7 @@ fn ic_key_render(u64 blob, u64 big) {
     i64 b = y + h - 45
     i64 bw = ic_key_bw()
     i64 rx = x + w - 18 - bw
+    ic_rect(x, b - 7, w, 52, 0x161B22, 255)                           // on a very low screen the text gives way
     if g_key_ui == 1 {
         if g_key_state == 2 || g_key_state > 3 { ic_key_button(x + 18, b, bw, "BACK UP", 0x238636) }
         if g_key_state == 3 { ic_key_button(x + 18, b, bw, "NEW KEY", 0xB62324) }
@@ -4171,7 +4304,7 @@ fn ide_core_click(i64 x, i64 y) {
                     ic_strcpy(g_req_del_fname, fnm, 124)
                     i64 ti = ide_tab_find(fnm)
                     if ti >= 0 {
-                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1) }    // the last tab stays
+                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1); tab_set_new(ti, 1) }    // the last tab stays
                     }
                     g_act_flags = g_act_flags | 64
                     return
@@ -4236,7 +4369,7 @@ fn ide_core_click(i64 x, i64 y) {
                     ic_strcpy(g_req_del_fname, fnm, 124)
                     i64 ti = ide_tab_find(fnm)
                     if ti >= 0 {
-                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1) }    // the last tab stays
+                        if g_tab_cnt > 1 { ide_tab_close(ti) } else { tab_set_dirty(ti, 1); tab_set_new(ti, 1) }    // the last tab stays
                     }
                     g_act_flags = g_act_flags | 64
                     return
@@ -4269,7 +4402,7 @@ fn ide_core_click(i64 x, i64 y) {
             if tw > 190 { tw = 190 }
             if tx + tw > g_cw - 44 { break }
             if x >= tx && x < tx + tw {
-                if g_tab_cnt > 1 && x >= tx + tw - 24 { ide_tab_close(ti) }
+                if g_tab_cnt > 1 && x >= tx + tw - 24 { ide_tab_close_saved(ti) }
                 else { g_tab_cur = ti }
                 return
             }
