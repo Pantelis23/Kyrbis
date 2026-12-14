@@ -30,7 +30,11 @@ No Electron, no Qt, no GTK, no `libX11`, no MSVC/MinGW, no Gradle, no Java, no A
 
 Android installs an update only when it is signed with the same key as the app on the phone. The apps you export are signed with your own key:
 
-- **On Android** Kyrbis makes it with your first APK and keeps it in its private storage, outside Android's cloud backup. **FILES > SIGNING KEY** shows the fingerprint; **BACK UP** copies the key to the clipboard and **RESTORE** takes one from there. Uninstalling Kyrbis or clearing its data deletes the key, so back it up. If the file is damaged and you have no copy, **NEW KEY** makes another one and keeps the damaged file.
+- **On Android** Kyrbis makes it with your first APK and keeps it in its private storage. **FILES > SIGNING KEY** shows the fingerprint; **BACK UP** copies the key to the clipboard and **RESTORE** takes one from there. Uninstalling Kyrbis or clearing its data deletes the key, so use **BACK UP**; FILES marks the key until you did.
+  - *Android's own backup:* Android 9 and later may put the key into Google's backup, but only encrypted with your screen lock. A new phone that is set up directly from the old one gets it too. Removing the screen lock takes the key out of the backup. Your projects are backed up from Android 6 on; on Android 6 to 11 that does not depend on the encryption, and from Android 12 on nothing of Kyrbis is backed up without it. Kyrbis cannot see whether a backup was made. A phone maker's own transfer app may ignore these rules.
+  - *Not in that backup:* the copy of KernRift's source in `Android/data/org.heniokhos.kyrbis/files`, `std`, and everything if your projects are over 25 MB; the window says so from 24 MB on.
+  - *Replaced keys* stay on the phone (**RESTORE > PREVIOUS KEY**) until Kyrbis is uninstalled. If the file is damaged and you have no copy, **NEW KEY** makes another key and keeps the damaged file. If there are two keys, Kyrbis asks which one signed your apps.
+  - *Do not go back to version 0.9.0* without uninstalling Kyrbis; copy your key and your projects first. That version does not know where the key is now, makes another one, and has no rules that keep the key out of a backup that is not encrypted.
 - **On Linux and Windows** `krc` makes it and says where it is (`~/.config/kernrift/apk-signing.key`, `%APPDATA%\KernRift\apk-signing.key`). The file holds the same 64 characters that BACK UP and RESTORE use, so one key can serve all your machines.
 
 A program that you run in Kyrbis has Kyrbis's own permissions: it can read your projects **and your signing key**. Run only code you trust.
@@ -39,7 +43,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
 
 ## Build
 
-Requires `krc` ([KernRift](https://github.com/Heniokhos-Systems/KernRift) `main` / `v2.12.1+` with `--emit=apk`, `--apk-key-info=`, and macOS `LC_CODE_SIGNATURE`) in `PATH`:
+Requires `krc` ([KernRift](https://github.com/Heniokhos-Systems/KernRift)) in `PATH`: `v2.12.1` or later, and for the APK one with `--apk-backup-secret`, which is newer than `v2.12.1`. `make apk` also needs `python3`, which checks that the APK has its backup rules:
 
 ```bash
 make linux        # Linux x86_64 -> ./kyrbis
@@ -51,7 +55,7 @@ make all          # All 5 targets
 make check        # tests (Linux; some need qemu-aarch64)
 ```
 
-The APK is signed with `keys/kyrbis.key`, or the file in `KYRBIS_APK_KEY`. `mkdir -p keys && krc --apk-keygen=keys/kyrbis.key` makes one; git ignores the folder. The key of the published `Kyrbis.apk` is not public, so your own build does not install over it.
+The APK is signed with `keys/kyrbis.key`, or the file in `KYRBIS_APK_KEY`; git ignores the folder `keys/`. Without `keys/kyrbis.key`, `make apk` signs with krc's own key of this computer (`~/.config/kernrift/apk-signing.key`). Such an APK does not install over the published Kyrbis. Do not uninstall Kyrbis for it: that deletes your projects and your key.
 
 ## License
 
