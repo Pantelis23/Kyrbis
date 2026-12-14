@@ -28,7 +28,29 @@ fn job_error(u64 text) {
     g_run_state = 3
 }
 
-// RUN and APK, on the render thread.
+// Reads a file of the project that is in no tab into g_job_src; 0 = it cannot be read, or it is larger than 16 MiB.
+fn job_read(u64 name) -> u64 {
+    u8[512] path
+    if proj_path(path, g_data_dir, name) == 0 { return 0 }
+    i64 fd = open(path, 0x80000, 0)
+    if fd < 0 { return 0 }
+    i64 sz = lseek(fd, 0, 2)
+    lseek(fd, 0, 0)
+    if sz >= 0 && sz <= 16777216 { g_job_src = malloc(sz + 1) }
+    g_job_len = 0
+    while g_job_src != 0 && g_job_len < sz {
+        i64 n = read(fd, g_job_src + g_job_len, sz - g_job_len)
+        if n <= 0 { break }
+        g_job_len = g_job_len + n
+    }
+    close(fd)
+    if g_job_src == 0 || g_job_len != sz { return 0 }
+    store8(g_job_src + g_job_len, 0)
+    return 1
+}
+
+// RUN and APK, on the render thread. Both take the program that the status bar names; an app that is a NativeActivity
+// itself is exported from its own tab.
 fn job_start(u64 kind) {
     if g_run_busy != 0 { return }
     g_run_busy = 1
@@ -39,18 +61,22 @@ fn job_start(u64 kind) {
     ide_host_scan()
     u64 t = ide_tab_active()
     g_job_native = 0
-    if kind == JOB_APK {
+    ic_strcpy(g_job_name, tab_fname(t), 128)
+    if kind == JOB_APK && ic_streq(g_job_name, "apk_wrapper.kr") == 0 {
         if kr_count_fn(tab_buf(t), tab_len(t), "ANativeActivity_onCreate", 24) != 0 { g_job_native = 1 }
     }
-    if g_job_native == 0 { t = ide_pick_entry_tab() }
-    if g_job_src != 0 { free(g_job_src) }
-    g_job_len = tab_len(t)
-    g_job_src = malloc(g_job_len + 1)
-    if g_job_src == 0 { job_error("error: out of memory\n"); g_run_busy = 0; return }
-    ic_memcpy(g_job_src, tab_buf(t), g_job_len)
-    store8(g_job_src + g_job_len, 0)
-    ic_strcpy(g_job_name, tab_fname(t), 128)
-    if kind == JOB_RUN { ic_strcpy(g_job_name, ide_entry_name(), 128) }        // it need not be in a tab
+    if g_job_native == 0 { ic_strcpy(g_job_name, ide_entry_name(), 128) }
+    if g_job_src != 0 { free(g_job_src); g_job_src = 0 }
+    i64 in_tab = ide_tab_find(g_job_name)
+    if in_tab >= 0 {
+        g_job_len = tab_len(in_tab)
+        g_job_src = malloc(g_job_len + 1)
+        if g_job_src == 0 { job_error("error: out of memory\n"); g_run_busy = 0; return }
+        ic_memcpy(g_job_src, tab_buf(in_tab), g_job_len)
+        store8(g_job_src + g_job_len, 0)
+    } else if kind == JOB_APK {                                                // RUN leaves the reading to krc
+        if job_read(g_job_name) == 0 { job_error("error: APK export: cannot read main.kr\n"); g_run_busy = 0; return }
+    }
     ic_strcpy(g_job_dir, g_data_dir, 512)
     if kind == JOB_APK { g_job_wrap = ide_builtin_wrapper(g_job_wlen) }
     job_give(kind)
@@ -344,7 +370,7 @@ fn apk_actions(u64 act) {
     if (act & 16) != 0 { ide_host_scan() }
     if (act & 8)  != 0 { ide_open_requested() }
     if (act & 64)    != 0 { ide_delete_requested() }
-    if (act & 128)   != 0 { ide_project_change(g_req_dir_path) }
+    if (act & 128)   != 0 { if load8(g_req_dir_path) == 0 { ide_project_change(g_int_dir) } else { ide_project_change(g_req_dir_path) } }
     if (act & 256)   != 0 { apk_os_clip_copy() }
     if (act & 512)   != 0 { apk_os_clip_fetch(); ide_paste_now() }
     if (act & 2048)  != 0 { apk_search_disk_project() }

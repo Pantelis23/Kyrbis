@@ -14,9 +14,9 @@ All notable changes to **Kyrbis** are documented in this file.
 - **Templates, NEW and RENAME never replace a file**, also one that the list does not show (another kind of file, a folder with more than 128 files, another letter case on Windows and macOS): they show it, or refuse. A new file is created only where there is none. `lib/x.kr` makes the folder `lib`. A template that was tapped twice used to be added to the file twice.
 - OPEN DIR stays where it is when the new folder cannot be read or written, and says so. Before, it treated such a folder as an empty project. When the open tabs do not all fit into an empty folder, none of them stays there.
 - Closing a tab saves it. With twelve unsaved tabs open, opening another file saves one instead of dropping its changes. On Android, unsaved files are saved when Kyrbis goes to the background. Closing Kyrbis saves too, also with Quit in the Dock of macOS or when Windows logs off. If a file cannot be saved, closing the tab or Kyrbis, or opening the folder, a second time right away drops the changes.
-- **FILES has a DIR button (Android)** that opens another project folder. OPEN DIR was only reachable with a keyboard.
-- RUN compiles the folder's `main.kr` also when it is in no tab, unless the active tab has a `main` of its own. A `main.kr` over 512 KiB can be run this way.
-- On Android, a KernRift source folder copied to `kr/src` in Kyrbis's folder on the shared storage is opened at the start.
+- **FILES has a DIR button (Android)** that opens another project folder; KYRBIS FOLDER in its window goes back to the app's own. OPEN DIR was only reachable with a keyboard.
+- RUN and the APK export build the folder's `main.kr` also when it is in no tab, unless the active tab has a `main` of its own. A `main.kr` over 512 KiB can be used this way. The status bar always names the program that they build.
+- On Android, KernRift's source is opened at the start when its folders `src` and `std` were copied to `kr/src` and `kr/std` in Kyrbis's folder on the shared storage (`Android/data/org.heniokhos.kyrbis/files`). Kyrbis writes nothing there by itself.
 - DELETE closes the tab only when the file is gone, and says so when it is not. The only open file used to stay in its tab and was written again at the next save.
 - A click on an error of `krc` opens that file at that line. It did not find the file, and in the folder `.` it opened the file a second time.
 - **Linux on ARM64 reads the project folder.** It could not open any folder, so a project was never shown.

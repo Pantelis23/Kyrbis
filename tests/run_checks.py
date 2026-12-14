@@ -438,7 +438,21 @@ def project(a):
     check("start: there, but no main.kr", a.go("begin=" + ext, "tabs"), [">main.kr 10 0"])
     a.put(src + "main.kr", "fn main() { }\n" + "// more\n" * 70000)
     check("start: KernRift's source", a.go("begin=" + ext, "tabs", "entry", "open=other.kr", "entry", "quit"), ["lexer.kr 7 0", ">bcj.kr 7 0", "main.kr", "other.kr", "quit 1"])
+    check("start: it says which folder that is, and KYRBIS FOLDER goes back", a.go("begin=" + ext, "status", "home", "tabs", "status"),
+          ["OPENED DIR " + src[:-1], "prompt 0", ">main.kr 10 0", "OPENED DIR " + a.files])
+    a.put(src + "bcj.kr", "//" + "x" * 524288)
+    check("start: a file that does not open is named", a.go("begin=" + ext, "tabs", "status"), [">lexer.kr 7 0", "TOO LARGE (512 KIB IS THE MOST): bcj.kr"])
+    os.rename(src + "main.kr", ext + "/big"); os.mkdir(src + "main.kr"); a.put(src + "bcj.kr", "// bcj\n")
+    r = a.go("begin=" + ext, "tabs", "files")
+    check("start: main.kr is a folder", (r[0], sorted(r[1:])), (">main.kr 10 0", ["apk_wrapper.kr", "main.kr"]))
+    os.rmdir(src + "main.kr"); os.rename(ext + "/big", src + "main.kr")
     check("start: and nothing was written there", (sorted(os.listdir(src)), a.get("main.kr")), (["bcj.kr", "lexer.kr", "main.kr", "other.kr"], "// edited\n"))
+    check("dirs: KYRBIS FOLDER after another folder", a.go("start", "dir=" + src[:-1], "status", "home", "tabs", "status"),
+          ["TOO LARGE (512 KIB IS THE MOST): main.kr", "prompt 0", ">main.kr 10 0", "OPENED DIR " + a.files])
+    for gone, n in (("lexer.kr", "bcj.kr"), ("bcj.kr", "lexer.kr")):
+        os.rename(src + gone, ext + "/gone")
+        check(f"start: without {gone}", a.go("begin=" + ext, "tabs", "status"), [f">{n} 7 0", "OPENED DIR " + src[:-1]])
+        os.rename(ext + "/gone", src + gone)
     os.unlink(src + "lexer.kr"); os.unlink(src + "bcj.kr"); a.put(src + "main.kr", "// kr\n")
     check("start: without those two", a.go("begin=" + ext, "tabs"), [">main.kr 6 0"])
     shutil.rmtree(ext)
@@ -955,6 +969,12 @@ def inside(go, get, put, files, new, f, filters):
 
 # What cannot be run here: these lines were read and tried once, and must not change unnoticed.
 PINNED = [
+    ("main_linux.kr", "ic_strcat(src_path, p, ide_entry_name(), 500)"),
+    ("main_macos.kr", "p = ic_strcat(cmd, p, ide_entry_name(), 460)"),
+    ("main_win.kr", "p = ic_strcat(cmd, p, ide_entry_name(), 460)"),
+    ("ide_core.kr", "sp = ic_strcat(sbar, sp, ide_entry_name(), 190)"),
+    ("main_ide_apk.kr", "if proj_path(dst, g_int_dir, apath) == 0 { return }"),
+    ("main_ide_apk.kr", 'if amgr == 0 || proj_path(sdir, g_int_dir, "std") == 0 { return }'),
     ("main_win.kr", "if (w64_c1(p_GetFileAttributesA, path) & 0xFFFFFFFF) != 0xFFFFFFFF { return 1 }"),
     ("win_files.kr", "if (how & 2) != 0 && (attr & 1) != 0 { return 0 - 1 }"),
     ("win_files.kr", 'return wf_bool("FlushFileBuffers", fd, 0, 0, 0, 0)'),
@@ -1095,6 +1115,12 @@ def jobs(a):
     r = a.go("start", f"tab=main.kr={prog('fn main() { nope() }')}", RUN, "do", "state", "con")
     check("run: a compile error", (r[1], "undefined function" in "".join(r)), ("run 3 exit 1", True))
     check("run: only one job at a time", a.go("start", "busy=1", RUN, "busy=0", "do"), ["job 0 busy 0"])
+    main, other = a.get("main.kr"), prog("fn main() { println(2) }\n")
+    a.put("main.kr", "fn main() { println(1) }\n" + "// more\n" * 70000)
+    r = a.go("start", "new=util.kr", "close=new_1.kr", "entry", RUN, "do", "con", f"tab=other.kr={other}", "open=util.kr", "entry", RUN, "do", "con", "open=other.kr", "entry", RUN, "do", "con")
+    check("run: the program that the status bar names, also when it is in no tab", r, ["main.kr", "job 1 busy 0", "1"] * 2 + ["other.kr", "job 1 busy 0", "2"])
+    for n in ("util.kr", "other.kr"): os.remove(os.path.join(a.files, n))
+    a.put("main.kr", main)
     check("run: make", a.go("start", MAKE, "status"), ["THERE IS NO MAKE ON ANDROID"])
     r = a.go("start", RUN, "do", "state", elf=prog("not an ELF file" * 10))
     check("run: krc does not start", r[1], "run 3 exit 126")
@@ -1127,6 +1153,27 @@ def jobs(a):
     r = a.go("start", "tpl=3", APK, "do", "state")
     native = [n for n in os.listdir(a.out) if n not in out]
     check("export: a NativeActivity is exported without the wrapper", (r[1], len(native), a.get("_kyrbis_apk_entry.kr") is not None), ("run 2 exit 0", 1, True))
+    # main.kr in no tab, and another tab with a main
+    app2 = lambda n: f'fn main() -> u64 {{ u64 app_name = "{n}"; return 0 }}\n'
+    other = os.path.join(a.dir, "prog2"); a.put(other, app2("Second"))
+    a.put("main.kr", app2("First") + "// more\n" * 70000)
+    before2 = set(os.listdir(a.out))
+    r = a.go("start", f"tab=other.kr={other}", "new=util.kr", "entry", APK, "do", "state")
+    made = set(os.listdir(a.out)) - before2
+    check("export: the program that the status bar names, also when it is in no tab", (r, made), (["main.kr", "job 2 busy 0", "run 2 exit 0"], {"First.apk"}))
+    r = a.go("start", f"tab=other.kr={other}", "entry", APK, "do", "state")
+    made = set(os.listdir(a.out)) - before2
+    check("export: the active tab's own", (r, made), (["other.kr", "job 2 busy 0", "run 2 exit 0"], {"First.apk", "Second.apk"}))
+    r = a.go("start", "open=apk_wrapper.kr", "entry", APK, "do", "state")
+    check("export: from the wrapper's tab too", r, ["main.kr", "job 2 busy 0", "run 2 exit 0"])
+    if os.getuid() != 0:
+        os.chmod(os.path.join(a.files, "main.kr"), 0)
+        r = a.go("start", "open=util.kr", "entry", APK, "con", "state", "do")
+        check("export: main.kr cannot be read", r, ["main.kr", "error: APK export: cannot read main.kr", "run 3 exit 1", "job 0 busy 0"])
+        os.chmod(os.path.join(a.files, "main.kr"), 0o644)
+    for n in ("util.kr", "other.kr"): os.remove(os.path.join(a.files, n))
+    for n in ("First.apk", "Second.apk"): os.remove(os.path.join(a.out, n))
+    a.put("main.kr", cli)
     for what, text, msg in (("no main", "fn x() { }\n", "has no `fn main()`"), ("parameters", "fn main(u64 a) { }\n", "takes parameters")):
         r = a.go("start", f"tab=main.kr={prog(text)}", APK, "do", "state", "con")
         check(f"export: {what}", (r[1], msg in r[2]), ("run 3 exit 1", True))

@@ -5,6 +5,7 @@
 //   type=<text> undo  in the open tab; ctrl=<key code>
 //   x                clicks the x of the first tab; line=<text> clicks this line in the console, quit closes the program
 //   mv=<a>=<b> enter=<dir>   call ide_host_rename, ide_host_enter; chmod=<mode, decimal>=<path>
+//   home             opens DIR and clicks KYRBIS FOLDER
 //   flag=<n>         sets g_act_flags; scratch fills the tab that is never shown; flags tabs con status files where   print
 
 static u8[1024] val
@@ -84,6 +85,14 @@ fn core_step(u64 s) -> u64 {
         return 1
     }
     if ic_streq(s, "entry") != 0 { println_str(ide_entry_name()); return 1 }
+    if ic_streq(s, "home") != 0 {
+        i64 pw = 540; if pw > g_cw - 40 { pw = g_cw - 40 }
+        ic_prompt_open(4, "/sdcard/Download/")
+        ide_core_click((g_cw - pw) / 2 + 60, ic_bar_y() + 90 + 110)
+        println(f"prompt {g_prompt_mode}")
+        act_now()
+        return 1
+    }
     if ic_streq(s, "isbad") != 0 { println(f"bad {tab_bad(g_tab_cur)}"); return 1 }
     v = arg(s, "bad", rest); if v != 0 { tab_set_bad(g_tab_cur, 1); ide_say_unsaved(g_tab_cur, 0); return 1 }
     v = arg(s, "reuse", rest)                                        // all twelve tabs are in use, and this one is the first to go

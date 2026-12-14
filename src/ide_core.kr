@@ -135,7 +135,7 @@ static i64 g_err_line   = 0 // 1-based, 0 = none
 //   8   = OPEN_DISK_FILE (g_req_open_fname)
 //   16  = RESCAN_FILES
 //   64  = DELETE_FILE (g_req_del_fname)
-//   128 = CHANGE_DIR (g_req_dir_path)
+//   128 = CHANGE_DIR (g_req_dir_path; empty = the app's own folder, Android)
 //   256 = OS_CLIP_COPY (g_clip_buf, g_clip_len)
 //   512 = OS_CLIP_PASTE (shell populates g_clip_buf and calls ide_paste_now())
 //   1024 = BUILD_APK (compile + sign standalone Android APK from project)
@@ -543,6 +543,10 @@ fn ide_name_like(u64 name) -> u64 {
 
 fn ide_name_listed(u64 name) -> u64 {
     if ide_tab_find(name) >= 0 { return 1 }
+    return ide_name_in_folder(name)
+}
+
+fn ide_name_in_folder(u64 name) -> u64 {
     u64 i = 0
     while i < g_proj_cnt {
         if ic_streq(g_proj_pool + i * 128, name) != 0 { return 1 }
@@ -707,7 +711,7 @@ fn ide_pick_entry_tab() -> u64 {
     return g_tab_cur
 }
 
-// The file that RUN compiles. A main.kr that is in the folder but in no tab, as it may be too large for one, comes after
+// The program: what RUN and the APK export build, and what the status bar names. A main.kr that is in the folder but in no tab, as it may be too large for one, comes after
 // the active tab.
 fn ide_entry_name() -> u64 {
     if ide_tab_has_main(g_tab_cur) == 0 && ide_name_listed("main.kr") != 0 { return "main.kr" }
@@ -2319,6 +2323,12 @@ fn ic_prompt_open(u64 mode, u64 initial) {
     g_prompt_mode = mode
     g_prompt_len = ic_strcpy(g_prompt_buf, initial, 120)
     if g_is_mobile != 0 && g_kb_open == 0 { g_act_flags = g_act_flags | 4 }
+}
+
+// 1 = OPEN DIR has the button that goes back to the app's own folder, whose path nobody can be expected to type
+fn ic_prompt_home(i64 pw) -> u64 {
+    if g_is_mobile != 0 && g_prompt_mode == 4 && pw >= 400 { return 1 }
+    return 0
 }
 
 fn ic_prompt_submit() {
@@ -4199,6 +4209,11 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_text(px + pw - 190, py + 119, "CANCEL", fn16, 256, 0x8B949E)
         ic_rect(px + pw - 108, py + 96, 90, 34, 0x238636, 255)
         ic_text(px + pw - 74, py + 119, "OK", fn16, 256, 0xFFFFFF)
+        if ic_prompt_home(pw) != 0 {
+            ic_rect(px + 18, py + 96, 150, 34, 0x1F6FEB, 255)
+            u64 hw = kr_fb_measure_text(fn16, "KYRBIS FOLDER", 256)
+            ic_text(px + 18 + (150 - hw) / 2, py + 119, "KYRBIS FOLDER", fn16, 256, 0xFFFFFF)
+        }
     }
 
     // 10. Quick Open (Ctrl+P) / Symbol Outline (Ctrl+Shift+O) Palette Modal
@@ -4398,6 +4413,12 @@ fn ide_core_click(i64 x, i64 y) {
         i64 py = by + 90
         if x < px || x > px + pw || y < py || y > py + 140 { g_prompt_mode = 0; return }
         if y >= py + 96 && y <= py + 130 {
+            if ic_prompt_home(pw) != 0 && x >= px + 18 && x <= px + 168 {
+                g_prompt_mode = 0
+                store8(g_req_dir_path, 0)
+                g_act_flags = g_act_flags | 128
+                return
+            }
             if x >= px + pw - 208 && x <= px + pw - 118 { g_prompt_mode = 0; return }
             if x >= px + pw - 108 && x <= px + pw - 18  { ic_prompt_submit(); return }
         }
@@ -4418,7 +4439,7 @@ fn ide_core_click(i64 x, i64 y) {
         }
         if x >= mx + mw - 186 && x < mx + mw - 108 && y <= my + 50 {
             g_files_ui = 0
-            if g_is_mobile != 0 { ic_prompt_open(4, "/sdcard/Download/") } else { ic_prompt_open(4, ide_host_dir()) }
+            ic_prompt_open(4, "/sdcard/Download/")
             return
         }
         if x >= mx + mw - 102 && y <= my + 50 {

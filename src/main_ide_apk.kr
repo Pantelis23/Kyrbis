@@ -125,15 +125,16 @@ fn apk_extract_one_std(u64 amgr, u64 rel) {
     i64 len = AAsset_getLength(a)
     if buf != 0 && len > 0 {
         u8[512] dst
-        if proj_path(dst, g_data_dir, apath) == 0 { return }
+        if proj_path(dst, g_int_dir, apath) == 0 { return }
         i64 fd = open(dst, 0x80241, 0x1A4)
         if fd >= 0 { apk_write_all(fd, buf, len); close(fd) }
     }
 }
 
+// Into the private folder: a folder that the user chose is theirs, and gets no files that they did not ask for.
 fn apk_extract_std_lib(u64 amgr) {
     u8[512] sdir
-    if amgr == 0 || proj_path(sdir, g_data_dir, "std") == 0 { return }
+    if amgr == 0 || proj_path(sdir, g_int_dir, "std") == 0 { return }
     mkdir(sdir, 0x1ED)
     apk_extract_one_std(amgr, "android.kr")
     apk_extract_one_std(amgr, "sha256.kr")
