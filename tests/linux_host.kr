@@ -1,7 +1,7 @@
 // tests/linux_host.kr -- the Linux program without its window, for run_checks.py, which renames its main():
 //   linux_host <project folder> <step>...      steps: start, full (no file can grow past 4096 bytes), deny=<n>[=<k>] (x86_64:
 //                                              system call n fails from here on; with k only when its third argument is k), act=<n>, taken=<n>=<path>
-//                                              (the next n names for a new file beside this one exist already), and those of host_steps.kr
+//                                              (the next n names for a new file beside this one exist already), krc=<program>, apk (the export), and those of host_steps.kr
 import "../src/main_linux.kr"
 import "host_steps.kr"
 
@@ -67,6 +67,9 @@ fn step(u64 s) {
         if h_sys(157, 167, 22, 2, prog, 0) != 0 { println_str("NO FILTER"); exit(96) }
         return
     }
+    v = arg(s, "krc", rest)
+    if v != 0 { ic_strcpy(g_krc_bin, v, 250); return }
+    if ic_streq(s, "apk") != 0 { g_con_len = 0; lx_build_apk(); println(f"run {g_run_state} busy {g_run_busy}"); return }
     v = arg(s, "act", rest)
     if v != 0 { g_act_flags = num(v); act_now(); return }
     println_str("BAD step"); println_str(s)
@@ -75,6 +78,7 @@ fn step(u64 s) {
 
 fn main() -> u64 {
     g_proj_dir = alloc(256)
+    g_krc_bin = alloc(256)
     ide_core_init(0)
     ic_strcpy(g_proj_dir, load64(cli_argv + 8), 256)
     u64 i = 2

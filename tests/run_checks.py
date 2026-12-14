@@ -438,7 +438,7 @@ def project(a):
     check("start: there, but no main.kr", a.go("begin=" + ext, "tabs"), [">main.kr 10 0"])
     a.put(src + "main.kr", "fn main() { }\n" + "// more\n" * 70000)
     check("start: KernRift's source", a.go("begin=" + ext, "tabs", "entry", "open=other.kr", "entry", "quit"), ["lexer.kr 7 0", ">bcj.kr 7 0", "main.kr", "other.kr", "quit 1"])
-    check("start: it says which folder that is, and KYRBIS FOLDER goes back", a.go("begin=" + ext, "status", "home", "tabs", "status"),
+    check("start: it says which folder that is, and KYRBIS FOLDER goes back", a.go("begin=" + ext, "status", "home=4=720", "at=60", "tabs", "status"),
           ["OPENED DIR " + src[:-1], "prompt 0", ">main.kr 10 0", "OPENED DIR " + a.files])
     a.put(src + "bcj.kr", "//" + "x" * 524288)
     check("start: a file that does not open is named", a.go("begin=" + ext, "tabs", "status"), [">lexer.kr 7 0", "TOO LARGE (512 KIB IS THE MOST): bcj.kr"])
@@ -447,8 +447,16 @@ def project(a):
     check("start: main.kr is a folder", (r[0], sorted(r[1:])), (">main.kr 10 0", ["apk_wrapper.kr", "main.kr"]))
     os.rmdir(src + "main.kr"); os.rename(ext + "/big", src + "main.kr")
     check("start: and nothing was written there", (sorted(os.listdir(src)), a.get("main.kr")), (["bcj.kr", "lexer.kr", "main.kr", "other.kr"], "// edited\n"))
-    check("dirs: KYRBIS FOLDER after another folder", a.go("start", "dir=" + src[:-1], "status", "home", "tabs", "status"),
+    check("dirs: KYRBIS FOLDER after another folder", a.go("start", "dir=" + src[:-1], "status", "home=4=720", "at=60", "tabs", "status"),
           ["TOO LARGE (512 KIB IS THE MOST): main.kr", "prompt 0", ">main.kr 10 0", "OPENED DIR " + a.files])
+    check("dirs: that button on narrow screens, and nowhere else", (a.go("start", "dir=" + src[:-1], "home=4=320", "at=66", "at=60", "tabs"),
+          a.go("start", "home=4=300", "at=30", "home=1=720", "at=60", "home=3=720", "at=60")), (["prompt 4", "prompt 0", ">main.kr 10 0"], ["prompt 4", "prompt 1", "prompt 3"]))
+    mine = [(n, a.get(n)) for n in sorted(os.listdir(a.files))]
+    for n, t in mine: os.remove(os.path.join(a.files, n))
+    check("start: the private project is there, also when KernRift's source came first", a.go("begin=" + ext, "tabs", "status", "home=4=720", "at=60")[:3] + sorted(os.listdir(a.files)),
+          ["lexer.kr 7 0", ">bcj.kr 7 0", "OPENED DIR " + src[:-1], "apk_wrapper.kr", "main.kr", "math_utils.kr"])
+    os.remove(os.path.join(a.files, "math_utils.kr"))
+    for n, t in mine: a.put(n, t)
     for gone, n in (("lexer.kr", "bcj.kr"), ("bcj.kr", "lexer.kr")):
         os.rename(src + gone, ext + "/gone")
         check(f"start: without {gone}", a.go("begin=" + ext, "tabs", "status"), [f">{n} 7 0", "OPENED DIR " + src[:-1]])
@@ -813,6 +821,21 @@ def linux_on(tmp, arch, emu):
         check("linux: written inside, shorter than before", (r, get("main.kr") == new), (["SAVED ALL OPEN TABS"], True))
         os.chmod(d + "/real", 0o700)
     inside(go, get, put, files, new, f, filters=arch == "x86_64" and not emu)
+    # The APK export: what is given to krc
+    fake = put("../krc", '#!/bin/sh\necho "$@"\n')
+    os.chmod(fake, 0o755)
+    put("e/main.kr", 'fn main() { u64 app_name = "Pro" }\n')
+    put("e/util.kr", "// u\n")
+    put("e/nat.kr", 'fn ANativeActivity_onCreate(u64 a) { u64 app_name = "Nat" }\n')
+    e = files + "/e"
+    for what, steps, n, app in (("the program, from another tab", ("open=util.kr",), "main.kr", "Pro"), ("the program, in no tab", ("open=util.kr", "close=main.kr"), "main.kr", "Pro"),
+                                ("an app in the active tab", ("open=nat.kr",), "nat.kr", "Nat")):
+        r = go("start", *steps, "krc=" + fake, "apk", "con", at=e)
+        check(f"linux: export: {what}", (r[0], f"--apk-label={app} {e}/{n} -o {e}/{app}.apk" in r[-1]), ("run 2 busy 0", True))
+    put("e/main.kr", "fn main() { }\n" + "// more\n" * 70000)
+    check("linux: export: the program is too large for a tab", go("start", "open=util.kr", "krc=" + fake, "apk", "con", at=e), ["run 3 busy 0", "error: APK export: TOO LARGE (512 KIB IS THE MOST): main.kr"])
+    shutil.rmtree(e)
+    check("linux: DIR has no KYRBIS FOLDER", go("start", "home=4=1280", "at=60"), ["prompt 4"])
     put("new2", "precious")
     check("linux: a new file replaces none", (go("start", "mv=b.kr=new2", "new=new2", SAVE, "tabs")[0], get("new2"), get("b.kr")), ("mv 0", "precious", "// b\n"))
     os.mkdir(files + "/sub")
@@ -969,6 +992,9 @@ def inside(go, get, put, files, new, f, filters):
 
 # What cannot be run here: these lines were read and tried once, and must not change unnoticed.
 PINNED = [
+    ("main_win.kr", "    i64 atab = ide_apk_tab()\n    if atab < 0 { return }\n"),
+    ("apk_job.kr", "if g_job_src != 0 { free(g_job_src); g_job_src = 0 }"),
+    ("apk_job.kr", "if g_job_src == 0 || g_job_len != sz { return 0 }"),
     ("main_linux.kr", "ic_strcat(src_path, p, ide_entry_name(), 500)"),
     ("main_macos.kr", "p = ic_strcat(cmd, p, ide_entry_name(), 460)"),
     ("main_win.kr", "p = ic_strcat(cmd, p, ide_entry_name(), 460)"),
@@ -1171,6 +1197,16 @@ def jobs(a):
         r = a.go("start", "open=util.kr", "entry", APK, "con", "state", "do")
         check("export: main.kr cannot be read", r, ["main.kr", "error: APK export: cannot read main.kr", "run 3 exit 1", "job 0 busy 0"])
         os.chmod(os.path.join(a.files, "main.kr"), 0o644)
+    # main.kr as an app by itself, in no tab and in another tab than the active one
+    nat = 'fn f() { u64 app_name = "Native" }\n@export\nfn ANativeActivity_onCreate(u64 a, u64 b, u64 c) { }\n'
+    for what, text, steps in (("in no tab", nat + "// more\n" * 70000, ()), ("in another tab", nat, ("open=main.kr", "open=util.kr"))):
+        a.put("main.kr", text)
+        r = a.go("start", "open=util.kr", *steps, "entry", APK, "do", "state")
+        check(f"export: main.kr is an app by itself, {what}", (r, os.path.exists(os.path.join(a.out, "Native.apk"))), (["main.kr", "job 2 busy 0", "run 2 exit 0"], True))
+        if os.path.exists(os.path.join(a.out, "Native.apk")): os.remove(os.path.join(a.out, "Native.apk"))
+    a.put("main.kr", cli)
+    os.truncate(os.path.join(a.files, "main.kr"), 16777217)
+    check("export: main.kr is too large", a.go("start", "open=util.kr", APK, "con", "do"), ["error: APK export: cannot read main.kr", "job 0 busy 0"])
     for n in ("util.kr", "other.kr"): os.remove(os.path.join(a.files, n))
     for n in ("First.apk", "Second.apk"): os.remove(os.path.join(a.out, n))
     a.put("main.kr", cli)

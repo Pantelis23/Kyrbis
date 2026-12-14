@@ -711,11 +711,42 @@ fn ide_pick_entry_tab() -> u64 {
     return g_tab_cur
 }
 
-// The program: what RUN and the APK export build, and what the status bar names. A main.kr that is in the folder but in no tab, as it may be too large for one, comes after
-// the active tab.
+// The program: what RUN builds, and what the status bar names. A main.kr that is in the folder but in no tab, as it may
+// be too large for one, comes after the active tab.
 fn ide_entry_name() -> u64 {
     if ide_tab_has_main(g_tab_cur) == 0 && ide_name_listed("main.kr") != 0 { return "main.kr" }
     return tab_fname(ide_pick_entry_tab())
+}
+
+// 1 = this file is an app by itself (a NativeActivity). The wrapper has its entry too, but is only a part of one.
+fn ide_apk_native(u64 name, u64 buf, u64 len) -> u64 {
+    if ic_streq(name, "apk_wrapper.kr") != 0 { return 0 }
+    if kr_count_fn(buf, len, "ANativeActivity_onCreate", 24) != 0 { return 1 }
+    return 0
+}
+
+// What the APK export builds: an app in the active tab, else the program.
+fn ide_apk_name() -> u64 {
+    u64 t = ide_tab_active()
+    if ide_apk_native(tab_fname(t), tab_buf(t), tab_len(t)) != 0 { return tab_fname(t) }
+    return ide_entry_name()
+}
+
+// Its tab, opened when there is none, for the shells that read the app's name from there. Below 0 = it does not open, and
+// the console says why.
+fn ide_apk_tab() -> i64 {
+    u64 name = ide_apk_name()
+    i64 t = ide_tab_find(name)
+    if t < 0 { ide_host_open(name); t = ide_tab_find(name) }
+    if t < 0 {
+        u64 p = ic_strcpy(g_con_buf, "error: APK export: ", 32760)
+        p = ic_strcat(g_con_buf, p, g_status_msg, 32760)
+        g_con_len = ic_strcat(g_con_buf, p, "\n", 32760)
+        g_run_exit = 1
+        g_run_state = 3
+        g_run_busy = 0
+    }
+    return t
 }
 
 // Bytes in the UTF-8 character at `s` (at most `n` are there); 0 when it is not one.
@@ -2325,10 +2356,14 @@ fn ic_prompt_open(u64 mode, u64 initial) {
     if g_is_mobile != 0 && g_kb_open == 0 { g_act_flags = g_act_flags | 4 }
 }
 
-// 1 = OPEN DIR has the button that goes back to the app's own folder, whose path nobody can be expected to type
-fn ic_prompt_home(i64 pw) -> u64 {
-    if g_is_mobile != 0 && g_prompt_mode == 4 && pw >= 400 { return 1 }
-    return 0
+// OPEN DIR on Android has a button, left of CANCEL, that goes back to the app's own folder, whose path nobody can be
+// expected to type. Returns its width; 0 = no button.
+fn ic_prompt_home(i64 pw) -> i64 {
+    if g_is_mobile == 0 || g_prompt_mode != 4 { return 0 }
+    i64 w = pw - 234
+    if w > 150 { w = 150 }
+    if w < 40 { return 0 }
+    return w
 }
 
 fn ic_prompt_submit() {
@@ -4209,10 +4244,13 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_text(px + pw - 190, py + 119, "CANCEL", fn16, 256, 0x8B949E)
         ic_rect(px + pw - 108, py + 96, 90, 34, 0x238636, 255)
         ic_text(px + pw - 74, py + 119, "OK", fn16, 256, 0xFFFFFF)
-        if ic_prompt_home(pw) != 0 {
-            ic_rect(px + 18, py + 96, 150, 34, 0x1F6FEB, 255)
-            u64 hw = kr_fb_measure_text(fn16, "KYRBIS FOLDER", 256)
-            ic_text(px + 18 + (150 - hw) / 2, py + 119, "KYRBIS FOLDER", fn16, 256, 0xFFFFFF)
+        i64 hb = ic_prompt_home(pw)
+        if hb != 0 {
+            u64 ht = "KYRBIS FOLDER"
+            if hb < 130 { ht = "HOME" }
+            i64 hw = kr_fb_measure_text(fn16, ht, 256)
+            ic_rect(px + 18, py + 96, hb, 34, 0x1F6FEB, 255)
+            ic_text(px + 18 + (hb - hw) / 2, py + 119, ht, fn16, 256, 0xFFFFFF)
         }
     }
 
@@ -4413,7 +4451,7 @@ fn ide_core_click(i64 x, i64 y) {
         i64 py = by + 90
         if x < px || x > px + pw || y < py || y > py + 140 { g_prompt_mode = 0; return }
         if y >= py + 96 && y <= py + 130 {
-            if ic_prompt_home(pw) != 0 && x >= px + 18 && x <= px + 168 {
+            if x >= px + 18 && x < px + 18 + ic_prompt_home(pw) {
                 g_prompt_mode = 0
                 store8(g_req_dir_path, 0)
                 g_act_flags = g_act_flags | 128

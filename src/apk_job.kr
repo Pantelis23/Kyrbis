@@ -49,8 +49,7 @@ fn job_read(u64 name) -> u64 {
     return 1
 }
 
-// RUN and APK, on the render thread. Both take the program that the status bar names; an app that is a NativeActivity
-// itself is exported from its own tab.
+// RUN and APK, on the render thread.
 fn job_start(u64 kind) {
     if g_run_busy != 0 { return }
     g_run_busy = 1
@@ -59,13 +58,7 @@ fn job_start(u64 kind) {
     if g_krc_buf == 0 || g_krc_len < 64 { job_error("error: bundled krc_arm64.elf asset not loaded\n"); g_run_busy = 0; return }
     if ide_save_for_run() == 0 { return }
     ide_host_scan()
-    u64 t = ide_tab_active()
-    g_job_native = 0
-    ic_strcpy(g_job_name, tab_fname(t), 128)
-    if kind == JOB_APK && ic_streq(g_job_name, "apk_wrapper.kr") == 0 {
-        if kr_count_fn(tab_buf(t), tab_len(t), "ANativeActivity_onCreate", 24) != 0 { g_job_native = 1 }
-    }
-    if g_job_native == 0 { ic_strcpy(g_job_name, ide_entry_name(), 128) }
+    if kind == JOB_APK { ic_strcpy(g_job_name, ide_apk_name(), 128) } else { ic_strcpy(g_job_name, ide_entry_name(), 128) }
     if g_job_src != 0 { free(g_job_src); g_job_src = 0 }
     i64 in_tab = ide_tab_find(g_job_name)
     if in_tab >= 0 {
@@ -78,7 +71,10 @@ fn job_start(u64 kind) {
         if job_read(g_job_name) == 0 { job_error("error: APK export: cannot read main.kr\n"); g_run_busy = 0; return }
     }
     ic_strcpy(g_job_dir, g_data_dir, 512)
-    if kind == JOB_APK { g_job_wrap = ide_builtin_wrapper(g_job_wlen) }
+    if kind == JOB_APK {
+        g_job_native = ide_apk_native(g_job_name, g_job_src, g_job_len)
+        g_job_wrap = ide_builtin_wrapper(g_job_wlen)
+    }
     job_give(kind)
 }
 

@@ -181,12 +181,14 @@ fn ide_host_enter(u64 dir) -> u64 {
 // folder on the shared storage (`ext`; that main.kr is too large for a tab), else the private one.
 fn apk_project_start(u64 ext) {
     u8[512] dir
+    ide_project_start()                                   // first the private one: KYRBIS FOLDER goes back to it
     if ext != 0 {
         if load8(ext) != 0 && proj_path(dir, ext, "kr/src/main.kr") != 0 && access(dir, 4) == 0 {
             proj_path(dir, ext, "kr/src")
             if ide_host_enter(dir) != 0 {
-                if ide_name_in_folder("main.kr") != 0 {          // the example has a tab of that name
-                    u64 pick = ide_project_pick()         // closes the example's tabs, which do not belong there
+                if ide_name_in_folder("main.kr") != 0 {
+                    u64 pick = ide_project_pick()         // closes the tabs, which do not belong there
+                    store8(g_status_msg, 0)
                     if ide_name_listed("lexer.kr") != 0 { ide_host_open("lexer.kr") }
                     if ide_name_listed("bcj.kr") != 0 { ide_host_open("bcj.kr") }
                     if g_tab_cnt == 0 { ide_host_open(pick); ide_project_opened() }
@@ -198,7 +200,6 @@ fn apk_project_start(u64 ext) {
             }
         }
     }
-    ide_project_start()
 }
 
 fn ide_host_delete(u64 nm) {

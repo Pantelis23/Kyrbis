@@ -402,7 +402,8 @@ fn win_build_apk() {
     g_run_busy = 1; g_run_state = 1; g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
     ide_host_scan()
-    u64 atab = ide_tab_active()
+    i64 atab = ide_apk_tab()
+    if atab < 0 { return }
     u8[64] app_lbl
     u8[64] apk_slug
     u8[64] pkg_slug
