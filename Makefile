@@ -36,7 +36,7 @@ build/krc_arm64.elf: $(KRC_SRC) $(wildcard $(KERNRIFT_DIR)/src/*.kr)
 	$(KRC) --arch=arm64 --target=android $(KRC_SRC) -o build/krc_arm64.elf
 
 # Always built: make cannot see that KYRBIS_APK_KEY names another key than the last time
-Kyrbis.apk: FORCE build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/elf_check.kr src/apk_key.kr src/key_store.kr src/project.kr src/open_dir.kr src/apk_job.kr src/jni_keyboard.kr $(SHARED)
+Kyrbis.apk: FORCE build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pie_exec.kr src/elf_check.kr src/apk_key.kr src/key_store.kr src/own_files.kr src/project.kr src/open_dir.kr src/apk_job.kr src/jni_keyboard.kr $(SHARED)
 	@if [ ! -f "$(KYRBIS_APK_KEY)" ]; then echo "error: no signing key $(KYRBIS_APK_KEY); another one: make apk KYRBIS_APK_KEY=<file>"; \
 		echo "  make one for your own builds with: mkdir -p keys && krc --apk-keygen=keys/kyrbis.key"; exit 1; fi
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \

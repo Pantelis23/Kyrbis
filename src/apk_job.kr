@@ -167,8 +167,8 @@ fn job_apk(u64 comp_out) {
     if wmode == 1 || (wmode == 2 && g_job_native == 0) { use_wrap = 1 }
     u64 src_name = g_job_name
     if use_wrap != 0 { src_name = "_kyrbis_apk_entry.kr" }
-    // Built in private storage, then published to Downloads/Kyrbis
-    if proj_path(src_path, g_job_dir, src_name) == 0 || proj_path(apk_path, g_int_dir, apk_fname) == 0 {
+    // Built in no_backup/out, then published to Downloads/Kyrbis
+    if proj_path(src_path, g_job_dir, src_name) == 0 || out_path(apk_path, apk_fname) == 0 {
         job_error("error: APK export: the project's path is too long\n")
         return
     }
@@ -239,9 +239,9 @@ fn job_apk(u64 comp_out) {
 fn job_run(u64 comp_out) {
     u8[512] src_path
     u8[512] elf_path
-    // Always in private storage: the project may be on shared storage, where another app could replace the
+    // Always in no_backup/out, which is private: the project may be on shared storage, where another app could replace the
     // program between the compile and the run, and it would then run with Kyrbis's permissions
-    if proj_path(src_path, g_job_dir, g_job_name) == 0 || proj_path(elf_path, g_int_dir, "ide_out.elf") == 0 {
+    if proj_path(src_path, g_job_dir, g_job_name) == 0 || out_path(elf_path, "ide_out.elf") == 0 {
         job_error("error: the project's path is too long\n")
         return
     }

@@ -384,6 +384,10 @@ class App:
         open(p, "w").write(text)
         return p
 
+    def keys(self):
+        """The key files, wherever they are."""
+        return sorted(os.path.relpath(os.path.join(d, n), self.dir) for d, _, names in os.walk(self.dir) for n in names if n.startswith("apk-signing"))
+
     def get(self, name):
         p = os.path.join(self.files, name)
         return open(p).read() if os.path.exists(p) else None
@@ -1147,6 +1151,8 @@ def jobs(a):
     check("run: the program that the status bar names, also when it is in no tab", r, ["main.kr", "job 1 busy 0", "1"] * 2 + ["other.kr", "job 1 busy 0", "2"])
     for n in ("util.kr", "other.kr"): os.remove(os.path.join(a.files, n))
     a.put("main.kr", main)
+    check("run: the program is built outside what Android backs up", ([n for n in os.listdir(a.files) if n.endswith(".elf")], os.listdir(a.nb + "/out"), os.stat(a.nb + "/out").st_mode & 0o777),
+          ([], ["ide_out.elf"], 0o700))
     check("run: make", a.go("start", MAKE, "status"), ["THERE IS NO MAKE ON ANDROID"])
     r = a.go("start", RUN, "do", "state", elf=prog("not an ELF file" * 10))
     check("run: krc does not start", r[1], "run 3 exit 126")
@@ -1176,6 +1182,8 @@ def jobs(a):
     check("export: the same key again, without the announcement", (r[1], "BACK IT UP" in "".join(r), open(key).read()), ("run 2 exit 0", False, before))
     r = a.go("start", "noexport", APK, "do", "state", "con")
     check("export: cannot be copied to Downloads", (r[1], r[2][:25]), ("run 3 exit 1", "error: the APK was built,"))
+    check("export: nothing but the project is in its folder", (sorted(os.listdir(a.files)), sorted(os.listdir(a.nb + "/out"))),
+          (["_kyrbis_apk_entry.kr", "apk_wrapper.kr", "main.kr", "math_utils.kr", "primes.kr"], [*out, "ide_out.elf"]))
     r = a.go("start", "tpl=3", APK, "do", "state")
     native = [n for n in os.listdir(a.out) if n not in out]
     check("export: a NativeActivity is exported without the wrapper", (r[1], len(native), a.get("_kyrbis_apk_entry.kr") is not None), ("run 2 exit 0", 1, True))
@@ -1218,7 +1226,7 @@ def jobs(a):
     if os.getuid() != 0:
         os.chmod(key, 0)
         r = a.go("start", APK, "do", "state", "con")
-        check("export: a key that cannot be read is not replaced", (r[1], "cannot be read" in r[2], os.listdir(a.nb)), ("run 3 exit 1", True, ["apk-signing.key"]))
+        check("export: a key that cannot be read is not replaced", (r[1], "cannot be read" in r[2], a.keys()), ("run 3 exit 1", True, ["no_backup/apk-signing.key"]))
         os.chmod(key, 0o600)
     check("export: the key is as it was", open(key).read(), before)
     os.remove(os.path.join(a.files, "apk_wrapper.kr"))
@@ -1255,7 +1263,7 @@ def key_store(tmp, a):
     check("key: none yet", go(INFO, "key", BACKUP, "status", "do"), ["key 1 exists 0", "", "THE KEY COULD NOT BE COPIED", "job 0 busy 0"])
     fp = go("make")
     first = open(key).read()
-    check("key: made", (fp, len(first), os.listdir(nb)), ([info(key)], 65, ["apk-signing.key"]))
+    check("key: made", (fp, len(first), a.keys()), ([info(key)], 65, ["no_backup/apk-signing.key"]))
     check("key: only for the user", (os.stat(key).st_mode & 0o777, os.stat(nb).st_mode & 0o777), (0o600, 0o700))
     check("key: looked at", go(INFO, "do", "key"), ["job 3 busy 0", "key 2 exists 1", *fp])
     check("key: looked at once", go(INFO, "do", INFO, "do"), ["job 3 busy 0", "job 0 busy 0"])
@@ -1263,12 +1271,12 @@ def key_store(tmp, a):
     check("key: while a program runs", go("busy=1", INFO, "key", RESTORE, "status", NEWKEY, "status", "busy=0", "do", "panel=1", "act=0", "do", "key"),
           ["key 4 exists 1", "", *["BUSY: TRY AGAIN WHEN THE PROGRAM HAS ENDED"] * 2, "job 0 busy 0", "job 3 busy 0", "key 2 exists 1", *fp])
     r = go("make")
-    check("key: one that exists is never made again", (r, open(key).read(), os.listdir(nb)),
-          (["error: there is a signing key already; it was not replaced", ""], first, ["apk-signing.key"]))
+    check("key: one that exists is never made again", (r, open(key).read(), a.keys()),
+          (["error: there is a signing key already; it was not replaced", ""], first, ["no_backup/apk-signing.key"]))
     os.remove(key)
     r = go("intruder", "make")
-    check("key: nor one that appeared while krc was making it", (r[0][:37], open(key).read(), os.listdir(nb)),
-          ("error: there is a signing key already", "precious", ["apk-signing.key"]))
+    check("key: nor one that appeared while krc was making it", (r[0][:37], open(key).read(), a.keys()),
+          ("error: there is a signing key already", "precious", ["no_backup/apk-signing.key"]))
     open(key, "w").write(first)
 
     other = "%064X" % 0x1234567890ABCDEF
@@ -1277,7 +1285,7 @@ def key_store(tmp, a):
         r = go(INFO, "do", RESTORE, "do", "state", "con", "key")
         check(f"key: {what} refused, fingerprint kept", (r[1:3], r[3][:37], r[-1]),
               (["job 4 busy 0", "run 3 exit 0"], "error: this is not a usable signing k", *fp))
-        check(f"key: {what}: the old key is untouched", (open(key).read(), os.listdir(nb)), (first, ["apk-signing.key"]))
+        check(f"key: {what}: the old key is untouched", (open(key).read(), a.keys()), (first, ["no_backup/apk-signing.key"]))
     for what, text in (("no key", "hello"), ("half a key", other[:40])):
         clip(text)
         check(f"key: {what} on the clipboard", (go(RESTORE, "status", "do"), open(key).read()),
@@ -1285,8 +1293,8 @@ def key_store(tmp, a):
     clip(other)
     r = go(RESTORE, "do", "state", "con", INFO, "do", "key")
     ofp = info(key)
-    check("key: restored", (r[:5], r[-1], open(key).read(), os.listdir(nb)),
-          (["job 4 busy 0", "run 2 exit 0", "SIGNING KEY RESTORED", "Certificate SHA-256:", ofp], ofp, other + "\n", ["apk-signing.key"]))
+    check("key: restored", (r[:5], r[-1], open(key).read(), a.keys()),
+          (["job 4 busy 0", "run 2 exit 0", "SIGNING KEY RESTORED", "Certificate SHA-256:", ofp], ofp, other + "\n", ["no_backup/apk-signing.key"]))
     check("key: another key, another identity", ofp != fp[0] and len(ofp) == 64, True)
     check("key: on the disk, and so is its name", go("syncs", RESTORE, "syncs", "do", "syncs"), ["syncs 0", "syncs 1", "job 4 busy 0", "syncs 1"])
     check("key: nothing comes between the new key and the check", (go(RESTORE, RUN, "do", "do"), go(INFO, RUN, "do", "do"), go(NEWKEY, RUN, "do", "do")),
@@ -1295,51 +1303,51 @@ def key_store(tmp, a):
 
     open(new, "w").write("left from a crash")
     os.remove(key)
-    check("key: a half-written file from a crash does no harm", (len(go("make")[0]), os.listdir(nb)), (64, ["apk-signing.key"]))
+    check("key: a half-written file from a crash does no harm", (len(go("make")[0]), a.keys()), (64, ["no_backup/apk-signing.key"]))
     saved = open(key).read()
     open(key, "w").write(saved[:40])
     r = go(INFO, "do", "key", BACKUP, "status")
     check("key: a damaged key is not used", r, ["job 3 busy 0", "key 3 exists 1", "", "THE KEY COULD NOT BE COPIED"])
     r = go(NEWKEY, "do", "state", "con", "key")
     made = open(key).read()
-    check("key: a new one after damage, and the damaged file is kept", (r[:4], r[-1], open(os.path.join(nb, "apk-signing.bad01")).read(), sorted(os.listdir(nb))),
-          (["job 5 busy 0", "run 2 exit 0", "NEW SIGNING KEY MADE", "Certificate SHA-256:"], info(key), saved[:40], ["apk-signing.bad01", "apk-signing.key"]))
+    check("key: a new one after damage, and the damaged file is kept", (r[:4], r[-1], open(os.path.join(nb, "apk-signing.bad01")).read(), a.keys()),
+          (["job 5 busy 0", "run 2 exit 0", "NEW SIGNING KEY MADE", "Certificate SHA-256:"], info(key), saved[:40], ["no_backup/apk-signing.bad01", "no_backup/apk-signing.key"]))
     r = go(NEWKEY, "do", "con")
     check("key: a good key is not replaced by NEW KEY", (r[1], open(key).read()), ("The signing key is in order; it was not replaced.", made))
     open(key, "w").write("")
-    check("key: an empty file too, under the next name", (go(NEWKEY, "do")[0], sorted(os.listdir(nb))),
-          ("job 5 busy 0", ["apk-signing.bad01", "apk-signing.bad02", "apk-signing.key"]))
+    check("key: an empty file too, under the next name", (go(NEWKEY, "do")[0], a.keys()),
+          ("job 5 busy 0", ["no_backup/apk-signing.bad01", "no_backup/apk-signing.bad02", "no_backup/apk-signing.key"]))
     for n in ("1", "2"): os.remove(os.path.join(nb, "apk-signing.bad0" + n))
     open(key, "w").write(saved)
     if os.getuid() != 0:
         os.chmod(key, 0)
         check("key: one that cannot be read is not a missing one", go(INFO, "key")[0], "key 5 exists 2")
         r = go(INFO, NEWKEY, "do", "con")
-        check("key: nor is it put aside", (r[-1], os.listdir(nb)), ("error: the signing key could not be checked; nothing was changed", ["apk-signing.key"]))
+        check("key: nor is it put aside", (r[-1], a.keys()), ("error: the signing key could not be checked; nothing was changed", ["no_backup/apk-signing.key"]))
         os.chmod(key, 0o600)
         clip(other)
         os.chmod(nb, 0o500)
         check("key: folder not writable", (go(RESTORE, "status", "do"), open(key).read()), (["THE KEY COULD NOT BE SAVED", "job 0 busy 0"], saved))
         os.chmod(nb, 0o700)
-    check("key: full disk", (go("full", RESTORE, "status", "do"), open(key).read(), os.listdir(nb)),
-          (["THE KEY COULD NOT BE SAVED", "job 0 busy 0"], saved, ["apk-signing.key"]))
+    check("key: full disk", (go("full", RESTORE, "status", "do"), open(key).read(), a.keys()),
+          (["THE KEY COULD NOT BE SAVED", "job 0 busy 0"], saved, ["no_backup/apk-signing.key"]))
     broken = os.path.join(tmp, "broken.elf")
     open(broken, "wb").write(open(a.kelf, "rb").read()[:5000])
     r = go(INFO, "do", "key", NEWKEY, "do", "con", elf=broken)
-    check("key: krc does not start: a good key is not called damaged, nor put aside", (r[1], r[-1], open(key).read(), os.listdir(nb)),
-          ("key 5 exists 1", "error: the signing key could not be checked; nothing was changed", saved, ["apk-signing.key"]))
+    check("key: krc does not start: a good key is not called damaged, nor put aside", (r[1], r[-1], open(key).read(), a.keys()),
+          ("key 5 exists 1", "error: the signing key could not be checked; nothing was changed", saved, ["no_backup/apk-signing.key"]))
     # krc also ends with 1 when it has no memory, say
     one = os.path.join(tmp, "one.elf")
     open(one + ".kr", "w").write('fn main() -> u64 { println("out of memory"); return 1 }\n')
     krc("--arch=arm64", "--target=android", one + ".kr", "-o", one)
     r = go(INFO, "do", "key", NEWKEY, "do", "con", elf=one)
-    check("key: krc fails: a good key is not called damaged, nor put aside", (r[1], r[-1], open(key).read(), os.listdir(nb)),
-          ("key 5 exists 1", "error: the signing key could not be checked; nothing was changed", saved, ["apk-signing.key"]))
+    check("key: krc fails: a good key is not called damaged, nor put aside", (r[1], r[-1], open(key).read(), a.keys()),
+          ("key 5 exists 1", "error: the signing key could not be checked; nothing was changed", saved, ["no_backup/apk-signing.key"]))
     for bad in ("f" * 64, "ffffffff00000001" + "0" * 48, "0" * 64, "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", saved + "x", "x" * 200):
         open(key, "w").write(bad)
         r = go(INFO, "do", "key", NEWKEY, "do", "con", elf=one)
-        check(f"key: damaged ({bad[:8]}, {len(bad)}), and no new one can be made: it is put back", (r[1], r[-1], open(key).read(), os.listdir(nb)),
-              ("key 3 exists 1", "out of memory", bad, ["apk-signing.key"]))
+        check(f"key: damaged ({bad[:8]}, {len(bad)}), and no new one can be made: it is put back", (r[1], r[-1], open(key).read(), a.keys()),
+              ("key 3 exists 1", "out of memory", bad, ["no_backup/apk-signing.key"]))
     open(key, "w").write("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550")
     check("key: the last one there is", go(INFO, "do", "key", elf=one)[1], "key 5 exists 1")
     open(key, "w").write(saved)
@@ -1348,7 +1356,7 @@ def key_store(tmp, a):
     os.remove(new)
     os.remove(key)
     r = go("make", "key", elf=broken)
-    check("key: krc does not start", (r[0][:36], r[-2], os.listdir(nb)), ("error: this program was not started:", "key 0 exists 0", []))
+    check("key: krc does not start", (r[0][:36], r[-2], a.keys()), ("error: this program was not started:", "key 0 exists 0", []))
 
 
 def threads(tmp):
