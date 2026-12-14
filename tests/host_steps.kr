@@ -83,6 +83,7 @@ fn core_step(u64 s) -> u64 {
         act_now()
         return 1
     }
+    if ic_streq(s, "entry") != 0 { println_str(ide_entry_name()); return 1 }
     if ic_streq(s, "isbad") != 0 { println(f"bad {tab_bad(g_tab_cur)}"); return 1 }
     v = arg(s, "bad", rest); if v != 0 { tab_set_bad(g_tab_cur, 1); ide_say_unsaved(g_tab_cur, 0); return 1 }
     v = arg(s, "reuse", rest)                                        // all twelve tabs are in use, and this one is the first to go

@@ -278,12 +278,11 @@ fn mac_compile_and_run() {
     g_con_scroll = 0
     if ide_save_for_run() == 0 { return }
     ide_host_scan()
-    u64 entry = ide_pick_entry_tab()
     u8[512] cmd
     u64 p = ic_strcpy(cmd, "krc --arch=arm64 --target=macos ", 400)
     p = ic_strcat(cmd, p, g_mac_proj_dir, 430)
     p = ic_strcat(cmd, p, "/", 435)
-    p = ic_strcat(cmd, p, tab_fname(entry), 460)
+    p = ic_strcat(cmd, p, ide_entry_name(), 460)
     p = ic_strcat(cmd, p, " -o ", 470)
     p = ic_strcat(cmd, p, g_mac_proj_dir, 490)
     ic_strcat(cmd, p, "/ide_out 2>&1", 508)

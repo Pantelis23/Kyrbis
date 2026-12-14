@@ -750,7 +750,7 @@ fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
         ide_core_init(1) // mobile mode
         ic_strcpy(g_int_dir, load64(activity + 32), 512)
         ic_strcpy(g_data_dir, g_int_dir, 512)
-        ide_project_start()
+        apk_project_start(load64(activity + 40))
     }
 
     if g_krc_buf == 0 {

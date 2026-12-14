@@ -91,6 +91,12 @@ fn panel(u64 w, u64 h) -> u64 {
         ide_core_key(120, 0)
         if tab_len(g_tab_cur) != before { println("BAD typed behind the panel"); return 1 }
         ide_core_click(5, y);                panel_is("outside", 0, 0)
+        g_files_ui = 1; ide_core_click(w - 36 - 150, ic_bar_y() + 66 + 25)
+        if g_files_ui != 0 || g_prompt_mode != 4 || ic_streq(g_prompt_buf, "/sdcard/Download/") == 0 { println("BAD DIR"); return 1 }
+        ide_core_render(fb, w, h)
+        g_files_ui = 1; g_prompt_mode = 0; ide_core_click(w - 36 - 60, ic_bar_y() + 66 + 25)
+        if g_files_ui != 0 || g_prompt_mode != 2 { println("BAD + NEW"); return 1 }
+        g_prompt_mode = 0; g_act_flags = 0
         st = st + 1
     }
     // Wrapped text: every word is drawn, no line is wider than asked

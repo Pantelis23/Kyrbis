@@ -50,6 +50,7 @@ fn job_start(u64 kind) {
     ic_memcpy(g_job_src, tab_buf(t), g_job_len)
     store8(g_job_src + g_job_len, 0)
     ic_strcpy(g_job_name, tab_fname(t), 128)
+    if kind == JOB_RUN { ic_strcpy(g_job_name, ide_entry_name(), 128) }        // it need not be in a tab
     ic_strcpy(g_job_dir, g_data_dir, 512)
     if kind == JOB_APK { g_job_wrap = ide_builtin_wrapper(g_job_wlen) }
     job_give(kind)

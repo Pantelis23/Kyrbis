@@ -451,10 +451,9 @@ fn win_compile_and_run() {
     if ide_save_for_run() == 0 { return }
     ide_host_scan()
 
-    u64 entry = ide_pick_entry_tab()
     u8[512] cmd
     u64 p = ic_strcpy(cmd, "krc.exe --arch=x86_64 --target=windows workspace\\", 400)
-    p = ic_strcat(cmd, p, tab_fname(entry), 460)
+    p = ic_strcat(cmd, p, ide_entry_name(), 460)
     ic_strcat(cmd, p, " -o workspace\\ide_out.exe", 508)
 
     u64[1] c_exit

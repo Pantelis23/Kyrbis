@@ -671,12 +671,11 @@ fn lx_compile_and_run() {
     if ide_save_for_run() == 0 { return }
     ide_host_scan()
 
-    u64 entry = ide_pick_entry_tab()
     u8[512] src_path
     u8[512] bin_path
     u64 p = ic_strcpy(src_path, g_proj_dir, 400)
     p = ic_strcat(src_path, p, "/", 405)
-    ic_strcat(src_path, p, tab_fname(entry), 500)
+    ic_strcat(src_path, p, ide_entry_name(), 500)
 
     p = ic_strcpy(bin_path, g_proj_dir, 420)
     ic_strcat(bin_path, p, "/ide_out", 500)

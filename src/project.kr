@@ -177,6 +177,25 @@ fn ide_host_enter(u64 dir) -> u64 {
     return 0
 }
 
+// The folder that the program begins with: KernRift's own source, when its src folder was copied to kr/src in the app's
+// folder on the shared storage (`ext`; that main.kr is too large for a tab), else the private one.
+fn apk_project_start(u64 ext) {
+    u8[512] dir
+    if ext != 0 {
+        if load8(ext) != 0 && proj_path(dir, ext, "kr/src/main.kr") != 0 && access(dir, 4) == 0 {
+            proj_path(dir, ext, "kr/src")
+            if ide_host_enter(dir) != 0 {
+                u64 pick = ide_project_pick()             // closes the example's tabs, which do not belong there
+                ide_host_open("lexer.kr")
+                ide_host_open("bcj.kr")
+                if g_tab_cnt == 0 { ide_host_open(pick); ide_project_opened() } else { store8(g_status_msg, 0) }
+                return
+            }
+        }
+    }
+    ide_project_start()
+}
+
 fn ide_host_delete(u64 nm) {
     u8[512] p1
     if proj_path(p1, g_data_dir, nm) != 0 { unlink(p1) }

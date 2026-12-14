@@ -707,6 +707,13 @@ fn ide_pick_entry_tab() -> u64 {
     return g_tab_cur
 }
 
+// The file that RUN compiles. A main.kr that is in the folder but in no tab, as it may be too large for one, comes after
+// the active tab.
+fn ide_entry_name() -> u64 {
+    if ide_tab_has_main(g_tab_cur) == 0 && ide_name_listed("main.kr") != 0 { return "main.kr" }
+    return tab_fname(ide_pick_entry_tab())
+}
+
 // Bytes in the UTF-8 character at `s` (at most `n` are there); 0 when it is not one.
 fn ic_utf8_len(u64 s, u64 n) -> u64 {
     if n == 0 { return 0 }
@@ -4110,7 +4117,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
     sp = ic_strcat(sbar, sp, "  |  ", 190)
     sp = ic_append_u64(sbar, sp, tot_lines, 190)
     sp = ic_strcat(sbar, sp, " lines  |  Entry: ", 190)
-    sp = ic_strcat(sbar, sp, tab_fname(ide_pick_entry_tab()), 190)
+    sp = ic_strcat(sbar, sp, ide_entry_name(), 190)
     if g_is_mobile == 0 {
         ic_strcat(sbar, sp, "  |  F2 Rename  Ctrl+F Find  Ctrl+Z Undo", 195)
     }
@@ -4123,7 +4130,10 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_rect(mx - 1, my - 1, mw + 2, mh + 2, 0x30363D, 255)
         ic_rect(mx, my, mw, mh, 0x161B22, 255)
         ic_rect(mx, my, mw, 50, 0x21262D, 255)
-        ic_text(mx + 18, my + 33, "PROJECT FILES & TEMPLATES", f24, 256, 0xE6EDF3)
+        ic_text_clip(mx + 18, my + 33, mx + mw - 194, "PROJECT FILES & TEMPLATES", f24, 256, 0xE6EDF3)
+        ic_rect(mx + mw - 186, my + 9, 76, 32, 0x1F6FEB, 255)
+        u64 dw = kr_fb_measure_text(fn16, "DIR", 256)
+        ic_text(mx + mw - 186 + (76 - dw) / 2, my + 31, "DIR", fn16, 256, 0xFFFFFF)
         ic_rect(mx + mw - 102, my + 9, 90, 32, 0x238636, 255)
         u64 nw = kr_fb_measure_text(fn16, "+ NEW", 256)
         ic_text(mx + mw - 102 + (90 - nw) / 2, my + 31, "+ NEW", fn16, 256, 0xFFFFFF)
@@ -4404,6 +4414,11 @@ fn ide_core_click(i64 x, i64 y) {
             g_files_ui = 0
             g_key_ui = 1
             g_act_flags = g_act_flags | 32768
+            return
+        }
+        if x >= mx + mw - 186 && x < mx + mw - 108 && y <= my + 50 {
+            g_files_ui = 0
+            if g_is_mobile != 0 { ic_prompt_open(4, "/sdcard/Download/") } else { ic_prompt_open(4, ide_host_dir()) }
             return
         }
         if x >= mx + mw - 102 && y <= my + 50 {

@@ -135,6 +135,7 @@ fn step(u64 s) {
     u64 v = 0
     if core_step(s) != 0 { return }
     if ic_streq(s, "start") != 0 { ic_strcpy(g_data_dir, g_int_dir, 512); ide_project_start(); return }
+    v = arg(s, "begin", rest); if v != 0 { ic_strcpy(g_data_dir, g_int_dir, 512); apk_project_start(v); return }
     if ic_streq(s, "do") != 0 { println(f"job {job_do(alloc(16384))} busy {g_run_busy}"); return }
     if ic_streq(s, "full") != 0 {
         u64[4] ign; ign[0] = 1; ign[1] = 0; ign[2] = 0; ign[3] = 0
