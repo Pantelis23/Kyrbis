@@ -3681,7 +3681,7 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
         ic_text(532 + (174 - rw) / 2, b_y + 28, rlbl, f24, 256, 0xFFFFFF)
     } else {
         ic_text(16, b_y + 28, "Kyrbis", f24, 256, 0xE6EDF3)
-        ic_text(182, b_y + 25, "v0.8 Sovereign Workbench", fn16, 256, 0x8B949E)
+        ic_text(182, b_y + 25, "v0.9 Sovereign Workbench", fn16, 256, 0x8B949E)
 
         i64 rx = g_cw - 140
         u64 rbg = 0x238636

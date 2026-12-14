@@ -2,7 +2,7 @@
 
 All notable changes to **Kyrbis** are documented in this file.
 
-## Unreleased
+## [v0.9.0] — 2026-12-14
 
 - **Programs are checked before they run (Android).** The loader used to look at little more than the ELF magic. It now checks the whole file before mapping any of it: class, machine, program header table, every segment's file and memory range (without integer overflow), overlaps, page sharing, W+X, the entry point, and that the program needs no library or relocation. A refused program gives the reason in the console.
 - The program's pages get exactly the access the file asks for, gaps get none, and the kernel's real page size is used (16 KiB devices). The child process no longer inherits the Android runtime's signal handlers or open files.
