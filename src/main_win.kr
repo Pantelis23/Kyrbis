@@ -224,7 +224,11 @@ fn ide_host_save(u64 name, u64 buf, u64 len, u64 fresh) -> u64 {
         store64(args + 24, 0)
         store64(args + 32, 0)
         store64(args + 40, 0)
-        if (w64_call(p_ReplaceFileA, args, 6) & 0xFFFFFFFF) == 0 { ok = 0 }
+        if (w64_call(p_ReplaceFileA, args, 6) & 0xFFFFFFFF) == 0 {
+            // It may fail after the old file has lost its name. Then the new one is the only one there is.
+            if win_exists(path) != 0 { ok = 0 }
+            else if (w64_c2(p_MoveFileA, tmp, path) & 0xFFFFFFFF) == 0 { return 3 }
+        }
     }
     if ok == 0 { w64_c1(p_DeleteFileA, out) }
     return ok

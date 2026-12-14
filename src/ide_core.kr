@@ -386,7 +386,8 @@ fn ide_tab_close(u64 idx) {
 //
 // The shell does the file access, with names relative to the project's folder:
 //   ide_host_save(name, buf, len, fresh)   1 = the whole file is written. With fresh = 1 it must not exist yet: then
-//                                          2 = it does, and it was not changed
+//                                          2 = it does, and it was not changed. 0 = failed, and the old file is
+//                                          there; 3 = failed, and it is damaged
 //   ide_host_exists(name)                  1 = there is a file or folder of that name, also one that is not listed
 //   ide_host_rename(old, new)              1 = done; `new` is never replaced
 //   ide_host_open(name)                    reads the file into a tab, or says in the status line why not
@@ -402,6 +403,7 @@ fn ide_save_tab(u64 i) -> u64 {
     u64 sp = ic_strcpy(g_status_msg, "COULD NOT SAVE ", 150)
     sp = ic_strcat(g_status_msg, sp, tab_fname(i), 150)
     if r == 2 { ic_strcat(g_status_msg, sp, ": THAT FILE EXISTS, RENAME THIS ONE", 158) }
+    if r == 3 { ic_strcat(g_status_msg, sp, ": THE FILE IS DAMAGED, ONLY THIS TAB HAS THE TEXT", 158) }
     return r
 }
 
@@ -626,6 +628,11 @@ fn ide_open_requested() {
     g_pending_goto_line = 0
 }
 
+fn ide_name_fits(u64 name) -> u64 {
+    if ic_strlen(name) > 123 || ide_name_ok(name) == 0 { return 0 }
+    return ide_name_taken(name)
+}
+
 // krc names a file with the project's folder in front. Makes `name` the name it has in the project; 0 = it is not one of
 // the project's files.
 fn ide_name_from_krc(u64 name) -> u64 {
@@ -633,8 +640,9 @@ fn ide_name_from_krc(u64 name) -> u64 {
     u64 i = 0
     while load8(name + i) != 0 { if load8(name + i) == 92 { store8(name + i, 47) } i = i + 1 }
     u64 p = 0
-    while load8(d) == 46 && load8(d + 1) == 47 { d = d + 2 }
-    while load8(name + p) == 46 && load8(name + p + 1) == 47 { p = p + 2 }
+    while load8(d) == 46 && load8(d + 1) == 47 { d = d + 2; while load8(d) == 47 { d = d + 1 } }
+    while load8(name + p) == 46 && load8(name + p + 1) == 47 { p = p + 2; while load8(name + p) == 47 { p = p + 1 } }
+    u64 whole = p
     u64 n = ic_strlen(d)
     while n > 1 && load8(d + n - 1) == 47 { n = n - 1 }
     i = 0
@@ -642,11 +650,16 @@ fn ide_name_from_krc(u64 name) -> u64 {
     if n > 0 && i == n && load8(name + p + n) == 47 { p = p + n }
     else if load8(name + p) == 47 { return 0 }
     while load8(name + p) == 47 || (load8(name + p) == 46 && load8(name + p + 1) == 47) { p = p + 1 }
-    i = 0
-    while load8(name + p + i) != 0 { store8(name + i, load8(name + p + i)); i = i + 1 }
-    store8(name + i, 0)
-    if i > 123 || ide_name_ok(name) == 0 { return 0 }
-    return ide_name_taken(name)
+    // make names a file without the project's folder, which may have a folder of the same name inside
+    u8[128] full
+    ic_strcpy(full, name + p, 128)
+    u64 fit = ide_name_fits(name + p)
+    if fit == 0 && whole != p {
+        ic_strcpy(full, name + whole, 128)
+        fit = ide_name_fits(name + whole)
+    }
+    if fit != 0 { ic_strcpy(name, full, 128) }
+    return fit
 }
 
 // At the start: opens the project that is in the folder. The example project is in the tabs; it is written only into a
@@ -1501,7 +1514,11 @@ fn ide_core_init(u64 is_mobile) {
 
 fn ide_proj_clear() { g_proj_cnt = 0; g_proj_scroll = 0 }
 fn ide_proj_add(u64 fname) {
-    if g_proj_cnt >= 128 || g_proj_pool == 0 { return }
+    if g_proj_pool == 0 { return }
+    if g_proj_cnt >= 128 {                                // the one that opens first is always listed
+        if ic_streq(fname, "main.kr") != 0 { ic_strcpy(g_proj_pool + 127 * 128, fname, 124) }
+        return
+    }
     ic_strcpy(g_proj_pool + g_proj_cnt * 128, fname, 124)
     g_proj_cnt = g_proj_cnt + 1
 }

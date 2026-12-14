@@ -25,6 +25,8 @@ extern fn close(i64 fd) -> i32
 extern fn fsync(i64 fd) -> i32
 extern fn ftruncate(i64 fd, u64 n) -> i32
 extern fn fchmod(i64 fd, u64 mode) -> i32
+extern fn fstat(i64 fd, u64 st) -> i32
+extern fn umask(u64 mask) -> u32
 extern fn stat(u64 path, u64 st) -> i32
 extern fn realpath(u64 path, u64 out1024) -> u64
 extern fn mkdir(u64 path, u64 mode) -> i32
@@ -119,13 +121,19 @@ fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
 }
 
 // ---- What save_over.kr wants ----
-// open() takes the mode as a variable argument, which Apple's arm64 reads from the stack: it does not get ours. The files
-// that save_over.kr makes get theirs from lx_fchmod.
+// open() takes the mode as a variable argument, which Apple's arm64 reads from the stack: it does not get ours, so a new
+// file gets its mode afterwards. Where modes cannot be set, the file has one that the disk gives to all.
 fn lx_open(u64 path, u64 flags, u64 mode) -> i64 {
     u64 fl = flags & 3                                    // O_WRONLY, O_RDWR
     if (flags & 0x40) != 0 { fl = fl | 0x200 }            // O_CREAT
     if (flags & 0x80) != 0 { fl = fl | 0x800 }            // O_EXCL
-    return open(path, fl, mode)
+    i64 fd = open(path, fl, mode)
+    if fd >= 0 && (flags & 0x40) != 0 {
+        u64 mask = umask(0)
+        umask(mask)
+        fchmod(fd, mode & (0xFFF - (mask & 0xFFF)))
+    }
+    return fd
 }
 fn lx_read(i64 fd, u64 b, u64 n) -> i64        { return read(fd, b, n) }
 fn lx_write(i64 fd, u64 b, u64 n) -> i64       { return write(fd, b, n) }
@@ -138,10 +146,18 @@ fn lx_unlink(u64 path) -> i64                  { return unlink(path) }
 fn lx_rename(u64 a, u64 b) -> i64              { return rename(a, b) }
 fn lx_access(u64 path, u64 how) -> i64         { return access(path, how) }
 fn lx_exists(u64 path) -> u64                  { if access(path, 0) == 0 { return 1 } return 0 }
-fn lx_real(u64 path, u64 out1024, u64 out_mode) -> u64 {
+fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
+    u8[256] st
+    if fstat(fd, st) != 0 || load32(st + 16) != uid || load32(st + 20) != gid { return 0 }
+    return 1
+}
+fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     u8[256] st
     if stat(path, st) != 0 || realpath(path, out1024) == 0 || ic_strlen(out1024) >= 1000 { return 0 }
-    store64(out_mode, load16(st + 4) & 0xFFF)             // st_mode, after the 32-bit st_dev
+    store64(out4 + 0, load16(st + 4) & 0xFFF)             // st_mode, after the 32-bit st_dev
+    store64(out4 + 8, load16(st + 6))                     // st_nlink
+    store64(out4 + 16, load32(st + 16))                   // st_uid
+    store64(out4 + 24, load32(st + 20))                   // st_gid
     return 1
 }
 
@@ -363,36 +379,59 @@ fn mac_search_disk_project() {
     dealloc(tmp)
 }
 
-// Parse "NSPoint: {x, y}" from [ev valueForKey:@"locationInWindow"].description
-fn mac_event_xy(u64 ev, u64 sel_vfk, u64 sel_desc, u64 sel_utf8, u64 k_loc, i64 win_h, u64 out_xy) {
-    store64(out_xy + 0, 0); store64(out_xy + 8, 0)
-    u64 val = call_ptr(p_objc_msgSend, ev, sel_vfk, k_loc)
-    if val == 0 { return }
+// The whole numbers in the description of a point or rectangle, "NSPoint: {x, y}" or "NSRect: {{x, y}, {w, h}}": call_ptr
+// cannot take them as the floating-point results that they are. 1 = all were there.
+fn mac_numbers(u64 val, u64 sel_desc, u64 sel_utf8, u64 out, u64 count) -> u64 {
+    u64 k = 0
+    while k < count { store64(out + k * 8, 0); k = k + 1 }
+    if val == 0 { return 0 }
     u64 ds = call_ptr(p_objc_msgSend, val, sel_desc)
-    if ds == 0 { return }
-    u64 utf = call_ptr(p_objc_msgSend, ds, sel_utf8)
-    if utf == 0 { return }
-    u64 p = 0
-    while load8(utf + p) != 0 && load8(utf + p) != 123 { p = p + 1 }
-    if load8(utf + p) != 123 { return }
-    p = p + 1
-    i64 x = 0; i64 sx = 1
-    if load8(utf + p) == 45 { sx = 0 - 1; p = p + 1 }
-    while load8(utf + p) >= 48 && load8(utf + p) <= 57 { x = x * 10 + (load8(utf + p) - 48); p = p + 1 }
-    while load8(utf + p) != 0 && load8(utf + p) != 44 { p = p + 1 }
-    if load8(utf + p) != 44 { return }
-    p = p + 1
-    while load8(utf + p) == 32 { p = p + 1 }
-    i64 y = 0; i64 sy = 1
-    if load8(utf + p) == 45 { sy = 0 - 1; p = p + 1 }
-    while load8(utf + p) >= 48 && load8(utf + p) <= 57 { y = y * 10 + (load8(utf + p) - 48); p = p + 1 }
-    i64 cx = x * sx
-    i64 cy = win_h - (y * sy)
+    if ds == 0 { return 0 }
+    u64 s = call_ptr(p_objc_msgSend, ds, sel_utf8)
+    if s == 0 { return 0 }
+    while load8(s) != 0 && load8(s) != 123 { s = s + 1 }                  // {
+    k = 0
+    while load8(s) != 0 && k < count {
+        u64 c = load8(s)
+        if c == 45 || (c >= 48 && c <= 57) {
+            i64 v = 0
+            if c == 45 { s = s + 1 }
+            while load8(s) >= 48 && load8(s) <= 57 { v = v * 10 + (load8(s) - 48); s = s + 1 }
+            if c == 45 { v = 0 - v }
+            store64(out + k * 8, v)
+            k = k + 1
+            while load8(s) != 0 && load8(s) != 44 && load8(s) != 125 { s = s + 1 }     // up to , or }: 1.5, 1e-05
+        } else { s = s + 1 }
+    }
+    if k < count { return 0 }
+    return 1
+}
+
+// Where the mouse is, from the top left of the content. 0 = above it, in the title bar.
+fn mac_event_xy(u64 ev, u64 sel_vfk, u64 sel_desc, u64 sel_utf8, u64 k_loc, i64 win_h, u64 out_xy) -> u64 {
+    mac_numbers(call_ptr(p_objc_msgSend, ev, sel_vfk, k_loc), sel_desc, sel_utf8, out_xy, 2)
+    i64 cx = load64(out_xy)
+    i64 up = load64(out_xy + 8)
+    i64 cy = win_h - up
+    u64 inside = 1
     if cx < 0 { cx = 0 }
-    if cy < 0 { cy = 0 }
+    if cy < 0 { cy = 0; inside = 0 }
     store64(out_xy + 0, cx)
     store64(out_xy + 8, cy)
+    return inside
 }
+
+fn mac_set_size(u64 win, u64 key, f64 w, f64 h) {
+    // call_ptr gives no floating-point arguments to a C function on ARM64, so a size goes in as an object
+    f64[2] size
+    size[0] = w
+    size[1] = h
+    u64 v = call_ptr(p_objc_msgSend, mac_cls("NSValue"), mac_sel("valueWithBytes:objCType:"), size, "{CGSize=dd}")
+    call_ptr(p_objc_msgSend, win, mac_sel("setValue:forKey:"), v, mac_nsstr(key))
+}
+
+// Quit in the Dock, and logging out: 1 = yes, 0 = not now. Without it the program is ended and nothing is saved.
+fn mac_should_terminate(u64 self, u64 sel, u64 sender) -> u64 { return ide_quit() }
 
 // ---- Entrypoint ----
 
@@ -427,14 +466,27 @@ fn main() -> i64 {
     // 2. Initialize NSApplication
     u64 app = call_ptr(p_objc_msgSend, mac_cls("NSApplication"), mac_sel("sharedApplication"))
     call_ptr(p_objc_msgSend, app, mac_sel("setActivationPolicy:"), 0)
+    u64 p_class = dlsym(h_objc, "objc_allocateClassPair")
+    u64 p_method = dlsym(h_objc, "class_addMethod")
+    u64 p_ready = dlsym(h_objc, "objc_registerClassPair")
+    u64 dcls = 0
+    if p_class != 0 && p_method != 0 && p_ready != 0 { dcls = call_ptr(p_class, mac_cls("NSObject"), "KyrbisDelegate", 0) }
+    if dcls != 0 {
+        call_ptr(p_method, dcls, mac_sel("applicationShouldTerminate:"), fn_addr("mac_should_terminate"), "Q@:@")
+        call_ptr(p_ready, dcls)
+        u64 dlg = call_ptr(p_objc_msgSend, call_ptr(p_objc_msgSend, dcls, mac_sel("alloc")), mac_sel("init"))
+        call_ptr(p_objc_msgSend, app, mac_sel("setDelegate:"), dlg)
+    }
     call_ptr(p_objc_msgSend, app, mac_sel("finishLaunching"))
 
     // 3. Create NSWindow (1280x800, Titled|Closable|Miniaturizable|Resizable = 15, Buffered = 2)
     u64 win_w = 1280
     u64 win_h = 800
     u64 win = call_ptr(p_objc_msgSend, mac_cls("NSWindow"), mac_sel("alloc"))
-    f64 rx = 100.0; f64 ry = 100.0; f64 rw = 1280.0; f64 rh = 800.0
-    win = call_ptr(p_objc_msgSend, win, mac_sel("initWithContentRect:styleMask:backing:defer:"), rx, ry, rw, rh, 15, 2, 0)
+    win = call_ptr(p_objc_msgSend, win, mac_sel("init"))
+    call_ptr(p_objc_msgSend, win, mac_sel("setStyleMask:"), 15)
+    mac_set_size(win, "contentMinSize", 480.0, 360.0)
+    mac_set_size(win, "contentSize", 1280.0, 800.0)
     call_ptr(p_objc_msgSend, win, mac_sel("setTitle:"), mac_nsstr("Kyrbis"))
     call_ptr(p_objc_msgSend, win, mac_sel("setReleasedWhenClosed:"), 0)       // it is asked afterwards, and may come back
     call_ptr(p_objc_msgSend, win, mac_sel("center"))
@@ -447,7 +499,8 @@ fn main() -> i64 {
     u64 layer = call_ptr(p_objc_msgSend, view, mac_sel("layer"))
 
     u64 cs = call_ptr(p_cg_cs_rgb)
-    u64 fb = alloc(win_w * win_h * 4)
+    u64 fb_cap = win_w * win_h * 4
+    u64 fb = alloc(fb_cap)
     u64 mode_def = mac_nsstr("kCFRunLoopDefaultMode")
     u64 past = call_ptr(p_objc_msgSend, mac_cls("NSDate"), mac_sel("distantPast"))
 
@@ -460,19 +513,34 @@ fn main() -> i64 {
     u64 sel_utf8 = mac_sel("UTF8String")
     u64 sel_vis  = mac_sel("isVisible")
     u64 sel_mini = mac_sel("isMiniaturized")
+    u64 sel_hide = mac_sel("isHidden")
     u64 sel_setc = mac_sel("setContents:")
     u64 sel_vfk  = mac_sel("valueForKey:")
     u64 sel_desc = mac_sel("description")
     u64 sel_cgev = mac_sel("CGEvent")
     u64 k_loc    = mac_nsstr("locationInWindow")
+    u64 k_bounds = mac_nsstr("bounds")
     u64[2] mxy
+    u64[4] rect
 
     // 5. Main Event + Render Loop
     while g_mac_running != 0 {
-        // Closed, not only put away in the Dock
-        if (call_ptr(p_objc_msgSend, win, sel_vis) & 0xFF) == 0 && (call_ptr(p_objc_msgSend, win, sel_mini) & 0xFF) == 0 {
+        // Closed, not only put away in the Dock or hidden
+        if (call_ptr(p_objc_msgSend, win, sel_vis) & 0xFF) == 0 && (call_ptr(p_objc_msgSend, win, sel_mini) & 0xFF) == 0 && (call_ptr(p_objc_msgSend, app, sel_hide) & 0xFF) == 0 {
             if ide_quit() != 0 { break }
             call_ptr(p_objc_msgSend, win, mac_sel("makeKeyAndOrderFront:"), 0)
+        }
+
+        // The screen may be smaller than the size asked for, and the window can be resized
+        if mac_numbers(call_ptr(p_objc_msgSend, view, sel_vfk, k_bounds), sel_desc, sel_utf8, rect, 4) != 0 {
+            if rect[2] >= 480 && rect[3] >= 360 && rect[2] <= 16384 && rect[3] <= 16384 {
+                win_w = rect[2]; win_h = rect[3]
+                if win_w * win_h * 4 > fb_cap {
+                    dealloc(fb)
+                    fb_cap = win_w * win_h * 4
+                    fb = alloc(fb_cap)
+                }
+            }
         }
 
         while 1 == 1 {
@@ -481,15 +549,17 @@ fn main() -> i64 {
             u64 etype = call_ptr(p_objc_msgSend, ev, sel_type)
             if etype == 1 {
                 // NSEventTypeLeftMouseDown
-                mac_event_xy(ev, sel_vfk, sel_desc, sel_utf8, k_loc, win_h, mxy)
-                ide_core_pointer(0, load64(mxy + 0), load64(mxy + 8))
+                if mac_event_xy(ev, sel_vfk, sel_desc, sel_utf8, k_loc, win_h, mxy) != 0 { ide_core_pointer(0, load64(mxy + 0), load64(mxy + 8)) }
+                call_ptr(p_objc_msgSend, app, sel_send, ev)             // the title bar, its buttons and the edges
             } else if etype == 6 {
                 // NSEventTypeLeftMouseDragged
                 mac_event_xy(ev, sel_vfk, sel_desc, sel_utf8, k_loc, win_h, mxy)
                 ide_core_pointer(1, load64(mxy + 0), load64(mxy + 8))
+                call_ptr(p_objc_msgSend, app, sel_send, ev)
             } else if etype == 2 {
                 // NSEventTypeLeftMouseUp
                 ide_core_pointer(2, 0, 0)
+                call_ptr(p_objc_msgSend, app, sel_send, ev)
             } else if etype == 22 {
                 // NSEventTypeScrollWheel
                 mac_event_xy(ev, sel_vfk, sel_desc, sel_utf8, k_loc, win_h, mxy)

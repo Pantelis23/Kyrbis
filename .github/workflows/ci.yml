@@ -130,9 +130,12 @@ jobs:
           cd dist
           sha256sum kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${{ github.repository }}" \
-            kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 LICENSE NOTICE SHA256SUMS.txt \
-            --draft --verify-tag \
-            --title "Kyrbis ${GITHUB_REF_NAME}" \
-            --generate-notes
+          FILES=(kyrbis kyrbis_arm64 kyrbis.exe kyrbis_macos_arm64 LICENSE NOTICE SHA256SUMS.txt)
+          # This job run again: the draft is there already. What is published is not changed.
+          DRAFTS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.tag_name == env.GITHUB_REF_NAME) | .draft')
+          case "$DRAFTS" in
+            "") gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${FILES[@]}" \
+                  --draft --verify-tag --title "Kyrbis $GITHUB_REF_NAME" --generate-notes;;
+            true) gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${FILES[@]}" --clobber;;
+            *) echo "::error::$GITHUB_REF_NAME is published, or has more than one draft"; exit 1;;
+          esac

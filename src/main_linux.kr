@@ -53,6 +53,10 @@ fn lx_mkdir(u64 path, u64 mode) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(34, 0 - 100, path, mode, 0, 0, 0) }
     return syscall_raw(83, path, mode, 0, 0, 0, 0)
 }
+fn lx_rmdir(u64 path) -> i64 {
+    if get_arch_id() == 2 { return syscall_raw(35, 0 - 100, path, 0x200, 0, 0, 0) }
+    return syscall_raw(84, path, 0, 0, 0, 0, 0)
+}
 fn lx_rename(u64 oldp, u64 newp) -> i64 {
     if get_arch_id() == 2 { return syscall_raw(38, 0 - 100, oldp, 0 - 100, newp, 0, 0) }
     return syscall_raw(82, oldp, newp, 0, 0, 0, 0)
@@ -69,24 +73,36 @@ fn lx_exists(u64 path) -> u64 {
     if lx_access(path, 0) == 0 { return 1 }
     return 0
 }
-// The file behind `path`, without links, and its permissions. 0 = there is none.
-fn lx_real(u64 path, u64 out1024, u64 out_mode) -> u64 {
+// Permissions, number of names, owner and group of an open file
+fn lx_stat4(i64 fd, u64 out4) -> i64 {
+    u8[256] st
+    i64 r = 0
+    if get_arch_id() == 2 {
+        r = syscall_raw(80, fd, st, 0, 0, 0, 0)
+        store64(out4 + 0, load32(st + 16) & 0xFFF); store64(out4 + 8, load32(st + 20))
+        store64(out4 + 16, load32(st + 24)); store64(out4 + 24, load32(st + 28))
+        return r
+    }
+    r = syscall_raw(5, fd, st, 0, 0, 0, 0)
+    store64(out4 + 0, load32(st + 24) & 0xFFF); store64(out4 + 8, load64(st + 16))
+    store64(out4 + 16, load32(st + 28)); store64(out4 + 24, load32(st + 32))
+    return r
+}
+fn lx_owned(i64 fd, u64 uid, u64 gid) -> u64 {
+    u64[4] st
+    if lx_stat4(fd, st) != 0 || st[2] != uid || st[3] != gid { return 0 }
+    return 1
+}
+// The file behind `path`, without links, and what lx_stat4 says about it. 0 = there is none.
+fn lx_real(u64 path, u64 out1024, u64 out4) -> u64 {
     i64 fd = lx_open(path, 0x280000, 0)     // O_PATH|O_CLOEXEC
     if fd < 0 { return 0 }
     u8[32] link
     ic_append_u64(link, ic_strcpy(link, "/proc/self/fd/", 30), fd, 30)
-    u8[256] st
     i64 n = 0
-    i64 r = 0
-    if get_arch_id() == 2 {
-        r = syscall_raw(80, fd, st, 0, 0, 0, 0)
-        store64(out_mode, load32(st + 16) & 0xFFF)
-        n = syscall_raw(78, 0 - 100, link, out1024, 1024, 0, 0)
-    } else {
-        r = syscall_raw(5, fd, st, 0, 0, 0, 0)
-        store64(out_mode, load32(st + 24) & 0xFFF)
-        n = syscall_raw(89, link, out1024, 1024, 0, 0, 0)
-    }
+    i64 r = lx_stat4(fd, out4)
+    if get_arch_id() == 2 { n = syscall_raw(78, 0 - 100, link, out1024, 1024, 0, 0) }
+    else { n = syscall_raw(89, link, out1024, 1024, 0, 0, 0) }
     lx_close(fd)
     if r < 0 || n <= 0 || n >= 1000 { return 0 }
     store8(out1024 + n, 0)
@@ -369,7 +385,9 @@ fn lx_scan_dir_rec(u64 base, u64 rel, u64 depth) -> u64 {
         fp = ic_strcat(full, fp, "/", 405)
         ic_strcat(full, fp, rel, 500)
     }
-    i64 fd = lx_open(full, 0x10000, 0) // O_RDONLY | O_DIRECTORY
+    u64 as_dir = 0x10000                    // O_DIRECTORY
+    if get_arch_id() == 2 { as_dir = 0x4000 }
+    i64 fd = lx_open(full, as_dir, 0)
     if fd < 0 { return 0 }
     u64 ok = 1
     u64 dbuf = alloc(8192)
@@ -490,6 +508,11 @@ fn ide_host_rename(u64 old_nm, u64 new_nm) -> u64 {
     return 1
 }
 
+fn ide_host_rmdir(u64 nm) {
+    u8[512] p1
+    lx_path(p1, nm)
+    lx_rmdir(p1)
+}
 fn ide_host_delete(u64 nm) {
     u8[512] p1
     lx_path(p1, nm)

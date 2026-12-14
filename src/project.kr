@@ -33,6 +33,11 @@ fn apk_sync_dir(u64 dir) {
     if fd >= 0 { fsync(fd); close(fd) }
 }
 
+fn ide_host_rmdir(u64 name) {
+    u8[512] path
+    if proj_path(path, g_data_dir, name) != 0 { rmdir(path) }
+}
+
 fn ide_host_exists(u64 name) -> u64 {
     u8[512] path
     if proj_path(path, g_data_dir, name) == 0 { return 0 }

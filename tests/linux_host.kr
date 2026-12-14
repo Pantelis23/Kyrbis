@@ -1,6 +1,6 @@
 // tests/linux_host.kr -- the Linux program without its window, for run_checks.py, which renames its main():
-//   linux_host <project folder> <step>...      steps: start, full (no file can grow past 4096 bytes), act=<n>, and those
-//                                              of host_steps.kr
+//   linux_host <project folder> <step>...      steps: start, full (no file can grow past 4096 bytes), deny=<n>[=<k>] (x86_64:
+//                                              system call n fails from here on; with k only when its third argument is k), act=<n>, and those of host_steps.kr
 import "../src/main_linux.kr"
 import "host_steps.kr"
 
@@ -37,7 +37,27 @@ fn step(u64 s) {
         h_sys(160, 164, 1, lim, 0, 0)                  // RLIMIT_FSIZE
         return
     }
-    u64 v = arg(s, "act", rest)
+    u64 v = arg(s, "deny", rest)
+    if v != 0 {
+        u64[6] f                                       // struct sock_filter: code, jt, jf, k
+        f[0] = 0x20                                    // the call's number
+        f[1] = 0x15 | (1 << 24) | (num(v) << 32)       // another one: skip the next
+        f[2] = 0x06 | (0x00050001 << 32)               // EPERM
+        f[3] = 0x06 | (0x7FFF0000 << 32)
+        u64[2] prog; prog[0] = 4; prog[1] = f
+        if load64(rest) != 0 {                         // only a write of so many bytes: its third argument
+            f[1] = 0x15 | (3 << 24) | (num(v) << 32)
+            f[2] = 0x20 | (32 << 32)
+            f[3] = 0x15 | (1 << 24) | (num(load64(rest)) << 32)
+            f[4] = 0x06 | (0x00050001 << 32)
+            f[5] = 0x06 | (0x7FFF0000 << 32)
+            prog[0] = 6
+        }
+        h_sys(157, 167, 38, 1, 0, 0)                   // PR_SET_NO_NEW_PRIVS
+        if h_sys(157, 167, 22, 2, prog, 0) != 0 { println_str("NO FILTER"); exit(96) }
+        return
+    }
+    v = arg(s, "act", rest)
     if v != 0 { g_act_flags = num(v); act_now(); return }
     println_str("BAD step"); println_str(s)
     exit(96)

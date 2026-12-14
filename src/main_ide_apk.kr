@@ -61,6 +61,7 @@ extern fn closedir(u64 dp) -> i32
 extern fn mkdir(u64 path, u64 mode) -> i32
 extern fn rename(u64 oldp, u64 newp) -> i32
 extern fn unlink(u64 path) -> i32
+extern fn rmdir(u64 path) -> i32
 extern fn access(u64 path, i64 mode) -> i32
 extern fn fsync(i64 fd) -> i32
 extern fn __errno() -> u64

@@ -1,7 +1,8 @@
 // src/save_over.kr -- writing a file so that nothing is lost when that fails (Linux and macOS)
 //
 // The shell provides open, read, write, lseek, close, fsync, ftruncate, fchmod, unlink, rename and access as lx_*, with
-// Linux's numbers, and lx_real(path, out1024, out_mode).
+// Linux's numbers; lx_real(path, out1024, out4), which gives the file's path without links and its permissions, number of
+// names, owner and group; and lx_owned(fd, uid, gid), 1 = the open file is theirs.
 
 fn save_bytes(i64 fd, u64 buf, u64 len) -> u64 {
     u64 done = 0
@@ -13,10 +14,9 @@ fn save_bytes(i64 fd, u64 buf, u64 len) -> u64 {
     return 1
 }
 
-// Writes `fd` to its end, with these permissions, and closes it.
-fn save_fd(i64 fd, u64 buf, u64 len, u64 mode) -> u64 {
+// Writes `fd` to its end and closes it.
+fn save_fd(i64 fd, u64 buf, u64 len) -> u64 {
     u64 ok = save_bytes(fd, buf, len)
-    if lx_fchmod(fd, mode) != 0 { ok = 0 }
     if lx_fsync(fd) != 0 { ok = 0 }
     if lx_close(fd) != 0 { ok = 0 }                       // a quota or a network disk may say it only now
     return ok
@@ -24,15 +24,15 @@ fn save_fd(i64 fd, u64 buf, u64 len, u64 mode) -> u64 {
 
 // A file that must not exist yet. 1 = written, 2 = there is one, 0 = failed and nothing was left.
 fn save_new(u64 path, u64 buf, u64 len) -> u64 {
-    i64 fd = lx_open(path, 193, 0x1A4)                    // O_WRONLY|O_CREAT|O_EXCL
+    i64 fd = lx_open(path, 193, 0x1B6)                    // O_WRONLY|O_CREAT|O_EXCL; 0666, of which the umask takes its part
     if fd < 0 { if lx_exists(path) != 0 { return 2 } return 0 }
-    if save_fd(fd, buf, len, 0x1A4) != 0 { return 1 }
+    if save_fd(fd, buf, len) != 0 { return 1 }
     lx_unlink(path)
     return 0
 }
 
-// Where no file can be made beside it, or not be given its name: writes into the file itself. The old text is put back
-// when that fails; its place on the disk was not given up.
+// Where no file can be put in the place of the old one: writes into the file itself. The old text is put back when that
+// fails; its place on the disk was not given up. 3 = that failed as well, and the file is neither the old nor the new one.
 fn save_inside(u64 path, u64 buf, u64 len) -> u64 {
     i64 fd = lx_open(path, 2, 0)                          // O_RDWR
     if fd < 0 { return 0 }
@@ -53,29 +53,39 @@ fn save_inside(u64 path, u64 buf, u64 len) -> u64 {
         if ok != 0 { if lx_ftruncate(fd, len) != 0 { ok = 0 } }
         if lx_fsync(fd) != 0 { ok = 0 }
         if ok == 0 {
+            u64 over = lx_lseek(fd, 0, 1)                 // only so much of the old text is gone
+            if over > sz { over = sz }
             lx_lseek(fd, 0, 0)
-            save_bytes(fd, old, sz)
-            lx_ftruncate(fd, sz)
-            lx_fsync(fd)
+            if save_bytes(fd, old, over) == 0 { ok = 3 }
+            if lx_ftruncate(fd, sz) != 0 { ok = 3 }
+            if lx_fsync(fd) != 0 { ok = 3 }
         }
-    }
+        if lx_close(fd) != 0 { ok = 3 }
+    } else { lx_close(fd) }
     if old != 0 { dealloc(old) }
-    if lx_close(fd) != 0 { ok = 0 }
     return ok
 }
 
 // Writes a whole new file beside the old one and gives it that one's name and permissions. A link goes on pointing to it.
+// A file with more names than one, or of another owner, would not be the same one any more: that is written inside.
+// 1 = saved, 0 = failed and the old file is there, 3 = see save_inside.
 fn save_over(u64 path, u64 buf, u64 len) -> u64 {
     if lx_access(path, 2) != 0 { return 0 }               // read-only: the rename would work all the same
     u8[1024] real
     u8[1040] tmp
-    u64[1] mode
-    if lx_real(path, real, mode) == 0 { return save_inside(path, buf, len) }
+    u64[4] st
+    if lx_real(path, real, st) == 0 { return save_inside(path, buf, len) }
     ic_strcat(tmp, ic_strcpy(tmp, real, 1024), ".kyrbis-tmp", 1040)
     lx_unlink(tmp)                                        // of a program that was ended halfway
+    if st[1] != 1 { return save_inside(real, buf, len) }
     i64 fd = lx_open(tmp, 193, 0x180)
     if fd < 0 { return save_inside(real, buf, len) }
-    if save_fd(fd, buf, len, load64(mode)) == 0 { lx_unlink(tmp); return 0 }
+    if lx_owned(fd, st[2], st[3]) == 0 || lx_fchmod(fd, st[0]) != 0 {
+        lx_close(fd)
+        lx_unlink(tmp)
+        return save_inside(real, buf, len)
+    }
+    if save_fd(fd, buf, len) == 0 { lx_unlink(tmp); return 0 }
     if lx_rename(tmp, real) == 0 { return 1 }
     lx_unlink(tmp)
     return save_inside(real, buf, len)

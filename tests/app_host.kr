@@ -44,6 +44,7 @@ static u64 syncs = 0
 fn fsync(i64 fd) -> i32 { syncs = syncs + 1; return sc(82, fd, 0, 0, 0, 0, 0) }
 fn mkdir(u64 p, u64 m) -> i32 { return sc(34, 0 - 100, p, m, 0, 0, 0) }
 fn unlink(u64 p) -> i32 { return sc(35, 0 - 100, p, 0, 0, 0, 0) }
+fn rmdir(u64 p) -> i32 { return sc(35, 0 - 100, p, 0x200, 0, 0, 0) }
 fn rename(u64 a, u64 b) -> i32 { return sc(38, 0 - 100, a, 0 - 100, b, 0, 0) }
 fn access(u64 p, i64 m) -> i32 { return sc(48, 0 - 100, p, m, 0, 0, 0) }
 fn pipe(u64 fds) -> i32 { return sc(59, fds, 0, 0, 0, 0, 0) }

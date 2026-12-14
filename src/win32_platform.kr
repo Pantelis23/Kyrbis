@@ -294,6 +294,8 @@ fn win_bind_ui(u64 ui, u64 fb_bytes) {
 
 fn kr_win_wndproc(u64 hwnd, u64 msg, u64 wp, u64 lp) -> u64 {
     u64 xw = g_active_xw
+    // WM_QUERYENDSESSION, logging off or shutting down: 1 = yes, 0 = not now
+    if msg == 0x0011 { return ide_quit() }
     // WM_CLOSE = 0x0010, WM_DESTROY = 0x0002
     if msg == 0x0010 || msg == 0x0002 {
         win_push_ev(xw, 4, 0, 0, 0)

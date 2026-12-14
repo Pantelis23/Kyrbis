@@ -4,6 +4,33 @@
 //   ide_host_back(dir)    the project's folder is `dir`, as it was before, also when it cannot be listed now
 //   ide_host_enter(dir)   makes `dir` the project's folder and lists it; 0 = it cannot be read, or its name does not
 //                         fit, and nothing has changed
+//   ide_host_rmdir(name)  deletes a folder of the project, when it is empty
+
+// Where the first folder in `name` ends that is not there yet; 0 = none is missing
+fn ide_folder_missing(u64 name) -> u64 {
+    u8[128] part
+    ic_strcpy(part, name, 124)
+    u64 i = 0
+    while load8(part + i) != 0 {
+        if load8(part + i) == 47 {
+            store8(part + i, 0)
+            if ide_host_exists(part) == 0 { return i }
+            store8(part + i, 47)
+        }
+        i = i + 1
+    }
+    return 0
+}
+// Takes away the folders of `name` again, from that one on
+fn ide_folders_drop(u64 name, u64 from) {
+    if from == 0 { return }
+    u8[128] part
+    u64 i = ic_strcpy(part, name, 124)
+    while i >= from {
+        if load8(part + i) == 47 { store8(part + i, 0); ide_host_rmdir(part) }
+        i = i - 1
+    }
+}
 
 fn ide_project_change(u64 dir) {
     // What is open now is saved first, where it belongs. If that fails, asking for the same folder again
@@ -25,6 +52,9 @@ fn ide_project_change(u64 dir) {
         return
     }
     store8(g_status_msg, 0)
+    u64[12] missing
+    u64 t = 0
+    while t < g_tab_cnt { missing[t] = ide_folder_missing(tab_fname(t)); t = t + 1 }
     if ide_project_show(1) != 0 {
         if ic_streq_n(g_status_msg, 19, "SAVED ALL OPEN TABS") != 0 || load8(g_status_msg) == 0 {
             ic_strcat(g_status_msg, ic_strcpy(g_status_msg, "OPENED DIR ", 150), dir, 150)
@@ -33,6 +63,8 @@ fn ide_project_change(u64 dir) {
     }
     u8[160] why
     ic_strcpy(why, g_status_msg, 160)
+    t = 0
+    while t < g_tab_cnt { ide_folders_drop(tab_fname(t), missing[t]); t = t + 1 }
     ide_host_back(old)
     ic_strcat(g_status_msg, ic_strcpy(g_status_msg, why, 110), " THERE; THE FOLDER WAS NOT CHANGED", 158)
 }
