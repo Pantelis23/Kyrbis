@@ -10,6 +10,9 @@
 //   full noexport badlist   from now on no file can grow / the copy to Downloads fails / no folder can be read to its end
 //   intruder         a key file appears while krc makes the first key
 //   clipbuf          the length and first byte of the editor's own clipboard
+//   noclip           Android does not take the clip; backup=<0|1> what apk_backup_possible says
+//   req=<n>          g_key_req; facts fp2 earlier size   print what the panel goes by
+//   wiped=<key>      how many copies of it the last step has left in memory
 //   log              from now on print what is done to files: @open, @write, @fsync, @mkdir, @rename, @unlink, and @krc
 //   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count
 //   state key        print; make = what the first export does with the key; note = the panel and its message; panel=<n> busy=<n> set g_key_ui, g_run_busy
@@ -32,6 +35,7 @@ static u64 g_running = 1
 static u64 noexport = 0
 static u64 intruder = 0
 static u64 badlist = 0
+static u64 noclip = 0
 static u64 logging = 0
 static u64 crash = 0
 static u8[16384] fd_name            // the paths of the open files, 256 each
@@ -141,7 +145,9 @@ fn aside(u64 out, u64 name) { ic_strcat(out, ic_strcat(out, ic_strcpy(out, g_int
 // What main_ide_apk.kr does through JNI
 fn apk_os_clip_copy() { say("editor copy") }
 fn apk_search_disk_project() { say("search") }
-fn apk_os_clip_set(u64 text, u64 secret) -> u64 { println(f"copied, secret {secret}"); say(text); return 1 }
+static u64 backup = 0
+fn apk_backup_possible() -> u64 { return backup }
+fn apk_os_clip_set(u64 text, u64 secret) -> u64 { if noclip != 0 { return 0 } println(f"copied, secret {secret}"); say(text); return 1 }
 fn apk_os_clip_fetch() -> u64 {
     u8[512] p
     aside(p, "clip")
@@ -171,6 +177,24 @@ fn h_read(u64 path, u64 buf, u64 cap) -> u64 {
 }
 fn h_chmod(u64 path, u64 mode) { sc(53, 0 - 100, path, mode, 0, 0, 0) }
 
+// How often the end of this key is in the part of the stack that the last step has used, and in the clipboard buffer
+fn find_text(u64 p, u64 n, u64 text) -> u64 {
+    u64 want = ic_strlen(text)
+    u64 found = 0
+    u64 i = 0
+    while i + want <= n {
+        u64 k = 0
+        while k < want && load8(p + i + k) == load8(text + k) { k = k + 1 }
+        if k == want { found = found + 1 }
+        i = i + 1
+    }
+    return found
+}
+fn leftovers(u64 key) -> u64 {
+    u64[1] here
+    return find_text(here - 65536, 65000, key + 24) + find_text(g_clip_buf, 4096, key + 24)
+}
+
 fn step(u64 s) {
     u64[1] rest
     u64 v = 0
@@ -188,8 +212,16 @@ fn step(u64 s) {
     }
     if ic_streq(s, "badlist") != 0 { badlist = 1; return }
     if ic_streq(s, "noexport") != 0 { noexport = 1; return }
+    if ic_streq(s, "noclip") != 0 { noclip = 1; return }
     if ic_streq(s, "intruder") != 0 { intruder = 1; return }
     if ic_streq(s, "clipbuf") != 0 { println(f"clip {g_clip_len} {load8(g_clip_buf)}"); return }
+    if ic_streq(s, "facts") != 0 { println(f"copied {g_key_copied} may {g_key_may} big {g_key_big} mark {g_key_mark} kept {g_key_kept} two {g_key_two}"); return }
+    if ic_streq(s, "earlier") != 0 { println(f"earlier {g_key_kept_n}"); say(g_key_kept_fp); return }
+    if ic_streq(s, "size") != 0 { println(f"size {own_files_size()}"); return }
+    if ic_streq(s, "fp2") != 0 { say(g_key_fp2); return }
+    v = arg(s, "wiped", rest); if v != 0 { println(f"left {leftovers(v)}"); return }
+    v = arg(s, "backup", rest); if v != 0 { backup = num(v); return }
+    v = arg(s, "req", rest); if v != 0 { g_key_req = num(v); return }
     if ic_streq(s, "log") != 0 { logging = 1; return }
     v = arg(s, "crash", rest); if v != 0 { crash = num(v); return }
     if ic_streq(s, "state") != 0 { println(f"run {g_run_state} exit {g_run_exit}"); return }

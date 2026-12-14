@@ -68,3 +68,39 @@ fn own_outputs_move() {
     }
     closedir(dp)
 }
+
+// ---- The room in Android's backup ----
+
+const u64 BACKUP_MAX = 25165824        // Android takes 25 MB from an app, or nothing at all; this is 24
+
+// Adds what is in a folder, whose path has `len` characters, to `sum`: each file's size, and 1.5 KB for each name. Links are
+// not followed, as the backup does not either. Stops when it is too much.
+fn own_size_dir(u64 path, u64 len, u64 depth, u64 sum) -> u64 {
+    u8[256] st
+    u64 dp = opendir(path)
+    if dp == 0 { return sum }
+    while sum <= BACKUP_MAX {
+        u64 ent = readdir(dp)
+        if ent == 0 { break }
+        u64 nm = ent + 19
+        if ic_streq(nm, ".") != 0 || ic_streq(nm, "..") != 0 { continue }
+        // The Makefile keeps these two out of the backup
+        if depth == 0 && (ic_streq(nm, "std") != 0 || ic_streq(nm, "_kyrbis_apk_entry.kr") != 0) { continue }
+        u64 n = len + 1 + ic_strlen(nm)
+        if n >= 1024 { continue }
+        store8(path + len, 47)
+        ic_strcpy(path + len + 1, nm, 1023 - len)
+        if lstat(path, st) == 0 {
+            u64 kind = load32(st + 16) & 0xF000
+            sum = sum + 1536
+            if kind == 0x8000 { sum = sum + load64(st + 48) }
+            if kind == 0x4000 && depth < 40 { sum = own_size_dir(path, n, depth + 1, sum) }
+        }
+    }
+    closedir(dp)
+    return sum
+}
+fn own_files_size() -> u64 {
+    u8[1024] path
+    return own_size_dir(path, ic_strcpy(path, g_int_dir, 512), 0, 0)
+}

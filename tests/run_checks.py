@@ -356,7 +356,7 @@ def keys(tmp, run):
     for d in ("", "/", "files", "/files", "/" + "d" * 40 + "/files", "/" + "d" * 27 + "/files"):
         check(f"key path: refused {d!r}", path(d, "no_backup/k"), (0, ""))
     for w, h in (("480", "1280"), ("540", "1280"), ("599", "1280"), ("600", "1280"), ("720", "1280"), ("1280", "1280"), ("2400", "1280"),
-                 ("320", "480"), ("800", "480")):
+                 ("320", "480"), ("800", "480"), ("720", "800"), ("720", "864"), ("1280", "720"), ("720", "1600")):
         r = run("ui", w, h)
         check(f"key panel, {w} x {h}", (r.stdout, r.returncode), (b"ok\n", 0))
 
@@ -403,14 +403,18 @@ class App:
 
     def keys(self):
         """The key files, wherever they are."""
-        return sorted(os.path.relpath(os.path.join(d, n), self.dir) for d, subs, names in os.walk(self.dir) for n in subs + names if n.startswith("apk-signing"))
+        return sorted(os.path.relpath(os.path.join(d, n), self.dir) for d, subs, names in os.walk(self.dir) for n in subs + names if n.startswith("apk-signing") and n != "apk-signing.copied")
+
+    def copied(self):
+        return os.path.exists(os.path.join(self.dir, MARK))
 
     def get(self, name):
         p = os.path.join(self.files, name)
         return open(p).read() if os.path.exists(p) else None
 
 
-RUN, SAVE, APK, MAKE, BACKUP, RESTORE, INFO, NEWKEY = "act=1", "act=2", "act=1024", "act=4096", "act=8192", "act=16384", "act=32768", "act=65536"
+RUN, SAVE, APK, MAKE, BACKUP, RESTORE, INFO, NEWKEY, PICK = "act=1", "act=2", "act=1024", "act=4096", "act=8192", "act=16384", "act=32768", "act=65536", "act=131072"
+MARK = "no_backup/apk-signing.copied"
 
 
 def app(tmp):
@@ -1592,6 +1596,8 @@ def key_places(a):
     key_kept(a)
     key_boot(a)
     key_crash(a)
+    key_panel(a)
+    key_room(a)
     old_outputs(a)
 
 
@@ -1599,10 +1605,10 @@ def good(text):
     return text is not None and re.fullmatch("[0-9a-fA-F]{64}", text.strip()) is not None
 
 
-def in_order(log, sdk):
+def in_order(log, sdk, marked=False):
     """What @log printed: whatever a rename or unlink of a key depends on was synced before it, in the same run, as an earlier
     one may have ended before its sync. Returns what was not."""
-    live, synced, bad, kept = (NEW if sdk >= 28 else OLD), set(), [], set()
+    live, synced, bad, kept, gone = (NEW if sdk >= 28 else OLD), set(), [], set(), not marked
     up = lambda p: os.path.dirname(p) or "."
 
     def need(when, *paths):
@@ -1617,9 +1623,12 @@ def in_order(log, sdk):
             if op in ("rename", "unlink") and p[-1] in (OLD, NEW):
                 if op == "rename": need(l, p[0], up(up(live)))
                 else: need(l, live, up(live))
+                if not gone: bad.append(f"{l}: the mark is still there")
+                if marked: need(l, "no_backup")
                 for k in kept: need(l, k, "no_backup/keys", "no_backup", ".")
             if op == "rename": synced.discard(up(p[0])); synced.add(p[1])
             if op in ("open", "write"): synced.discard(p[-1])
+            if op == "unlink" and p[0] == MARK: gone = True
             if op == "open" and re.search(r"\.(old|bad)\d\d$", p[0]): kept.add(p[0])
             if op != "write": synced.discard(up(p[-1]))
     if any(re.match(r"@(rename|unlink) .*apk-signing\.key$", l) for l in log): need("end", live, up(live))
@@ -1646,39 +1655,50 @@ def parallel(a, jobs, fn):
 def key_changes(a):
     """Every state of the files, and everything that can be done in it."""
     prog = a.put(os.path.join(os.path.dirname(a.dir), "prog.kr"), "fn main() { println(1) }\n")
-    jobs = [(sdk, what, *c) for sdk in (27, 28) for c in cells() if c[2] != KEPT + "bad99" for what in (APK, BACKUP, NEWKEY, RESTORE)]
+    jobs = [(sdk, what, *c) for sdk in (27, 28) for c in cells() if c[2] != KEPT + "bad99" for what in (APK, BACKUP, NEWKEY, RESTORE, "use 1", "use 2", "previous")]
 
     def one(b, job):
         sdk, what, old, new, kept, files = job
-        place(b, files)
+        place(b, {**files, **({MARK: ""} if what != BACKUP else {})})
         steps = ("start", f"tab=main.kr={prog}") if what == APK else ()
-        r = b.go(f"sdk={sdk}", *steps, "log", what, "do", "state", "con", "status", "key")
-        return r, b.key_files(), {n: hashlib.sha256(signer(os.path.join(b.out, n))).hexdigest() for n in os.listdir(b.out)}
+        acts = {"use 1": ("req=1", PICK), "use 2": ("req=2", PICK), "previous": ("req=3", PICK, "do", "req=4", PICK)}.get(what, (what,))
+        r = b.go(f"sdk={sdk}", *steps, "log", *acts, "do", "state", "con", "status", "key", "facts")
+        return r[:-1], b.key_files(), b.copied(), {n: hashlib.sha256(signer(os.path.join(b.out, n))).hexdigest() for n in os.listdir(b.out)}
 
     done, tmp = {}, os.path.dirname(a.dir)
-    for (sdk, what, old, new, kept, files), (r, after, apks) in zip(jobs, parallel(a, jobs, one)):
-        name = f"keys: API {sdk}, old {old}, new {new}, kept {kept}: {dict(zip((APK, BACKUP, NEWKEY, RESTORE), ('export', 'BACK UP', 'NEW KEY', 'RESTORE')))[what]}"
+    for (sdk, what, old, new, kept, files), (r, after, copied, apks) in zip(jobs, parallel(a, jobs, one)):
+        name = f"keys: API {sdk}, old {old}, new {new}, kept {kept}: { {APK: 'export', BACKUP: 'BACK UP', NEWKEY: 'NEW KEY', RESTORE: 'RESTORE'}.get(what, what)}"
         v, live = verdict(old, new, kept), NEW if sdk >= 28 else OLD
         was = files.get(live) if old == new == "G" else next((files.get(p) for p, k in ((OLD, old), (NEW, new)) if k == "G"), None)
         mine = {p: after.get(p) for p in (OLD, NEW) if p in after}
-        changes = {APK: v == 1, BACKUP: False, NEWKEY: v in (3, 7), RESTORE: v in (1, 2, 3, 7)}[what]
+        ours = kept == KEPT + "old01"
+        changes = {APK: v == 1, BACKUP: False, NEWKEY: v in (3, 7), RESTORE: v in (1, 2, 3, 7), "use 1": v == 6 and new in "Gg", "use 2": v == 6 and old == "G", "previous": ours and v in (2, 3, 7)}[what]
+        key = {RESTORE: KEY3, "use 1": KEY2 if new == "g" else KEY1, "use 2": KEY1, "previous": KEY2}.get(what)
+        check(name + ": the mark of a copied key", copied, {APK: v != 1, BACKUP: v == 2, RESTORE: True}.get(what, not changes))
         if not changes:
             check(name + ": nothing changed", after, files)
         else:
-            key = after.get(live)
-            check(name + ": one key, where it belongs", (list(mine), good(key), key == KEY3 + "\n"), ([live], True, what == RESTORE))
+            here = after.get(live)
+            check(name + ": one key, where it belongs", (list(mine), good(here), key is None or here.strip() == key), ([live], True, True))
             rest = [t for p, t in files.items() if p in (OLD, NEW)]
             if old == new == "G": rest = rest[1:]
-            check(name + ": all that was there is kept", sorted(t for p, t in after.items() if p != live), sorted([*rest, *([files[kept]] if kept else [])]))
-            check(name + ": on the disk in time", in_order(r, sdk), [])
-            check(name + ": the panel knows it", (f"key 2 found 2" in r, r[-1]), (True, info(key, tmp)))
-            if what != BACKUP: check(name + ": the console shows it", r.count(info(key, tmp)), 2)
+            rest = [t for t in rest if t != here] if what.startswith("use") else rest
+            stays = [files[kept]] if kept else []
+            check(name + ": all that was there is kept", sorted(t for p, t in after.items() if p != live), sorted([*(t for t in rest if t not in stays or not good(t)), *stays]))
+            check(name + ": on the disk in time", in_order(r, sdk, True), [])
+            check(name + ": the panel knows it", (f"key 2 found 2" in r, r[-1]), (True, info(here, tmp)))
+            check(name + ": the console shows it", r.count(info(here, tmp)), 2)
+            if what not in (APK, NEWKEY):
+                check(name + ": PREVIOUS KEY is named only when a good key was replaced", sum("PREVIOUS KEY" in l for l in r) > 0, any(good(t) for t in rest))
         if what == APK:
             signs = v in (1, 2)
             check(name + ": signed with the key in use", list(apks.values()), [info(after[live] if v == 1 else was, tmp)] if signs else [])
             check(name + ": the notice", NOTICE in r, v == 1)
             if not signs: check(name + ": refused", [l for l in r if l.startswith("error")], [{3: "error: the signing key is damaged; see FILES > SIGNING KEY", 5: "error: the signing key cannot be read; see FILES > SIGNING KEY",
-                                6: "error: there are two signing keys; choose in FILES > SIGNING KEY", 7: "error: your key is gone; see FILES > SIGNING KEY"}[v]])
+                                6: "error: there are two signing keys; choose in FILES > SIGNING KEY",
+                                7: "error: your key is gone, an earlier one is kept; see FILES > SIGNING KEY" if ours else "error: your key is gone; see FILES > SIGNING KEY"}[v]])
+        if what in ("use 1", "use 2", "previous") and not changes:
+            check(name + ": refused", [l for l in r if l.startswith("error")], ["error: a key file cannot be read; nothing was changed" if v == 5 else "error: this key cannot be used now; nothing was changed"])
         if what == BACKUP:
             check(name + ": copied", (f"copied, secret 1" in r, was is not None and was.strip() in r), (v == 2, v == 2))
         if what in (NEWKEY, RESTORE) and not changes:
@@ -1780,6 +1800,11 @@ def key_crash(a):
         "RESTORE, a damaged key": ({NEW: KEY1[:20], k + "01": KEY2}, (RESTORE, "do")),
         "NEW KEY": ({OLD: KEY1[:20]}, (NEWKEY, "do")),
         "NEW KEY after one of version 0.9.0 that did not finish": ({"no_backup/apk-signing.bad01": KEY1[:20]}, (NEWKEY, "do")),
+        "USE KEY 1": ({OLD: KEY1, NEW: KEY2}, ("req=1", PICK, "do")),
+        "USE KEY 2": ({OLD: KEY1, NEW: KEY2}, ("req=2", PICK, "do")),
+        "USE KEY 2, the other one damaged": ({OLD: KEY1, NEW: KEY2[:30]}, ("req=2", PICK, "do")),
+        "PREVIOUS KEY": ({NEW: KEY1, k + "01": KEY2}, ("req=3", PICK, "do", "req=4", PICK, "do")),
+        "PREVIOUS KEY, no key": ({k + "01": KEY2}, ("req=3", PICK, "do", "req=4", PICK, "do")),
         "the old outputs": ({OLD: KEY1}, ("boot", "do")),
     }
     vals = lambda b: {t.strip().lower() for p, t in b.key_files().items() if good(t) and p != STAGE}
@@ -1790,7 +1815,7 @@ def key_crash(a):
         sdk, bad, n, rc = f"sdk={job[1]}", [], 0, 77
         while rc == 77 and n < 200:
             n += 1
-            place(b, files)
+            place(b, {**files, MARK: ""})
             if job[0] == "the old outputs": b.put("ide_out.elf", "x")
             before, was = vals(b), b.go("key")[0][-1]
             r = b.go(sdk, f"crash={n}", *steps)
@@ -1798,6 +1823,8 @@ def key_crash(a):
             mid = vals(b)
             if not before <= mid: bad.append((n, "lost", before - mid))
             found = b.go(sdk, "key")[0][-1]
+            now = {t.strip() for p, t in b.key_files().items() if p in (OLD, NEW)}
+            if b.copied() and now - {t for p, t in files.items() if p in (OLD, NEW)} - ({KEY3} if job[0].startswith("RESTORE") else set()): bad.append((n, "marked as copied", now))
             r = b.go(sdk, "boot", "do", *start, APK, "do", "state", "con")
             if not mid <= vals(b): bad.append((n, "lost after the next start", b.key_files()))
             if was != "1" and (NOTICE in r or vals(b) != mid): bad.append((n, "a new key unasked", r))
@@ -1813,6 +1840,102 @@ def key_crash(a):
         check(f"crash: {name}, API {sdk}: at each of {n - 1} points", (rc, bad), (0, []))
         points += n - 1
     check("crash: there were many points", points > 200)
+
+
+def key_panel(a):
+    """PREVIOUS KEY, the reminder, and what is left in memory."""
+    k, tmp = KEPT + "old", os.path.dirname(a.dir)
+    place(a, {NEW: KEY1, k + "02": KEY2, k + "05": KEY3, k + "07": KEY1.upper(), k + "08": KEY2[:20], k + "99": "%064x" % 77})
+    look = ("req=3", PICK, "do", "earlier")
+    r = [l for l in a.go("sdk=28", *look * 4) if not l.startswith("job")]
+    check("previous: NEXT shows each one that is good and not in use, and begins again",
+          r, [x for n, t in ((99, "%064x" % 77), (5, KEY3), (2, KEY2), (99, "%064x" % 77)) for x in (f"earlier {n}", info(t, tmp))])
+    before = len(a.keys())
+    for _ in range(3): r = a.go("sdk=28", *look, *look, "req=4", PICK, "do", "state", "con")
+    check("previous: there and back adds one file at most", ("run 2 exit 0" in r, len(a.keys()) - before), (True, 0))
+    for files, want in (({NEW: KEY1}, 0), ({NEW: KEY1, k + "01": KEY1[:20]}, 0), ({NEW: KEY1, KEPT + "bad01": KEY2}, 0), ({NEW: KEY1, OLD: KEY2, k + "01": KEY3}, 0), ({k + "01": KEY3}, 1)):
+        place(a, files)
+        check(f"previous: {list(files)}", a.go("sdk=28", *look)[1], f"earlier {want}")
+    one = os.path.join(tmp, "one.elf")
+    place(a, {NEW: KEY1, k + "01": KEY2})
+    check("previous: krc fails", a.go("sdk=28", *look, elf=one)[1:], ["earlier 101", ""])
+
+    # The two keys, as the panel gets them
+    for files, two in (({OLD: KEY1, NEW: KEY2}, 3), ({OLD: KEY1, NEW: "x"}, 2), ({OLD: "x", NEW: KEY2}, 1)):
+        place(a, files)
+        r = a.go("sdk=28", INFO, "do", "facts", "key", "fp2")
+        check(f"two keys: {two}", (r[1], r[2], r[3:]), (f"copied 0 may 0 big 0 mark 1 kept 0 two {two}", "key 6 found 6", [info(KEY2, tmp) if two & 1 else "", info(KEY1, tmp) if two & 2 else ""]))
+    place(a, {OLD: KEY1, NEW: KEY2})
+    r = a.go("sdk=28", "req=2", PICK, "do", "con")
+    check("two keys: the console", r[1:], ["SIGNING KEY CHANGED", "Certificate SHA-256:", info(KEY1, tmp), "The other key is kept: RESTORE > PREVIOUS KEY.", "If an app does not update, go back with PREVIOUS KEY."])
+
+    # The reminder: until the key in use was copied
+    prog = a.put(os.path.join(tmp, "prog.kr"), "fn main() { println(1) }\n")
+    export = ("start", f"tab=main.kr={prog}", APK, "do", "con")
+    weak, strong = "Keep a copy of your signing key (FILES > SIGNING KEY).", "Not backed up: copy your signing key now (FILES > SIGNING KEY)."
+    for sdk in (22, 27, 28):
+        for backup in (0, 1):
+            place(a, {NEW if sdk >= 28 else OLD: KEY1})
+            r = a.go(f"sdk={sdk}", f"backup={backup}", "boot", "do", "facts", *export, "facts")
+            may = int(sdk >= 28 and backup)
+            check(f"reminder: API {sdk}, backup {backup}", (r[1][-len(" mark 1 kept 0 two 0"):], [l for l in r if l in (weak, strong)], r[-1]), (" mark 1 kept 0 two 0", [weak if may else strong], f"copied 0 may {may} big 0 mark 1 kept 0 two 0"))
+    place(a, {NEW: KEY1})
+    r = a.go("sdk=28", "noclip", BACKUP, "status")
+    check("reminder: the clipboard refused", (r, a.copied()), (["THE KEY COULD NOT BE COPIED"], False))
+    r = a.go("sdk=28", INFO, "do", BACKUP, "facts")
+    check("reminder: BACK UP ends it", (r[-1], a.copied()), ("copied 1 may 0 big 0 mark 0 kept 0 two 0", True))
+    r = a.go("sdk=28", "boot", "do", "facts", *export)
+    check("reminder: and it stays away", (r[1], weak in r or strong in r), ("copied 1 may 0 big 0 mark 0 kept 0 two 0", False))
+    r = a.go("sdk=28", RESTORE, "do", "facts")
+    check("reminder: none after RESTORE", r[1], "copied 1 may 0 big 0 mark 0 kept 1 two 0")
+    r = a.go("sdk=28", *look, "req=4", PICK, "do", "facts")
+    check("reminder: again after PREVIOUS KEY", r[-1], "copied 0 may 0 big 0 mark 1 kept 1 two 0")
+    check("reminder: the mark's permissions", (a.go("sdk=28", BACKUP)[0][:6], os.stat(os.path.join(a.dir, MARK)).st_mode & 0o777, os.path.getsize(os.path.join(a.dir, MARK))), ("copied", 0o600, 0))
+    place(a, {OLD: KEY1, MARK: ""})
+    a.go("sdk=28", "boot", "do")
+    check("reminder: the move keeps the mark", (a.keys(), a.copied()), ([NEW], True))
+    a.reset()
+    check("reminder: no key, no mark", a.go("sdk=28", "boot", "do", "facts")[1], "copied 0 may 0 big 0 mark 0 kept 0 two 0")
+
+    # No key text is left in memory by what handles it
+    for what, steps in (("look", (INFO, "do")), ("BACK UP", ("noclip", BACKUP)), ("RESTORE", (RESTORE,)), ("RESTORE, done", (RESTORE, "do")), ("start", ("boot", "do")),
+                        ("export", (*export[:-1],)), ("PREVIOUS KEY", ("req=3", PICK, "do", "req=4", PICK, "do"))):
+        for n, t in (("1", KEY1), ("2", KEY2), ("3", KEY3)):
+            place(a, {OLD: KEY1, k + "01": KEY2})
+            check(f"memory: {what} leaves no key ({n})", a.go("sdk=28", *steps, f"wiped={t}")[-1], "left 0")
+    place(a, {OLD: KEY1, NEW: KEY2})
+    for t in (KEY1, KEY2): check("memory: nor does the choice between two", a.go("sdk=28", "req=2", PICK, "do", f"wiped={t}")[-1], "left 0")
+    a.reset()
+
+
+def key_room(a):
+    """The size that Android's backup would have."""
+    size = lambda: a.go("size")[0]
+    check("room: nothing", size(), "size 0")
+    a.put("std/a.kr", "x" * 5000); a.put("_kyrbis_apk_entry.kr", "x" * 5000)
+    check("room: what is not backed up", size(), "size 0")
+    a.put("main.kr", "x" * 100); a.put("sub/std/b.kr", "x" * 10); a.put("sub/_kyrbis_apk_entry.kr", "y"); a.put(".hidden", "zz")
+    check("room: the rest, and 1536 for each name", size(), f"size {113 + 6 * 1536}")
+    big = os.path.join(a.dir, "big")
+    open(big, "w").close()
+    os.truncate(big, 1 << 30)
+    os.symlink(big, os.path.join(a.files, "link"))
+    check("room: a link is not followed", size(), f"size {113 + 7 * 1536}")
+    d = "/".join("d" * 200 for _ in range(4))
+    a.put(d + "/deep.kr", "12345")
+    check("room: long paths", size(), f"size {118 + 12 * 1536}")
+    prog = a.put(os.path.join(os.path.dirname(a.dir), "prog.kr"), "fn main() { println(1) }\n")
+    for over in (0, 1):
+        a.reset()
+        a.put("d/data", "")
+        os.truncate(os.path.join(a.files, "d/data"), 24 * 1024 * 1024 - 2 * 1536 + over)
+        for sdk in (22, 23, 28):
+            r = a.go(f"sdk={sdk}", "backup=1", INFO, "do", "facts")
+            check(f"room: {'over' if over else 'just'} 24 MB, API {sdk}", r[1], f"copied 0 may {int(sdk == 28 and not over)} big {int(over and sdk >= 23)} mark 0 kept 0 two 0")
+    a.put(os.path.join(a.dir, NEW), KEY1)
+    r = a.go("sdk=28", "backup=1", "start", f"tab=main.kr={prog}", APK, "do", "con")
+    check("room: said after an export", ("TOO BIG FOR ANDROID'S BACKUP: over 24 MB of projects." in r, "Not backed up: copy your signing key now (FILES > SIGNING KEY)." in r), (True, True))
+    a.reset()
 
 
 def old_outputs(a):

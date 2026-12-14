@@ -18,13 +18,25 @@ static i64 g_safe_bot  = 0
 static u64 g_is_mobile = 0
 static u64 g_kb_open   = 0
 static u64 g_files_ui  = 0
-// Signing key panel (Android): 0 = closed, 1 = key and buttons, 2 = warning before BACK UP, 3 = warning before RESTORE
+// Signing key panel (Android): 0 = closed, 1 = key and buttons, 2 = warning before BACK UP, 3 = warning before RESTORE,
+// 4 = warning before NEW KEY, 5 = PREVIOUS KEY
 static u64 g_key_ui    = 0
 static u64 g_key_state = 0 // 0 = not looked yet, 1 = no key, 2 = there is a key, 3 = there is one but it cannot be used,
                             // 4 = busy, not looked yet, 5 = a file cannot be read, 6 = there are two keys, 7 = there is none, but an
                             // earlier one is kept, 8 = there is one, and krc could not check it
 static u64 g_key_note  = 0 // why the last button did nothing, or 0
 static u8[65] g_key_fp     // SHA-256 of its certificate, 64 hex characters; "" = not known
+static u8[65] g_key_fp2    // with two keys: g_key_fp is the new place's, this the old one's
+static u64 g_key_two   = 0 // ... and which of them are good: 1, 2 or both bits
+static u64 g_key_copied = 0 // 1 = the user has a copy of it
+static u64 g_key_may   = 0 // 1 = Android's backup may hold it, encrypted
+static u64 g_key_big   = 0 // 1 = the projects are too big for that backup
+static u64 g_key_mark  = 0 // 1 = FILES marks the key
+static u64 g_key_kept  = 0 // 1 = there is an earlier key to go back to ...
+static u64 g_key_kept_n = 100 // ... the number of the one that is shown; 100 = not looked yet, 0 = none, 101 = krc failed ...
+static u8[65] g_key_kept_fp   // ... and its fingerprint, "" until krc gave it
+static i64 g_key_text_end = 0 // where the text of the window ends
+static u64 g_key_req   = 0 // what KEY_PICK is about: 1, 2 = use that one of two keys, 3 = show the next kept one, 4 = use it
 static u64 g_sel_mode  = 0 // mobile touch-selection mode (1 = tap/drag selects instead of scrolling)
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
 static i64 g_side_w_user = 224 // draggable sidebar width (140..420)
@@ -147,6 +159,7 @@ static i64 g_err_line   = 0 // 1-based, 0 = none
 //   16384 = KEY_RESTORE (shell takes the signing key from the OS clipboard)
 //   32768 = KEY_INFO (shell sets g_key_state and g_key_fp)
 //   65536 = KEY_NEW (shell puts a damaged key file aside and makes a new key)
+//   131072 = KEY_PICK (g_key_req)
 static u64 g_act_flags         = 0 // only for the thread that owns the tabs
 static u64 g_kb_wanted         = 0 // set by the thread that runs a program: show the keyboard
 static u64 g_req_open_fname    = 0 // 128B
@@ -3517,6 +3530,7 @@ fn ic_key_render(u64 blob, u64 big) {
     if g_key_ui == 2 { title = "COPY THE KEY TO THE CLIPBOARD?" }
     if g_key_ui == 3 { title = "RESTORE A KEY?" }
     if g_key_ui == 4 { title = "MAKE A NEW KEY?" }
+    if g_key_ui == 5 { title = "USE AN EARLIER KEY?" }
     u64 tscale = 256
     i64 tw = kr_fb_measure_text(big, title, 256)
     if tw > w - 30 { tscale = 256 * (w - 30) / tw }
@@ -3527,7 +3541,17 @@ fn ic_key_render(u64 blob, u64 big) {
     while i < 12 { t[i] = ""; i = i + 1 }
     u8[33] fp1
     u8[33] fp2
-    if g_key_ui == 1 {
+    u8[33] fp3
+    u8[33] fp4
+    u8[64] num
+    if g_key_ui == 1 && g_key_state == 6 {
+        t[0] = "There are two signing keys. Use the one that signed your apps."
+        t[1] = "The other one is kept."
+        t[3] = "KEY 1:"
+        if (g_key_two & 1) == 0 { t[4] = "this file is damaged" } else { ic_key_fp(g_key_fp, fp1, fp2); t[4] = fp1; t[5] = fp2 }
+        t[7] = "KEY 2:"
+        if (g_key_two & 2) == 0 { t[8] = "this file is damaged" } else { ic_key_fp(g_key_fp2, fp3, fp4); t[8] = fp3; t[9] = fp4 }
+    } else if g_key_ui == 1 {
         t[0] = "Your apps are signed with this key. Android installs an update"
         t[1] = "only when it has the same key as the app on the phone."
         t[2] = "Uninstalling Kyrbis or clearing its data deletes the key."
@@ -3540,15 +3564,27 @@ fn ic_key_render(u64 blob, u64 big) {
         } else if g_key_state == 4 {
             t[4] = "A program is running: its end is needed to check the key."
         } else if g_key_state == 5 {
+            t[4] = "A key file cannot be read, so nothing is changed."
+            t[5] = "Restart the phone and try again."
+            t[6] = "Still the same? Copy your projects and key elsewhere,"
+            t[7] = "then reinstall."
+        } else if g_key_state == 7 && g_key_kept != 0 {
+            t[4] = "There is no key now, but Kyrbis kept an earlier one."
+            t[5] = "RESTORE > PREVIOUS KEY brings it back, or make a new one."
+        } else if g_key_state == 7 {
+            t[4] = "Your key is gone; only a damaged file is left."
+            t[5] = "Restore your copy or make a new one."
+        } else if g_key_state == 8 {
             t[4] = "The key could not be checked. Close this and try again."
         } else if g_key_state == 2 {
             t[4] = "Certificate SHA-256:"
-            if load8(g_key_fp) != 0 {
-                ic_memcpy(fp1, g_key_fp, 32); store8(fp1 + 32, 0)
-                ic_memcpy(fp2, g_key_fp + 32, 32); store8(fp2 + 32, 0)
-                t[5] = fp1
-                t[6] = fp2
-            } else { t[5] = "..." }
+            ic_key_fp(g_key_fp, fp1, fp2)
+            t[5] = fp1
+            t[6] = fp2
+            if g_key_copied == 0 && g_key_may != 0 {
+                t[8] = "If Android's backup is on, it may hold this key, encrypted."
+                t[9] = "Kyrbis cannot see whether it does. Keep a copy."
+            } else if g_key_copied == 0 { t[8] = "Not backed up. Copy this key now." }
         }
     } else if g_key_ui == 2 {
         t[0] = "Whoever has the key can make updates that replace your apps."
@@ -3559,39 +3595,84 @@ fn ic_key_render(u64 blob, u64 big) {
     } else if g_key_ui == 4 {
         t[0] = "Apps signed with the old key cannot be updated with a new one:"
         t[1] = "they must be uninstalled first, which deletes their data."
-        t[3] = "The damaged file is kept beside the new one."
+        t[3] = "What is there now is kept."
+    } else if g_key_ui == 5 {
+        if g_key_kept_n == 0 { t[0] = "There is no other key." }
+        else if g_key_kept_n > 100 { t[0] = "The key could not be checked. Go back and try again." }
+        else if load8(g_key_kept_fp) == 0 { t[0] = "..." }
+        else {
+            ic_strcat(num, ic_append_u64(num, ic_strcpy(num, "Kept key number ", 64), g_key_kept_n, 64), ". Certificate SHA-256:", 64)
+            t[0] = num
+            ic_key_fp(g_key_kept_fp, fp1, fp2)
+            t[1] = fp1
+            t[2] = fp2
+            t[4] = "Apps signed with it can be updated again."
+            if g_key_state == 2 { t[5] = "The key that is here now is kept too." }
+        }
     } else {
         t[0] = "First copy the key you saved, 64 characters, to the clipboard."
-        if g_key_state != 1 {
-            t[2] = "The key that is here now will be REPLACED and cannot come back."
-            t[3] = "You could no longer update the apps signed with it."
-            t[4] = "If you still need it, go back and use BACK UP first."
+        if g_key_state == 3 { t[2] = "The damaged file is kept." }
+        else if g_key_state == 2 || g_key_state == 8 {
+            t[2] = "It replaces the key that is here now. That one is kept:"
+            t[3] = "PREVIOUS KEY brings it back."
+            t[4] = "Apps signed with the old key cannot be updated with the new one."
         }
     }
+    if g_key_ui == 1 && g_key_big != 0 { t[10] = "TOO BIG FOR ANDROID'S BACKUP: over 24 MB of projects." }
     if g_key_ui == 1 && g_key_note != 0 { t[11] = g_key_note }
     i64 ly = y + 80
     i = 0
     while i < 12 {
-        if load8(t[i]) == 0 { ly = ly + 26 } else { ly = ic_text_wrap(x + 18, ly, w - 30, t[i], blob, 0xC9D1D9) }
+        if load8(t[i]) == 0 { ly = ly + 26 } else { ly = ic_text_wrap(x + 18, ly, w - 30, t[i], blob, 0xC9D1D9); g_key_text_end = ly - 26 }
         i = i + 1
     }
     i64 b = y + h - 45
     i64 bw = ic_key_bw()
     i64 rx = x + w - 18 - bw
     ic_rect(x, b - 7, w, 52, 0x161B22, 255)                           // on a very low screen the text gives way
+    i64 lx = x + 18
+    i64 mx = x + 30 + bw
     if g_key_ui == 1 {
-        if g_key_state == 2 || g_key_state > 3 { ic_key_button(x + 18, b, bw, "BACK UP", 0x238636) }
-        if g_key_state == 3 { ic_key_button(x + 18, b, bw, "NEW KEY", 0xB62324) }
-        ic_key_button(x + 30 + bw, b, bw, "RESTORE", 0x1F6FEB)
+        if ic_key_can(1) != 0 {
+            if g_key_state == 6 { ic_key_button(lx, b, bw, "USE KEY 1", 0x1F6FEB) }
+            else if g_key_state == 3 || g_key_state == 7 { ic_key_button(lx, b, bw, "NEW KEY", 0xB62324) }
+            else { ic_key_button(lx, b, bw, "BACK UP", 0x238636) }
+        }
+        if ic_key_can(2) != 0 {
+            if g_key_state == 6 { ic_key_button(mx, b, bw, "USE KEY 2", 0x1F6FEB) } else { ic_key_button(mx, b, bw, "RESTORE", 0x1F6FEB) }
+        }
         ic_key_button(rx, b, bw, "CLOSE", 0x30363D)
     } else {
-        if g_key_ui == 2 { ic_key_button(x + 18, b, bw, "COPY KEY", 0x238636) }
-        else if g_key_ui == 4 { ic_key_button(x + 18, b, bw, "NEW KEY", 0xB62324) }
-        else if g_key_state == 1 { ic_key_button(x + 18, b, bw, "RESTORE", 0x1F6FEB) }
-        else { ic_key_button(x + 18, b, bw, "REPLACE", 0xB62324) }
+        if g_key_ui == 2 { ic_key_button(lx, b, bw, "COPY KEY", 0x238636) }
+        else if g_key_ui == 4 { ic_key_button(lx, b, bw, "NEW KEY", 0xB62324) }
+        else if g_key_ui == 5 {
+            if ic_key_can(1) != 0 { ic_key_button(lx, b, bw, "USE IT", 0x1F6FEB) }
+            ic_key_button(mx, b, bw, "NEXT", 0x30363D)
+        }
+        else if g_key_state == 1 || g_key_state == 7 { ic_key_button(lx, b, bw, "RESTORE", 0x1F6FEB) }
+        else { ic_key_button(lx, b, bw, "REPLACE", 0xB62324) }
+        if g_key_ui == 3 && g_key_kept != 0 { ic_key_button(mx, b, bw, "PREVIOUS KEY", 0x1F6FEB) }
         ic_key_button(rx, b, bw, "BACK", 0x30363D)
     }
 }
+
+// The two halves of a fingerprint, for two lines
+fn ic_key_fp(u64 fp, u64 a33, u64 b33) {
+    ic_strcpy(a33, fp, 33)
+    store8(b33, 0)
+    if ic_strlen(a33) == 32 { ic_strcpy(b33, fp + 32, 33) } else { ic_strcpy(a33, "...", 33) }
+}
+
+// 1 = the left (1) or middle (2) button is there, in the first window and in PREVIOUS KEY
+fn ic_key_can(u64 which) -> u64 {
+    if g_key_ui == 5 { if which == 2 || load8(g_key_kept_fp) != 0 { return 1 } return 0 }
+    if g_key_state == 6 { if (g_key_two & which) != 0 { return 1 } return 0 }
+    if g_key_state == 0 || g_key_state == 4 || g_key_state == 5 { return 0 }       // the answer would be no
+    if which == 1 && g_key_state == 1 { return 0 }
+    return 1
+}
+
+fn ic_key_ask(u64 req) { g_key_req = req; g_act_flags = g_act_flags | 131072 }
 
 fn ic_key_click(i64 px, i64 py) {
     i64 x = ic_key_x(); i64 y = ic_key_y(); i64 w = ic_key_w(); i64 h = ic_key_h(); i64 bw = ic_key_bw()
@@ -3602,12 +3683,21 @@ fn ic_key_click(i64 px, i64 py) {
     u64 right = 0; if px >= x + w - 18 - bw && px <= x + w - 18 { right = 1 }
     if g_key_ui == 1 {
         if right != 0 { g_key_ui = 0; return }
-        if left != 0 && (g_key_state == 2 || g_key_state > 3) { g_key_ui = 2; return }
-        if left != 0 && g_key_state == 3 { g_key_ui = 4; return }
-        if mid != 0 && g_key_state != 0 { g_key_ui = 3 }
+        if left != 0 && ic_key_can(1) != 0 {
+            if g_key_state == 6 { ic_key_ask(1); g_key_ui = 0 }
+            else if g_key_state == 3 || g_key_state == 7 { g_key_ui = 4 }
+            else { g_key_ui = 2 }
+        }
+        if mid != 0 && ic_key_can(2) != 0 { if g_key_state == 6 { ic_key_ask(2); g_key_ui = 0 } else { g_key_ui = 3 } }
         return
     }
     if right != 0 { g_key_ui = 1; return }
+    if g_key_ui == 3 && mid != 0 && g_key_kept != 0 { g_key_ui = 5; g_key_kept_n = 100; store8(g_key_kept_fp, 0); ic_key_ask(3); return }
+    if g_key_ui == 5 {
+        if mid != 0 { store8(g_key_kept_fp, 0); ic_key_ask(3) }
+        if left != 0 && ic_key_can(1) != 0 { ic_key_ask(4); g_key_ui = 0 }
+        return
+    }
     if left != 0 {
         if g_key_ui == 2 { g_act_flags = g_act_flags | 8192 }
         else if g_key_ui == 4 { g_act_flags = g_act_flags | 65536 }
@@ -4200,7 +4290,8 @@ fn ide_core_render(u64 fb, u64 w, u64 h) {
             k = k + 1
         }
         ic_text(mx + 18, my + 252, "PROJECT DIRECTORY (.kr):", fn16, 256, 0x8B949E)
-        ic_key_button(mx + mw - 154, my + 231, 140, "SIGNING KEY", 0x30363D)
+        if g_key_mark != 0 { ic_key_button(mx + mw - 154, my + 231, 140, "SIGNING KEY !", 0x9E6A03) }
+        else { ic_key_button(mx + mw - 154, my + 231, 140, "SIGNING KEY", 0x30363D) }
         u64 fi = 0
         while fi < g_proj_cnt && fi < 8 {
             i64 ry = my + 266 + fi * 46
