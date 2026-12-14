@@ -210,8 +210,8 @@ fn apk_key_place(u64 src) -> u64 {
     if key_live(live) == 0 { return 0 }
     if g_sdk >= 28 { key_old(other) } else { key_new(other) }
     if key_sync(src) == 0 { return 0 }
+    if g_sdk >= 28 { if key_mkdir("signing") == 0 { return 0 } }
     if ic_streq(src, live) == 0 {
-        if g_sdk >= 28 { if key_mkdir("signing") == 0 { return 0 } }
         if rename(src, live) != 0 { return 0 }
         if key_sync_parent(live) == 0 { return 1 }
         key_sync_parent(src)
@@ -220,6 +220,18 @@ fn apk_key_place(u64 src) -> u64 {
     // Should this fail, there are two keys, and the panel asks
     if unlink(other) == 0 { key_sync_parent(other) }
     return 1
+}
+
+// On the compile thread, at every start. From Android 9 on the key moves to where the backup can find it; should that fail,
+// the old file goes on signing.
+fn apk_key_boot() {
+    u8[KEY_PATH] p
+    u8[KEY_PATH] oldp
+    key_unstage()
+    if key_path(g_int_dir, "no_backup/apk-signing.new", p, KEY_PATH) != 0 { unlink(p) }        // of version 0.9.0
+    if g_sdk < 28 { return }
+    if apk_key_find(p) != KEY_OK || key_old(oldp) == 0 { return }
+    if access(oldp, 0) == 0 { apk_key_place(p) }           // it is the only one, or the same as the new one
 }
 
 // Makes the key in `src` the one that signs. What is in both places now is kept first. 0, or why nothing was changed.

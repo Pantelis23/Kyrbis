@@ -4,6 +4,7 @@
 // an exported APK is copied to <files dir>/../out. krc itself runs through the real loader. Steps:
 //   sdk=<n>          Android's API level; 0 without this step
 //   start            open the project, as the first onCreate does
+//   boot             what onCreate leaves for the compile thread, before the threads start
 //   act=<n>          what the render thread does with these action flags; the job it starts stays waiting
 //   do               what the compile thread does
 //   full noexport badlist   from now on no file can grow / the copy to Downloads fails / no folder can be read to its end
@@ -84,6 +85,7 @@ fn unlink(u64 p) -> i32 { may(); return did(sc(35, 0 - 100, p, 0, 0, 0, 0), "unl
 fn rmdir(u64 p) -> i32 { return sc(35, 0 - 100, p, 0x200, 0, 0, 0) }
 fn rename(u64 a, u64 b) -> i32 { may(); return did(sc(38, 0 - 100, a, 0 - 100, b, 0, 0), "rename", a, b) }
 fn access(u64 p, i64 m) -> i32 { return sc(48, 0 - 100, p, m, 0, 0, 0) }
+fn lstat(u64 p, u64 st) -> i32 { return sc(79, 0 - 100, p, st, 0x100, 0, 0) }
 fn pipe(u64 fds) -> i32 { return sc(59, fds, 0, 0, 0, 0, 0) }
 fn fork() -> i32 {
     i64 pid = sc(220, 17, 0, 0, 0, 0, 0)
@@ -174,6 +176,7 @@ fn step(u64 s) {
     u64 v = 0
     if core_step(s) != 0 { return }
     if ic_streq(s, "start") != 0 { ic_strcpy(g_data_dir, g_int_dir, 512); ide_project_start(); return }
+    if ic_streq(s, "boot") != 0 { g_run_busy = 1; g_job = JOB_START; return }
     v = arg(s, "begin", rest); if v != 0 { ic_strcpy(g_data_dir, g_int_dir, 512); apk_project_start(v); return }
     if ic_streq(s, "do") != 0 { println(f"job {job_do(alloc(16384))} busy {g_run_busy}"); return }
     if ic_streq(s, "full") != 0 {

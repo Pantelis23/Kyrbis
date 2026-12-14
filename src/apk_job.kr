@@ -9,6 +9,7 @@ const u64 JOB_APK      = 2
 const u64 JOB_KEY_LOOK = 3
 const u64 JOB_KEY_TAKE = 4
 const u64 JOB_KEY_NEW  = 5
+const u64 JOB_START    = 6   // the first one of the process, given before the threads run
 
 static u64 g_job        = 0   // what the compile thread is to do next
 static u64 g_job_src    = 0   // a copy of the program's main file ...
@@ -307,6 +308,7 @@ fn job_do(u64 comp_out) -> u64 {
     a64_dsb_ish()
     g_job = 0
     store8(comp_out, 0)
+    if kind == JOB_START { apk_key_boot(); own_outputs_move() }
     if kind == JOB_RUN { job_run(comp_out) }
     if kind == JOB_APK { job_apk(comp_out) }
     if kind == JOB_KEY_LOOK { apk_key_look(comp_out, 16380) }

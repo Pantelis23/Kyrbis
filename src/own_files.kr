@@ -12,3 +12,59 @@ fn out_path(u64 out512, u64 name) -> u64 {
     mkdir(dir, 0x1C0)
     return proj_path(out512, dir, name)
 }
+
+// 1 = `path` is an APK that Kyrbis built as files/<name>: its first entry is the stored manifest, with the package that
+// <name> gives
+fn apk_is_ours(u64 path, u64 name) -> u64 {
+    u8[256] st
+    if lstat(path, st) != 0 { return 0 }
+    if (load32(st + 16) & 0xF000) != 0x8000 { return 0 }                   // st_mode: a regular file, no link
+    u64 n = ic_strlen(name)
+    if n < 5 || n > 100 { return 0 }
+    if ic_streq(name + n - 4, ".apk") == 0 { return 0 }
+    u8[128] app
+    u8[64] slug
+    u8[128] pkg
+    ic_memcpy(app, name, n - 4); store8(app + n - 4, 0)
+    ide_sanitize_slug(app, slug, 48, 1)
+    u64 pn = ic_strcat(pkg, ic_strcpy(pkg, "org.heniokhos.", 128), slug, 128)
+
+    u8[4096] b
+    i64 fd = open(path, 0x80000, 0)
+    if fd < 0 { return 0 }
+    i64 got = read(fd, b, 4096)
+    close(fd)
+    if got < 60 { return 0 }
+    if load32(b) != 0x04034B50 || load16(b + 8) != 0 || load16(b + 26) != 19 { return 0 }
+    if ic_streq_n(b + 30, 19, "AndroidManifest.xml") == 0 { return 0 }
+    i64 pos = 49
+    while pos + 2 * pn + 4 <= got {                                          // a string at pos: its length, UTF-16, a zero
+        if load16(b + pos) == pn && load16(b + pos + 2 + 2 * pn) == 0 {
+            u64 i = 0
+            while i < pn && load16(b + pos + 2 + 2 * i) == load8(pkg + i) { i = i + 1 }
+            if i == pn { return 1 }
+        }
+        pos = pos + 1
+    }
+    return 0
+}
+
+// On the compile thread, at the start: what earlier versions built between the projects goes to no_backup/out. Any other
+// APK stays, as does one that is there already.
+fn own_outputs_move() {
+    u8[512] from
+    u8[512] to
+    if proj_path(from, g_int_dir, "ide_out.elf") != 0 { unlink(from) }
+    u64 dp = opendir(g_int_dir)
+    if dp == 0 { return }
+    while 1 == 1 {
+        u64 ent = readdir(dp)
+        if ent == 0 { break }
+        u64 nm = ent + 19
+        if proj_path(from, g_int_dir, nm) == 0 { continue }
+        if apk_is_ours(from, nm) == 0 { continue }
+        if out_path(to, nm) == 0 { continue }
+        if access(to, 0) != 0 { if load32(__errno()) == 2 { rename(from, to) } }
+    }
+    closedir(dp)
+}

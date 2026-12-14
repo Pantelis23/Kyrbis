@@ -1071,6 +1071,7 @@ PINNED = [
     ("main_ide_apk.kr", "if g_activity == a { g_activity = 0 }"),
     ("main_ide_apk.kr", "if secret != 0 {"),
     ("apk_job.kr", "if load32(__errno()) != 2 || g_job_wrap == 0 { return 6 }"),
+    ("main_ide_apk.kr", "g_sdk = load32(activity + 48)"),
     ("apk_job.kr", "fn job_give(u64 kind) { a64_dsb_ish(); g_job = kind }"),
 ]
 
@@ -1102,6 +1103,9 @@ def shells(tmp):
     text = re.sub(r"//.*", "", open(os.path.join(ROOT, "src/main_ide_apk.kr")).read())
     loop = text[text.index("fn apk_render_thread("):]
     check("shells: the render thread does what the editor asked for", (loop.count("apk_actions(act)"), loop.index("u64 act = g_act_flags") < loop.find("apk_actions(act)")), (1, True))
+    start = text[text.index("fn ANativeActivity_onCreate("):]
+    order = [start.find(t) for t in ("g_run_busy = 1", "g_job = JOB_START", "g_threads_started = 1", "pthread_create(")]
+    check("shells: the first job is there before the threads, so that nothing comes between", (min(order) > 0, order == sorted(order)), (True, True))
     held, fn, bad = 0, "", []
     for l in text.splitlines():
         m = re.match(r"fn (\w+)\(", l)
@@ -1582,6 +1586,9 @@ def key_places(a):
     a.reset()
     key_changes(a)
     key_kept(a)
+    key_boot(a)
+    key_crash(a)
+    old_outputs(a)
 
 
 def good(text):
@@ -1717,6 +1724,122 @@ def key_kept(a):
     place(a, {OLD: "damaged"})
     r = a.go("sdk=28", "intruder", NEWKEY, "do", "con")
     check("kept: nor by NEW KEY", (r[-1], a.key_files()), ("error: there is a signing key already; it was not replaced", {OLD: "damaged", NEW: KEY2}))
+    a.reset()
+
+
+def key_boot(a):
+    """What the start does with the key: API 28 is the first that moves it."""
+    jobs = [(sdk, *c) for sdk in (21, 27, 28, 37) for c in cells() if c[2] != KEPT + "bad99"]
+
+    def one(b, job):
+        place(b, {**job[4], STAGE: KEY3, "no_backup/apk-signing.new": KEY3})
+        return b.go(f"sdk={job[0]}", "log", "boot", "do"), b.key_files()
+
+    for (sdk, old, new, kept, files), (r, after) in zip(jobs, parallel(a, jobs, one)):
+        want = dict(files)
+        if sdk >= 28 and old == "G" and new in "AG": want[NEW] = want.pop(OLD)
+        check(f"start: API {sdk}, old {old}, new {new}, kept {kept}", (r[-1], after), ("job 6 busy 0", want))
+        check(f"start: API {sdk}, old {old}, new {new}, kept {kept}: on the disk in time", in_order(r, sdk), [])
+    place(a, {OLD: KEY1.upper(), NEW: KEY1})
+    a.go("sdk=28", "boot", "do")
+    check("start: the same key twice, in capitals", a.key_files(), {NEW: KEY1})
+    place(a, {NEW: KEY1, OLD: KEY2})                        # version 0.9.0 was put back for a while and made its own key
+    r = a.go("sdk=28", "boot", "do", INFO, "do", "key")
+    check("start: a key that version 0.9.0 made meanwhile: both stay", (r[2], a.key_files()), ("key 6 found 6", {NEW: KEY1, OLD: KEY2}))
+    prog = a.put(os.path.join(os.path.dirname(a.dir), "prog.kr"), "fn main() { println(1) }\n")
+    for what, files in (("a file in the way of the folder", {"signing": "x"}), ("closed", {"signing/x": "x"})):
+        if what == "closed" and os.getuid() == 0: continue
+        place(a, {OLD: KEY1, **files})
+        if what == "closed": os.chmod(a.dir + "/signing", 0o500)
+        r = a.go("sdk=28", "boot", "do", "start", f"tab=main.kr={prog}", APK, "do", "state", "con")
+        left = a.key_files()
+        if what == "closed": os.chmod(a.dir + "/signing", 0o700)
+        check(f"start: {what}: the old key goes on signing", (r[2] if what == "closed" else "run 2 exit 0", left, NOTICE in r), ("run 2 exit 0", {OLD: KEY1}, False))
+    check("start: nothing runs before it", a.go("boot", "start", RUN, APK, RESTORE, "do", "do"), ["job 6 busy 0", "job 0 busy 0"])
+    a.reset()
+
+
+def key_crash(a):
+    """Ends the process at every single change of a file. No key value may be lost, and none made unasked."""
+    prog = a.put(os.path.join(os.path.dirname(a.dir), "prog.kr"), "fn main() { println(1) }\n")
+    start = ("start", f"tab=main.kr={prog}")
+    k = KEPT + "old"
+    cases = {
+        "the move": ({OLD: KEY1}, ("boot", "do")),
+        "both the same": ({OLD: KEY1, NEW: KEY1}, ("boot", "do")),
+        "the first export": ({}, (*start, APK, "do")),
+        "the first export, part of a key left": ({STAGE: KEY2[:20]}, (*start, APK, "do")),
+        "RESTORE": ({NEW: KEY1}, (RESTORE, "do")),
+        "RESTORE, not moved yet": ({OLD: KEY1}, (RESTORE, "do")),
+        "RESTORE, the copy exists": ({NEW: KEY1, k + "01": KEY1[:9], k + "02": KEY1}, (RESTORE, "do")),
+        "RESTORE, no key": ({}, (RESTORE, "do")),
+        "RESTORE, a damaged key": ({NEW: KEY1[:20], k + "01": KEY2}, (RESTORE, "do")),
+        "NEW KEY": ({OLD: KEY1[:20]}, (NEWKEY, "do")),
+        "NEW KEY after one of version 0.9.0 that did not finish": ({"no_backup/apk-signing.bad01": KEY1[:20]}, (NEWKEY, "do")),
+        "the old outputs": ({OLD: KEY1}, ("boot", "do")),
+    }
+    vals = lambda b: {t.strip().lower() for p, t in b.key_files().items() if good(t) and p != STAGE}
+    jobs = [(name, sdk) for name in cases for sdk in (27, 28)]
+
+    def one(b, job):
+        files, steps = cases[job[0]]
+        sdk, bad, n, rc = f"sdk={job[1]}", [], 0, 77
+        while rc == 77 and n < 200:
+            n += 1
+            place(b, files)
+            if job[0] == "the old outputs": b.put("ide_out.elf", "x")
+            before, was = vals(b), b.go("key")[0][-1]
+            r = b.go(sdk, f"crash={n}", *steps)
+            rc = r[0] if r and isinstance(r[0], int) else 0
+            mid = vals(b)
+            if not before <= mid: bad.append((n, "lost", before - mid))
+            found = b.go(sdk, "key")[0][-1]
+            r = b.go(sdk, "boot", "do", *start, APK, "do", "state", "con")
+            if not mid <= vals(b): bad.append((n, "lost after the next start", b.key_files()))
+            if was != "1" and (NOTICE in r or vals(b) != mid): bad.append((n, "a new key unasked", r))
+            if found == "1" and NOTICE not in r: bad.append((n, "a new key without its notice", r))
+            if STAGE in b.key_files(): bad.append((n, "left", STAGE))
+            if r[2] == "run 2 exit 0":
+                if job[1] >= 28 and NEW not in b.keys(): bad.append((n, "not in its place", b.key_files()))
+            elif found not in "367" : bad.append((n, "no export", r))
+        return n, rc, bad[:3]
+
+    points = 0
+    for (name, sdk), (n, rc, bad) in zip(jobs, parallel(a, jobs, one)):
+        check(f"crash: {name}, API {sdk}: at each of {n - 1} points", (rc, bad), (0, []))
+        points += n - 1
+    check("crash: there were many points", points > 200)
+
+
+def old_outputs(a):
+    """What version 0.9.0 left between the projects."""
+    prog = lambda n: a.put(os.path.join(os.path.dirname(a.dir), "prog.kr"), f'fn main() -> u64 {{ u64 app_name = "{n}"; return 0 }}\n')
+    place(a, {OLD: KEY1})
+    for n in ("First App", "Second", "Third"): a.go("start", f"tab=main.kr={prog(n)}", APK, "do")
+    names = sorted(os.listdir(a.out))
+    made = {n: open(os.path.join(a.out, n), "rb").read() for n in names}
+    put = lambda n, b: (os.makedirs(os.path.dirname(os.path.join(a.files, n)), exist_ok=True), open(os.path.join(a.files, n), "wb").write(b))
+    first, second, third = names
+    z = zipfile.ZipFile(os.path.join(a.out, first))
+    for how, name in ((zipfile.ZIP_DEFLATED, "packed"), (zipfile.ZIP_STORED, "order")):
+        with zipfile.ZipFile(os.path.join(a.dir, name), "w") as w:
+            if name == "order": w.writestr("a", "x")
+            w.writestr("AndroidManifest.xml", z.read("AndroidManifest.xml"), how)
+    shutil.rmtree(a.nb + "/out")
+    put(first, made[first]); put("ide_out.elf", b"x")
+    put(third, made[third]); os.makedirs(a.nb + "/out"); open(a.nb + "/out/" + third, "w").write("another")
+    stay = {"other.apk": made[first], "x.apk": b"PK\3\4", "sub/" + second: made[second], "notes.txt": b"x", third: made[third]}
+    for n, b in stay.items(): put(n, b)
+    os.symlink(os.path.join(a.files, "sub", second), os.path.join(a.files, second))
+    a.go("boot", "do")
+    here = sorted(os.path.relpath(os.path.join(d, n), a.files) for d, _, fs in os.walk(a.files) for n in fs if not n.endswith(".kr"))
+    check("outputs: only Kyrbis's own APKs are moved, and only where there is none", (here, sorted(os.listdir(a.nb + "/out")), open(a.nb + "/out/" + third).read(), open(a.nb + "/out/" + first, "rb").read() == made[first]),
+          (sorted([*stay, second]), [first, third], "another", True))
+    for name in ("packed", "order"):
+        put(first, open(os.path.join(a.dir, name), "rb").read())
+        os.path.exists(a.nb + "/out/" + first) and os.remove(a.nb + "/out/" + first)
+        a.go("boot", "do")
+        check(f"outputs: an APK that krc did not write stays ({name})", (os.path.exists(os.path.join(a.files, first)), os.listdir(a.nb + "/out")), (True, [third]))
     a.reset()
 
 

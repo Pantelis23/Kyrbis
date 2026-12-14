@@ -64,6 +64,7 @@ extern fn rename(u64 oldp, u64 newp) -> i32
 extern fn unlink(u64 path) -> i32
 extern fn rmdir(u64 path) -> i32
 extern fn access(u64 path, i64 mode) -> i32
+extern fn lstat(u64 path, u64 st) -> i32
 extern fn fsync(i64 fd) -> i32
 extern fn __errno() -> u64
 extern fn pipe(u64 fds) -> i32
@@ -750,6 +751,7 @@ fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
     if g_ide_inited == 0 {
         g_ide_inited = 1
         ide_core_init(1) // mobile mode
+        g_sdk = load32(activity + 48)
         ic_strcpy(g_int_dir, load64(activity + 32), 512)
         ic_strcpy(g_data_dir, g_int_dir, 512)
         apk_project_start(load64(activity + 40))
@@ -780,6 +782,8 @@ fn ANativeActivity_onCreate(u64 activity, u64 savedState, u64 savedStateSize) {
     store64(cbs + 96, fn_addr("on_iq_destroyed"))
 
     if g_threads_started == 0 {
+        g_run_busy = 1                                         // nothing uses the key before it is in its place
+        g_job = JOB_START
         g_threads_started = 1
         u64[1] tid1
         u64[1] tid2
