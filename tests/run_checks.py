@@ -450,7 +450,7 @@ def project(a):
     check("dirs: KYRBIS FOLDER after another folder", a.go("start", "dir=" + src[:-1], "status", "home=4=720", "at=60", "tabs", "status"),
           ["TOO LARGE (512 KIB IS THE MOST): main.kr", "prompt 0", ">main.kr 10 0", "OPENED DIR " + a.files])
     check("dirs: that button on narrow screens, and nowhere else", (a.go("start", "dir=" + src[:-1], "home=4=320", "at=66", "at=60", "tabs"),
-          a.go("start", "home=4=300", "at=30", "home=1=720", "at=60", "home=3=720", "at=60")), (["prompt 4", "prompt 0", ">main.kr 10 0"], ["prompt 4", "prompt 1", "prompt 3"]))
+          a.go("start", "home=4=318", "at=30", "home=1=720", "at=60", "home=3=720", "at=60")), (["prompt 4", "prompt 0", ">main.kr 10 0"], ["prompt 4", "prompt 1", "prompt 3"]))
     mine = [(n, a.get(n)) for n in sorted(os.listdir(a.files))]
     for n, t in mine: os.remove(os.path.join(a.files, n))
     check("start: the private project is there, also when KernRift's source came first", a.go("begin=" + ext, "tabs", "status", "home=4=720", "at=60")[:3] + sorted(os.listdir(a.files)),

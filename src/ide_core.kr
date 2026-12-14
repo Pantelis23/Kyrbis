@@ -2362,7 +2362,7 @@ fn ic_prompt_home(i64 pw) -> i64 {
     if g_is_mobile == 0 || g_prompt_mode != 4 { return 0 }
     i64 w = pw - 234
     if w > 150 { w = 150 }
-    if w < 40 { return 0 }
+    if w < 46 { return 0 }
     return w
 }
 
