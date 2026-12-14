@@ -1,36 +1,260 @@
-// src/key_store.kr -- the signing key file on the phone, and the krc runs that make and check it
-// (apk_key.kr says where it is and why it is replaced by a rename)
+// src/key_store.kr -- the signing key files on the phone, and the krc runs that make and check them
+// (apk_key.kr says where they are)
 //
-// Only the compile thread gives apk-signing.key a name or takes it away; the render thread reads it and writes
-// apk-signing.new.
+// Only the compile thread gives a key file its name or takes it away. The render thread reads the key for BACK UP and writes
+// apk-signing.new for RESTORE, both while no job runs.
 import "apk_key.kr"
+
+// What one key file is. Only "no such file" counts as missing: one that cannot be read may be a good key.
+const u64 FILE_NONE       = 0
+const u64 FILE_GOOD       = 1
+const u64 FILE_DAMAGED    = 2
+const u64 FILE_UNREADABLE = 3
+
+// What all of them together are: the result of apk_key_find, and g_key_state
+const u64 KEY_NONE       = 1
+const u64 KEY_OK         = 2
+const u64 KEY_DAMAGED    = 3
+const u64 KEY_BUSY       = 4
+const u64 KEY_UNREADABLE = 5
+const u64 KEY_TWO        = 6    // two files, and no telling which one signed the apps
+const u64 KEY_LOST       = 7    // no key, but an earlier one was kept
+const u64 KEY_UNCHECKED  = 8    // there is a key, and krc gave no answer
+
+const u64 KEY_PATH = 256        // no longer: ic_streq looks at so many characters
+
+static u64 g_sdk = 0            // Android's API level
 
 static u64 g_krc_buf = 0
 static u64 g_krc_len = 0
 
-// 1 = there is a key file, 0 = there is none, 2 = there is one that cannot be read, or no telling
-fn apk_key_exists() -> u64 {
-    u8[512] path
-    if key_path(g_int_dir, "/apk-signing.key", path, 512) == 0 { return 2 }
-    i64 fd = open(path, 0x80000, 0)                        // O_CLOEXEC
-    if fd >= 0 { close(fd); return 1 }
-    if load32(__errno()) == 2 { return 0 }                 // ENOENT
-    return 2
+fn key_old(u64 out) -> u64 { return key_path(g_int_dir, "no_backup/apk-signing.key", out, KEY_PATH) }
+fn key_new(u64 out) -> u64 { return key_path(g_int_dir, "signing/apk-signing.key", out, KEY_PATH) }
+// Where a key goes. Android 9 is the first version whose backup can be told to take a file only encrypted.
+fn key_live(u64 out) -> u64 {
+    if g_sdk >= 28 { return key_new(out) }
+    return key_old(out)
 }
 
-// Gives the checked key in `newp` its name, for good. 0 when that fails; then nothing has changed.
-fn apk_key_commit(u64 newp) -> u64 {
-    u8[512] dir
-    u8[512] path
-    if key_path(g_int_dir, "", dir, 512) == 0 || key_path(g_int_dir, "/apk-signing.key", path, 512) == 0 { return 0 }
-    if rename(newp, path) != 0 { return 0 }
-    apk_sync_dir(dir)
+// Reads a key file: FILE_..., and a good key to hex65
+fn apk_key_file(u64 path, u64 hex65) -> u64 {
+    u8[128] raw
+    store8(hex65, 0)
+    i64 fd = open(path, 0x80000, 0)                        // O_CLOEXEC
+    if fd < 0 {
+        if load32(__errno()) == 2 { return FILE_NONE }     // ENOENT
+        return FILE_UNREADABLE
+    }
+    u64 got = 0
+    i64 n = 1
+    while n > 0 && got < 128 {
+        n = read(fd, raw + got, 128 - got)
+        if n > 0 { got = got + n }
+    }
+    u64 st = FILE_DAMAGED
+    if got < 128 { if key_from_text(raw, got, hex65) != 0 { if key_in_range(hex65) != 0 { st = FILE_GOOD } } }
+    if close(fd) != 0 || n < 0 { st = FILE_UNREADABLE }
+    ic_memset(raw, 0, 128)
+    if st != FILE_GOOD { ic_memset(hex65, 0, 65) }
+    return st
+}
+
+// The name of a kept file: <stem><nn>
+fn key_kept_path(u64 out, u64 stem, u64 nn) -> u64 {
+    if key_path(g_int_dir, stem, out, KEY_PATH - 2) == 0 { return 0 }
+    u64 n = ic_strlen(out)
+    store8(out + n, 48 + nn / 10); store8(out + n + 1, 48 + nn % 10); store8(out + n + 2, 0)
     return 1
 }
 
-// Runs `krc <opt><file>` and takes the fingerprint it prints. Returns krc's exit code: 1 is its refusal, more is no
-// answer at all (it did not start, or was killed). Its output is in out.
-fn apk_key_krc(u64 opt, u64 file, u64 out, u64 cap) -> u64 {
+// 1 = a key that was replaced is kept, or that cannot be told
+fn apk_key_kept() -> u64 {
+    u8[KEY_PATH] p
+    u64[3] stem
+    stem[0] = "no_backup/keys/apk-signing.old"
+    stem[1] = "no_backup/keys/apk-signing.bad"
+    stem[2] = "no_backup/apk-signing.bad"                  // of version 0.9.0
+    u64 i = 0
+    while i < 297 {
+        if key_kept_path(p, stem[i / 99], i % 99 + 1) == 0 { return 1 }
+        if access(p, 0) == 0 { return 1 }
+        if load32(__errno()) != 2 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Looks at both places: KEY_NONE, _OK (its file is in `out`), _DAMAGED, _UNREADABLE, _TWO or _LOST
+fn apk_key_find(u64 out) -> u64 {
+    u8[KEY_PATH] oldp
+    u8[KEY_PATH] newp
+    u8[65] oldk
+    u8[65] newk
+    store8(out, 0)
+    if key_old(oldp) == 0 || key_new(newp) == 0 { return KEY_UNREADABLE }
+    u64 o = apk_key_file(oldp, oldk)
+    u64 n = apk_key_file(newp, newk)
+    u64 same = 0
+    if o == FILE_GOOD && n == FILE_GOOD { same = key_same(oldk, newk) }
+    ic_memset(oldk, 0, 65)
+    ic_memset(newk, 0, 65)
+    if o == FILE_UNREADABLE || n == FILE_UNREADABLE { return KEY_UNREADABLE }
+    if o == FILE_NONE && n == FILE_NONE { if apk_key_kept() != 0 { return KEY_LOST } return KEY_NONE }
+    if o != FILE_GOOD && n != FILE_GOOD { return KEY_DAMAGED }
+    if o != FILE_NONE && n != FILE_NONE && same == 0 { return KEY_TWO }
+    if same != 0 { key_live(out) } else if o == FILE_GOOD { ic_strcpy(out, oldp, KEY_PATH) } else { ic_strcpy(out, newp, KEY_PATH) }
+    return KEY_OK
+}
+
+// Why there is no export with what apk_key_find found
+fn apk_key_why(u64 found) -> u64 {
+    if found == KEY_DAMAGED { return "error: the signing key is damaged; see FILES > SIGNING KEY\n" }
+    if found == KEY_TWO { return "error: there are two signing keys; choose in FILES > SIGNING KEY\n" }
+    if found == KEY_LOST { return "error: your key is gone; see FILES > SIGNING KEY\n" }
+    return "error: the signing key cannot be read; see FILES > SIGNING KEY\n"
+}
+
+// ---- Moving and keeping ----
+
+// Writes what is in a file, or the names that are in a folder, to the disk. 1 = done.
+fn key_sync(u64 path) -> u64 {
+    i64 fd = open(path, 0x80000, 0)
+    if fd < 0 { return 0 }
+    i64 r = fsync(fd)
+    close(fd)
+    if r != 0 { return 0 }
+    return 1
+}
+
+// The same for the folder that a file or folder is in
+fn key_sync_parent(u64 path) -> u64 {
+    u8[KEY_PATH] dir
+    u64 n = ic_strcpy(dir, path, KEY_PATH)
+    while n > 1 && load8(dir + n) != 47 { n = n - 1 }
+    store8(dir + n, 0)
+    return key_sync(dir)
+}
+
+// Makes a folder that only this app can open. 1 = it is there, and its name is on the disk.
+fn key_mkdir(u64 rel) -> u64 {
+    u8[KEY_PATH] dir
+    if key_path(g_int_dir, rel, dir, KEY_PATH) == 0 { return 0 }
+    if mkdir(dir, 0x1C0) != 0 { if load32(__errno()) != 17 { return 0 } }          // EEXIST
+    return key_sync_parent(dir)
+}
+
+// Where a key waits that is not in use yet. Such a file is nobody's key and is deleted at every start.
+fn key_stage(u64 out) -> u64 {
+    if key_path(g_int_dir, "no_backup/keys/apk-signing.new", out, KEY_PATH) == 0 { return 0 }
+    if key_mkdir("no_backup") == 0 { return 0 }
+    return key_mkdir("no_backup/keys")
+}
+fn key_unstage() {
+    u8[KEY_PATH] p
+    if key_path(g_int_dir, "no_backup/keys/apk-signing.new", p, KEY_PATH) != 0 { unlink(p) }
+}
+
+// Copies a key file that is about to be replaced to no_backup/keys/apk-signing.old<nn>, or .bad<nn> when it is damaged. A key
+// that is kept already is not copied again. 1 = it is there, and on the disk.
+fn apk_key_keep(u64 path, u64 kind) -> u64 {
+    u8[KEY_PATH] to
+    u8[65] hex
+    u8[65] have
+    u64 stem = "no_backup/keys/apk-signing.bad"
+    u64 nn = 1
+    u64 ok = 0
+    if key_stage(to) == 0 { return 0 }
+    if kind == FILE_GOOD {
+        stem = "no_backup/keys/apk-signing.old"
+        apk_key_file(path, hex)
+        while nn < 100 && ok == 0 {
+            if key_kept_path(to, stem, nn) != 0 { if apk_key_file(to, have) == FILE_GOOD { ok = key_same(hex, have) } }
+            nn = nn + 1
+        }
+        ic_memset(hex, 0, 65)
+        ic_memset(have, 0, 65)
+        if ok != 0 { return key_sync(to) & key_sync_parent(to) }       // an earlier run may have ended before it did that
+    }
+    i64 from = open(path, 0x80000, 0)
+    if from < 0 { return 0 }
+    i64 fd = 0 - 1
+    nn = 1
+    while nn < 100 {                                                   // the first number that is free
+        if key_kept_path(to, stem, nn) == 0 { break }
+        fd = open(to, 0x800C1, 0x180)                                  // O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600
+        if fd >= 0 || load32(__errno()) != 17 { break }
+        nn = nn + 1
+    }
+    if fd < 0 { close(from); return 0 }
+    u8[4096] part
+    i64 n = 1
+    ok = 1
+    while n > 0 && ok != 0 {
+        n = read(from, part, 4096)
+        if n > 0 { ok = apk_write_all(fd, part, n) }
+    }
+    ic_memset(part, 0, 4096)
+    close(from)
+    if n < 0 || fsync(fd) != 0 { ok = 0 }
+    if close(fd) != 0 { ok = 0 }
+    if ok != 0 { ok = key_sync_parent(to) }
+    if ok == 0 { unlink(to) }
+    return ok
+}
+
+// Moves the good key `src` to LIVE's place, if it is not there, and then empties the other place, whose key is the same or
+// was kept. 0 = not moved.
+fn apk_key_place(u64 src) -> u64 {
+    u8[KEY_PATH] live
+    u8[KEY_PATH] other
+    if key_live(live) == 0 { return 0 }
+    if g_sdk >= 28 { key_old(other) } else { key_new(other) }
+    if key_sync(src) == 0 { return 0 }
+    if ic_streq(src, live) == 0 {
+        if g_sdk >= 28 { if key_mkdir("signing") == 0 { return 0 } }
+        if rename(src, live) != 0 { return 0 }
+        if key_sync_parent(live) == 0 { return 1 }
+        key_sync_parent(src)
+        if ic_streq(src, other) != 0 { return 1 }
+    } else if key_sync_parent(live) == 0 { return 1 }
+    // Should this fail, there are two keys, and the panel asks
+    if unlink(other) == 0 { key_sync_parent(other) }
+    return 1
+}
+
+// Makes the key in `src` the one that signs. What is in both places now is kept first. 0, or why nothing was changed.
+fn apk_key_install(u64 src) -> u64 {
+    u8[KEY_PATH] p
+    u8[65] want
+    u8[65] have
+    u64 why = 0
+    if apk_key_file(src, want) != FILE_GOOD { why = "error: the signing key could not be saved; nothing was changed\n" }
+    u64 i = 0
+    while i < 2 && why == 0 {
+        if i == 0 { key_old(p) } else { key_new(p) }
+        if ic_streq(p, src) == 0 {
+            u64 kind = apk_key_file(p, have)
+            if kind == FILE_UNREADABLE { why = "error: a key file cannot be read; nothing was changed\n" }
+            else if kind == FILE_DAMAGED || (kind == FILE_GOOD && key_same(want, have) == 0) {
+                if apk_key_keep(p, kind) == 0 { why = "error: the key that is here could not be kept; nothing was changed\n" }
+            }
+        }
+        i = i + 1
+    }
+    ic_memset(want, 0, 65)
+    ic_memset(have, 0, 65)
+    if why != 0 { return why }
+    if apk_key_place(src) == 0 { return "error: the signing key could not be saved; nothing was changed\n" }
+    return 0
+}
+
+// ---- krc ----
+
+// Runs `krc <opt><file>` and takes the fingerprint it prints to fp65. 0, or not: "" in fp65. Its output is in out.
+fn apk_key_krc(u64 opt, u64 file, u64 fp65, u64 out, u64 cap) -> u64 {
+    store8(out, 0)
+    store8(fp65, 0)
+    if g_krc_buf == 0 || g_krc_len < 64 { return 127 }
     u8[560] arg
     u64 p = ic_strcpy(arg, opt, 32)
     ic_strcat(arg, p, file, 560)
@@ -40,157 +264,115 @@ fn apk_key_krc(u64 opt, u64 file, u64 out, u64 cap) -> u64 {
     u64[1] rc
     u64 n = kr_run_pie_elf(g_krc_buf, g_krc_len, 2, av, out, cap, 20, rc)
     if load64(rc) != 0 { return load64(rc) }
-    if key_last_line_sha(out, n, g_key_fp) == 0 { return 127 }
+    if key_last_line_sha(out, n, fp65) == 0 { return 127 }
     return 0
 }
 
-// Makes the key, where there is none. krc writes it to a new file, which gets its name only when it is complete.
-// Returns 0, or 1 with the reason in out.
-fn apk_key_make(u64 out, u64 cap) -> u64 {
-    u8[512] dir
-    u8[512] newp
-    if key_path(g_int_dir, "", dir, 512) == 0 || key_path(g_int_dir, "/apk-signing.new", newp, 512) == 0 {
-        ic_strcpy(out, "error: no private folder for the signing key\n", cap)
-        return 1
+// krc makes a new key in `stage`, where it signs nothing yet. 1 = made; 0 = the reason is in out.
+fn apk_key_make(u64 stage, u64 out, u64 cap) -> u64 {
+    store8(out, 0)
+    store8(g_key_fp, 0)
+    if key_stage(stage) != 0 {
+        unlink(stage)
+        if apk_key_krc("--apk-keygen=", stage, g_key_fp, out, cap) == 0 { return 1 }
+        unlink(stage)
     }
-    mkdir(dir, 0x1C0)
-    unlink(newp)
-    if apk_key_krc("--apk-keygen=", newp, out, cap) != 0 {
-        unlink(newp); store8(g_key_fp, 0)
-        if load8(out) == 0 { ic_strcpy(out, "error: the signing key could not be made\n", cap) }
-        return 1
-    }
-    // Asked again here, next to the rename: a key is never replaced by one that was made for want of it
-    if apk_key_exists() != 0 {
-        unlink(newp); store8(g_key_fp, 0)
-        ic_strcpy(out, "error: there is a signing key already; it was not replaced\n", cap)
-        return 1
-    }
-    if apk_key_commit(newp) == 0 {
-        unlink(newp); store8(g_key_fp, 0)
-        ic_strcpy(out, "error: the signing key could not be saved\n", cap)
-        return 1
-    }
-    g_key_state = 2
+    if load8(out) == 0 { ic_strcpy(out, "error: the signing key could not be made\n", cap) }
     return 0
 }
 
-// 1 = the file was read completely, and it is no key. krc's word is not enough for that: it also ends with 1 when it
-// has no memory, or cannot read the file for the moment, and the panel offers to put a damaged key aside.
-fn apk_key_damaged(u64 path) -> u64 {
-    u8[128] raw
-    u8[65] hex
-    i64 fd = open(path, 0x80000, 0)
-    if fd < 0 { return 0 }
-    u64 got = 0
-    i64 n = 1
-    while n > 0 && got < 128 {
-        n = read(fd, raw + got, 128 - got)
-        if n > 0 { got = got + n }
-    }
-    if close(fd) != 0 || n < 0 { return 0 }
-    u64 bad = 1
-    if got < 128 { if key_from_text(raw, got, hex) != 0 { bad = 1 - key_in_range(hex) } }
-    ic_memset(raw, 0, 128)
-    ic_memset(hex, 0, 65)
-    return bad
+// The new key in `stage` becomes the one that signs, if there still is what `was` there when it was made: a key is never
+// replaced by one that was made for want of it. 0, or why nothing was changed.
+fn apk_key_adopt(u64 stage, u64 was) -> u64 {
+    u8[KEY_PATH] p
+    u64 why = "error: there is a signing key already; it was not replaced\n"
+    if apk_key_find(p) == was { why = apk_key_install(stage) }
+    if why != 0 { unlink(stage); store8(g_key_fp, 0) }
+    return why
 }
 
 // On the compile thread: looks at the key for the panel.
 fn apk_key_look(u64 out, u64 cap) {
-    u8[512] path
-    if key_path(g_int_dir, "/apk-signing.key", path, 512) == 0 { return }
-    u64 rc = apk_key_krc("--apk-key-info=", path, out, cap)
-    if rc == 0 { g_key_state = 2; return }
+    u8[KEY_PATH] path
+    u64 st = apk_key_find(path)
     store8(g_key_fp, 0)
-    if rc == 1 && apk_key_damaged(path) != 0 { g_key_state = 3 } else { g_key_state = 5 }
+    if st == KEY_OK { if apk_key_krc("--apk-key-info=", path, g_key_fp, out, cap) != 0 { st = KEY_UNCHECKED } }
+    a64_dsb_ish()                                          // the other thread goes by the state
+    g_key_state = st
+}
+
+// The console after a change of the key
+fn key_report(u64 title, u64 text) {
+    u64 cp = ic_strcpy(g_con_buf, title, 32760)
+    cp = ic_strcat(g_con_buf, cp, "\nCertificate SHA-256:\n", 32760)
+    cp = ic_strcat(g_con_buf, cp, g_key_fp, 32760)
+    g_con_len = ic_strcat(g_con_buf, cp, text, 32760)
+    g_run_state = 2
+}
+
+// ... and when there was none
+fn key_refuse(u64 why, u64 more) {
+    u64 cp = ic_strcpy(g_con_buf, why, 32760)
+    g_con_len = ic_strcat(g_con_buf, cp, more, 32760)
+    g_run_state = 3
+}
+
+// Why a key is not changed with what apk_key_find found
+fn key_refusal(u64 found) -> u64 {
+    if found == KEY_TWO { return apk_key_why(found) }
+    return "error: a key file cannot be read; nothing was changed\n"
 }
 
 // On the compile thread: the key in apk-signing.new takes the place of the old one, if krc accepts it.
 fn apk_key_take(u64 out, u64 cap) {
-    u8[512] newp
-    if key_path(g_int_dir, "/apk-signing.new", newp, 512) == 0 { return }
+    u8[KEY_PATH] stage
+    u8[KEY_PATH] p
     u8[65] oldfp
-    ic_memcpy(oldfp, g_key_fp, 65)
-    u64 cp = 0
     u64 why = 0
-    if apk_key_krc("--apk-key-info=", newp, out, cap) != 0 { why = "error: this is not a usable signing key; nothing was changed\n" }
-    else {
-        if apk_key_commit(newp) == 0 { why = "error: the signing key could not be saved; nothing was changed\n"; store8(out, 0) }
-    }
+    ic_memcpy(oldfp, g_key_fp, 65)
+    u64 was = apk_key_find(p)
+    store8(out, 0)
+    if key_stage(stage) == 0 { why = "error: the signing key could not be saved; nothing was changed\n" }
+    else if was == KEY_UNREADABLE || was == KEY_TWO { why = key_refusal(was) }
+    else if apk_key_krc("--apk-key-info=", stage, g_key_fp, out, cap) != 0 { why = "error: this is not a usable signing key; nothing was changed\n" }
+    else { why = apk_key_install(stage); if why != 0 { store8(out, 0) } }
     if why != 0 {
-        unlink(newp)
+        key_unstage()
         ic_memcpy(g_key_fp, oldfp, 65)
-        cp = ic_strcpy(g_con_buf, why, 32760)
-        g_con_len = ic_strcat(g_con_buf, cp, out, 32760)
-        g_run_state = 3
+        key_refuse(why, out)
         return
     }
-    g_key_state = 2
-    cp = ic_strcpy(g_con_buf, "SIGNING KEY RESTORED\nCertificate SHA-256:\n", 32760)
-    cp = ic_strcat(g_con_buf, cp, g_key_fp, 32760)
-    cp = ic_strcat(g_con_buf, cp, "\nThe key is still on the clipboard: copy something else now.\n", 32760)
+    g_key_state = KEY_OK
+    key_report("SIGNING KEY RESTORED", "\nThe key is still on the clipboard: copy something else now.\n")
     // krc's warning, if it has one: it comes before the fingerprint line
-    if ic_strlen(out) > 66 { cp = ic_strcat(g_con_buf, cp, out, 32760) }
-    g_con_len = cp
-    g_run_state = 2
+    if ic_strlen(out) > 66 { g_con_len = ic_strcat(g_con_buf, g_con_len, out, 32760) }
 }
 
-// On the compile thread: a key file that krc refuses is put aside as apk-signing.bad<n>, and a new key is made.
+// On the compile thread: NEW KEY, for a key that is damaged or gone.
 fn apk_key_renew(u64 out, u64 cap) {
-    u8[512] path
-    u8[512] bad
-    if key_path(g_int_dir, "/apk-signing.key", path, 512) == 0 || key_path(g_int_dir, "/apk-signing.bad00", bad, 512) == 0 { return }
-    u64 num = ic_strlen(bad) - 2
-    u64 k = 1
-    while k < 100 {                                        // the first number that is free
-        store8(bad + num, 48 + k / 10); store8(bad + num + 1, 48 + k % 10)
-        i64 fd = open(bad, 0x80000, 0)
-        if fd >= 0 { close(fd) } else if load32(__errno()) == 2 { break }
-        k = k + 1
-    }
-    apk_key_look(out, cap)
-    u64 why = 0
-    if g_key_state == 5 { why = "error: the signing key could not be checked; nothing was changed\n" }
-    else if g_key_state != 3 { why = "The signing key is in order; it was not replaced.\n" }
-    else if k == 100 || apk_key_damaged(path) == 0 || rename(path, bad) != 0 { why = "error: the damaged key file could not be put aside; nothing was changed\n" }
-    else if apk_key_make(out, cap) != 0 { rename(bad, path); g_key_state = 3; why = out }
-    u64 cp = 0
-    if why != 0 { g_con_len = ic_strcpy(g_con_buf, why, 32760); g_run_state = 3; return }
-    cp = ic_strcpy(g_con_buf, "NEW SIGNING KEY MADE\nCertificate SHA-256:\n", 32760)
-    cp = ic_strcat(g_con_buf, cp, g_key_fp, 32760)
-    g_con_len = ic_strcat(g_con_buf, cp, "\nBACK IT UP NOW: FILES > SIGNING KEY.\n", 32760)
-    g_run_state = 2
-}
-
-// The key as 64 hex characters, zero-terminated. 0 when there is none that is readable.
-fn apk_key_read(u64 out65) -> u64 {
-    u8[512] path
-    u8[96] raw
-    if key_path(g_int_dir, "/apk-signing.key", path, 512) == 0 { return 0 }
-    i64 fd = open(path, 0x80000, 0)
-    if fd < 0 { return 0 }
-    i64 n = read(fd, raw, 96)
-    close(fd)
-    u64 ok = 0
-    if n > 0 { ok = key_from_text(raw, n, out65) }
-    ic_memset(raw, 0, 96)
-    return ok
+    u8[KEY_PATH] stage
+    u8[KEY_PATH] p
+    u64 was = apk_key_find(p)
+    if was == KEY_OK { key_refuse("The signing key is in order; it was not replaced.\n", ""); return }
+    if was == KEY_NONE { key_refuse("There is no key yet. Kyrbis makes one with your first APK.\n", ""); return }
+    if was != KEY_DAMAGED && was != KEY_LOST { key_refuse(key_refusal(was), ""); return }
+    if apk_key_make(stage, out, cap) == 0 { key_refuse(out, ""); return }
+    u64 why = apk_key_adopt(stage, was)
+    if why != 0 { key_refuse(why, ""); return }
+    g_key_state = KEY_OK
+    key_report("NEW SIGNING KEY MADE", "\nCopy it now: FILES > SIGNING KEY > BACK UP.\n")
 }
 
 // Writes a key to apk-signing.new, for apk_key_take to check and take over. 1 = written.
 fn apk_key_stage(u64 hex) -> u64 {
-    u8[512] dir
-    u8[512] newp
-    if key_path(g_int_dir, "", dir, 512) == 0 || key_path(g_int_dir, "/apk-signing.new", newp, 512) == 0 { return 0 }
-    mkdir(dir, 0x1C0)
+    u8[KEY_PATH] newp
+    if key_stage(newp) == 0 { return 0 }
     unlink(newp)
     i64 fd = open(newp, 0x800C1, 0x180)                    // O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600
     if fd < 0 { return 0 }
     u64 ok = apk_write_all(fd, hex, 64)
     if ok != 0 { ok = apk_write_all(fd, "\n", 1) }
-    if fsync(fd) != 0 { ok = 0 }
-    if close(fd) != 0 { ok = 0 }
+    if close(fd) != 0 { ok = 0 }                           // apk_key_place syncs it
     if ok == 0 { unlink(newp) }
     return ok
 }

@@ -6,9 +6,9 @@
 // The path of <name> in that folder, which is made. 0 when it does not fit.
 fn out_path(u64 out512, u64 name) -> u64 {
     u8[512] dir
-    if key_path(g_int_dir, "", dir, 512) == 0 { return 0 }
+    if key_path(g_int_dir, "no_backup", dir, 512) == 0 { return 0 }
     mkdir(dir, 0x1C0)
-    if key_path(g_int_dir, "/out", dir, 512) == 0 { return 0 }
+    if key_path(g_int_dir, "no_backup/out", dir, 512) == 0 { return 0 }
     mkdir(dir, 0x1C0)
     return proj_path(out512, dir, name)
 }

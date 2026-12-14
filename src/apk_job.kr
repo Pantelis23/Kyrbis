@@ -153,7 +153,7 @@ fn job_apk(u64 comp_out) {
     u8[128] arg_lbl
     u8[512] src_path
     u8[512] apk_path
-    u8[512] key_file
+    u8[KEY_PATH] key_file
     u8[540] arg_key
     ide_extract_app_name(g_job_src, g_job_len, app_lbl, 63)
     ide_sanitize_slug(app_lbl, apk_slug, 48, 0)
@@ -177,17 +177,14 @@ fn job_apk(u64 comp_out) {
         if wrc != 0 { job_error(apk_wrapper_error(wrc)); return }
     }
 
-    // Every app is signed with the user's own key, made with the first one
+    // Every app is signed with the user's own key. A new one signs the first app, and is kept only when that was built: its
+    // notice below must not get lost with a compile error
     u64 key_made = 0
-    u64 ks = apk_key_exists()
-    if ks == 0 {
-        if apk_key_make(comp_out, 16380) != 0 { job_error(comp_out); return }
+    u64 ks = apk_key_find(key_file)
+    if ks == KEY_NONE {
+        if apk_key_make(key_file, comp_out, 16380) == 0 { job_error(comp_out); return }
         key_made = 1
-    }
-    if ks == 2 || key_path(g_int_dir, "/apk-signing.key", key_file, 512) == 0 {
-        job_error("error: the signing key cannot be read; see FILES > SIGNING KEY\n")
-        return
-    }
+    } else if ks != KEY_OK { job_error(apk_key_why(ks)); return }
     ic_strcat(arg_key, ic_strcpy(arg_key, "--apk-key=", 20), key_file, 540)
 
     u64[12] av
@@ -211,11 +208,17 @@ fn job_apk(u64 comp_out) {
     g_run_ms  = 0
     g_run_exit = load64(a_exit)
     if g_run_exit != 0 {
+        if key_made != 0 { key_unstage(); store8(g_key_fp, 0) }
         if alen == 0 { ic_strcpy(comp_out, "APK build failed.\n", 16380) }
         g_con_len = ic_strcpy(g_con_buf, comp_out, 32760)
         g_run_state = 3
         ide_parse_console_error()
         return
+    }
+    if key_made != 0 {                                     // the key must last before an APK that needs it leaves
+        u64 why = apk_key_adopt(key_file, KEY_NONE)
+        if why != 0 { unlink(apk_path); job_error(why); return }
+        g_key_state = KEY_OK
     }
     u64 cp = 0
     u64 st = 2
@@ -229,7 +232,12 @@ fn job_apk(u64 comp_out) {
         st = 3
     }
     if key_made != 0 {
-        cp = ic_strcat(g_con_buf, cp, "\nThis is your first APK, so Kyrbis made your signing key.\nBACK IT UP NOW: FILES > SIGNING KEY.\nWithout it you cannot update your apps after a reinstall\nor from a new phone.\n\n", 32760)
+        cp = ic_strcat(g_con_buf, cp, "\nThis is your first APK here, so Kyrbis made a NEW signing key:\n", 32760)
+        cp = ic_strcat(g_con_buf, cp, g_key_fp, 32760)
+        cp = ic_strcat(g_con_buf, cp, "\nCopy it now: FILES > SIGNING KEY > BACK UP. You need it to update\nyour apps from another phone or after reinstalling Kyrbis.\n\n", 32760)
+        cp = ic_strcat(g_con_buf, cp, "Did you export apps before? Then RESTORE the key you copied\nand export again: this one cannot update them.\n", 32760)
+        if g_sdk >= 28 { cp = ic_strcat(g_con_buf, cp, "No copy? Android's backup may still have the old key. Reinstall\nKyrbis before the next backup replaces it. But first copy your\nprojects elsewhere: uninstalling deletes them from this phone.\n", 32760) }
+        cp = ic_strcat(g_con_buf, cp, "\n", 32760)
     }
     if alen > 0 { cp = ic_strcat(g_con_buf, cp, comp_out, 32760) }
     g_con_len = cp
@@ -312,21 +320,20 @@ fn job_do(u64 comp_out) -> u64 {
 // ---- The signing key panel, on the render thread (see apk_key.kr and key_store.kr) ----
 
 fn apk_key_refresh() {
-    u64 e = apk_key_exists()
-    if e == 0 { g_key_state = 1; store8(g_key_fp, 0); return }
-    if e == 2 { g_key_state = 5; store8(g_key_fp, 0); return }           // not "damaged": it may be a good one
-    if g_key_state == 2 && load8(g_key_fp) != 0 { return }
-    if g_krc_buf == 0 || g_krc_len < 64 { g_key_state = 5; return }
-    if g_run_busy != 0 { g_key_state = 4; return }
+    if g_run_busy != 0 {
+        if g_key_state != KEY_OK || load8(g_key_fp) == 0 { g_key_state = KEY_BUSY }
+        return
+    }
     g_key_state = 0
     g_run_busy = 1
     job_give(JOB_KEY_LOOK)
 }
 
 fn apk_key_backup() {
+    u8[KEY_PATH] path
     u8[65] hex
     u64 ok = 0
-    if apk_key_read(hex) != 0 { ok = apk_os_clip_set(hex, 1) }
+    if apk_key_find(path) == KEY_OK { if apk_key_file(path, hex) == FILE_GOOD { ok = apk_os_clip_set(hex, 1) } }
     ic_memset(hex, 0, 65)
     if ok != 0 { ic_strcpy(g_status_msg, "KEY COPIED: PASTE IT INTO A SAFE PLACE NOW", 150) }
     else { ic_strcpy(g_status_msg, "THE KEY COULD NOT BE COPIED", 150) }

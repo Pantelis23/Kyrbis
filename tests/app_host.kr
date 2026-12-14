@@ -2,14 +2,16 @@
 //   app_host <krc_arm64.elf> <files dir> <step>...
 // The libc functions it uses on Android are plain system calls here, the clipboard is the file <files dir>/../clip, and
 // an exported APK is copied to <files dir>/../out. krc itself runs through the real loader. Steps:
+//   sdk=<n>          Android's API level; 0 without this step
 //   start            open the project, as the first onCreate does
 //   act=<n>          what the render thread does with these action flags; the job it starts stays waiting
 //   do               what the compile thread does
 //   full noexport badlist   from now on no file can grow / the copy to Downloads fails / no folder can be read to its end
 //   intruder         a key file appears while krc makes the first key
 //   clipbuf          the length and first byte of the editor's own clipboard
-//   syncs            how many files and folders were synced to the disk since the last time
-//   state key        print; make = apk_key_make; panel=<n> busy=<n> set g_key_ui, g_run_busy
+//   log              from now on print what is done to files: @open, @write, @fsync, @mkdir, @rename, @unlink, and @krc
+//   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count
+//   state key        print; make = what the first export does with the key; panel=<n> busy=<n> set g_key_ui, g_run_busy
 // and those of host_steps.kr.
 import "../src/font_data_24.kr"
 import "../src/fb_renderer.kr"
@@ -29,6 +31,27 @@ static u64 g_running = 1
 static u64 noexport = 0
 static u64 intruder = 0
 static u64 badlist = 0
+static u64 logging = 0
+static u64 crash = 0
+static u8[16384] fd_name            // the paths of the open files, 256 each
+
+// A path of the app without <app data>/ ; that folder itself is "."
+fn short(u64 path) -> u64 {
+    u64 n = ic_strlen(g_int_dir) - 6                    // <app data>/files
+    u64 i = 0
+    while i < n { if load8(path + i) != load8(g_int_dir + i) { return path } i = i + 1 }
+    if load8(path + n) == 0 { return "." }
+    return path + n + 1
+}
+// Around every change of a file: ends the process before the one that crash=<n> counts down to, and logs what was done
+fn may() { if crash != 0 { crash = crash - 1; if crash == 0 { syscall_raw(94, 77, 0, 0, 0, 0, 0) } } }
+fn did(i64 r, u64 what, u64 a, u64 b) -> i64 {
+    if logging == 0 || r < 0 { return r }
+    print_str("@"); print_str(what); print_str(" "); print_str(short(a))
+    if b != 0 { print_str(" "); print_str(short(b)) }
+    println("")
+    return r
+}
 fn sc(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) -> i64 {
     i64 r = syscall_raw(n, a, b, c, d, e, f)
     if r < 0 { store64(err, 0 - r); return 0 - 1 }
@@ -38,25 +61,40 @@ fn __errno() -> u64 { return err }
 fn mmap(u64 a, u64 n, i64 p, i64 f, i64 fd, i64 o) -> i64 { return sc(222, a, n, p, f, fd, o) }
 fn mprotect(u64 a, u64 n, i64 p) -> i64 { return sc(226, a, n, p, 0, 0, 0) }
 fn _exit(i64 c) { sc(94, c, 0, 0, 0, 0, 0) }
-fn open(u64 p, u64 fl, u64 m) -> i32 { return sc(56, 0 - 100, p, fl, m, 0, 0) }
-fn close(i64 fd) -> i32 { return sc(57, fd, 0, 0, 0, 0, 0) }
+fn open(u64 p, u64 fl, u64 m) -> i32 {
+    if (fl & 0x40) != 0 { may() }
+    i64 fd = sc(56, 0 - 100, p, fl, m, 0, 0)
+    if (fl & 0x40) != 0 { did(fd, "open", p, 0) }
+    if fd >= 0 && fd < 64 { ic_strcpy(fd_name + fd * 256, p, 256) }
+    return fd
+}
+fn close(i64 fd) -> i32 { if fd >= 0 && fd < 64 { store8(fd_name + fd * 256, 0) } return sc(57, fd, 0, 0, 0, 0, 0) }
+@builtin_override
+fn write(i64 fd, u64 b, u64 n) -> i64 {
+    if fd < 0 || fd > 63 { return sc(64, fd, b, n, 0, 0, 0) }
+    u64 name = fd_name + fd * 256
+    if load8(name) == 0 { return sc(64, fd, b, n, 0, 0, 0) }
+    may()
+    return did(sc(64, fd, b, n, 0, 0, 0), "write", name, 0)
+}
 fn lseek(i64 fd, i64 o, u64 w) -> i64 { return sc(62, fd, o, w, 0, 0, 0) }
-static u64 syncs = 0
-fn fsync(i64 fd) -> i32 { syncs = syncs + 1; return sc(82, fd, 0, 0, 0, 0, 0) }
-fn mkdir(u64 p, u64 m) -> i32 { return sc(34, 0 - 100, p, m, 0, 0, 0) }
-fn unlink(u64 p) -> i32 { return sc(35, 0 - 100, p, 0, 0, 0, 0) }
+fn fsync(i64 fd) -> i32 { may(); return did(sc(82, fd, 0, 0, 0, 0, 0), "fsync", fd_name + fd * 256, 0) }
+fn mkdir(u64 p, u64 m) -> i32 { may(); return did(sc(34, 0 - 100, p, m, 0, 0, 0), "mkdir", p, 0) }
+fn unlink(u64 p) -> i32 { may(); return did(sc(35, 0 - 100, p, 0, 0, 0, 0), "unlink", p, 0) }
 fn rmdir(u64 p) -> i32 { return sc(35, 0 - 100, p, 0x200, 0, 0, 0) }
-fn rename(u64 a, u64 b) -> i32 { return sc(38, 0 - 100, a, 0 - 100, b, 0, 0) }
+fn rename(u64 a, u64 b) -> i32 { may(); return did(sc(38, 0 - 100, a, 0 - 100, b, 0, 0), "rename", a, b) }
 fn access(u64 p, i64 m) -> i32 { return sc(48, 0 - 100, p, m, 0, 0, 0) }
 fn pipe(u64 fds) -> i32 { return sc(59, fds, 0, 0, 0, 0, 0) }
 fn fork() -> i32 {
     i64 pid = sc(220, 17, 0, 0, 0, 0, 0)
+    if pid == 0 { logging = 0; crash = 0 } else if logging != 0 { println("@krc") }
     if pid > 0 && intruder != 0 {              // a key file appears while krc makes one
         intruder = 0
-        u8[512] p
-        key_path(g_int_dir, "/apk-signing.key", p, 512)
+        u8[KEY_PATH] p
+        key_live(p)
+        if g_sdk >= 28 { key_mkdir("signing") }
         i64 fd = open(p, 0x241, 0x180)
-        write(fd, "precious", 8)
+        write(fd, "000000000000000000000000000000000000000000000000fedcba9876543210", 64)
         close(fd)
     }
     return pid
@@ -149,10 +187,19 @@ fn step(u64 s) {
     if ic_streq(s, "noexport") != 0 { noexport = 1; return }
     if ic_streq(s, "intruder") != 0 { intruder = 1; return }
     if ic_streq(s, "clipbuf") != 0 { println(f"clip {g_clip_len} {load8(g_clip_buf)}"); return }
-    if ic_streq(s, "syncs") != 0 { println(f"syncs {syncs}"); syncs = 0; return }
+    if ic_streq(s, "log") != 0 { logging = 1; return }
+    v = arg(s, "crash", rest); if v != 0 { crash = num(v); return }
     if ic_streq(s, "state") != 0 { println(f"run {g_run_state} exit {g_run_exit}"); return }
-    if ic_streq(s, "key") != 0 { println(f"key {g_key_state} exists {apk_key_exists()}"); say(g_key_fp); return }
-    if ic_streq(s, "make") != 0 { u64 o = alloc(16384); if apk_key_make(o, 16380) == 0 { say(g_key_fp) } else { say(o) } return }
+    if ic_streq(s, "key") != 0 { u8[KEY_PATH] p; println(f"key {g_key_state} found {apk_key_find(p)}"); say(g_key_fp); return }
+    v = arg(s, "sdk", rest); if v != 0 { g_sdk = num(v); return }
+    if ic_streq(s, "make") != 0 {
+        u64 o = alloc(16384)
+        u8[KEY_PATH] p
+        if apk_key_make(p, o, 16380) == 0 { say(o); return }
+        u64 why = apk_key_adopt(p, KEY_NONE)
+        if why != 0 { say(why) } else { say(g_key_fp) }
+        return
+    }
     v = arg(s, "act", rest); if v != 0 { apk_actions(num(v)); return }
     v = arg(s, "panel", rest); if v != 0 { g_key_ui = num(v); return }
     v = arg(s, "busy", rest); if v != 0 { g_run_busy = num(v); return }

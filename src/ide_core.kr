@@ -21,7 +21,8 @@ static u64 g_files_ui  = 0
 // Signing key panel (Android): 0 = closed, 1 = key and buttons, 2 = warning before BACK UP, 3 = warning before RESTORE
 static u64 g_key_ui    = 0
 static u64 g_key_state = 0 // 0 = not looked yet, 1 = no key, 2 = there is a key, 3 = there is one but it cannot be used,
-                            // 4 = there is one, and krc is busy; 5 = there is one, and krc did not start
+                            // 4 = busy, not looked yet, 5 = a file cannot be read, 6 = there are two keys, 7 = there is none, but an
+                            // earlier one is kept, 8 = there is one, and krc could not check it
 static u8[65] g_key_fp     // SHA-256 of its certificate, 64 hex characters; "" = not known
 static u64 g_sel_mode  = 0 // mobile touch-selection mode (1 = tap/drag selects instead of scrolling)
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)

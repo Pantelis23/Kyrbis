@@ -27,12 +27,6 @@ fn apk_write_all(i64 fd, u64 buf, u64 n) -> u64 {
     return 1
 }
 
-// Makes a rename in `dir` last through a power cut. Some file systems cannot; the rename itself is done.
-fn apk_sync_dir(u64 dir) {
-    i64 fd = open(dir, 0x80000, 0)                        // O_CLOEXEC
-    if fd >= 0 { fsync(fd); close(fd) }
-}
-
 fn ide_host_rmdir(u64 name) {
     u8[512] path
     if proj_path(path, g_data_dir, name) != 0 { rmdir(path) }
