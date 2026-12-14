@@ -331,20 +331,28 @@ fn apk_key_refresh() {
     job_give(JOB_KEY_LOOK)
 }
 
+// Says something about the key where it is seen: the status line does not show while the result of a run is there.
+fn apk_key_say(u64 text) {
+    if g_run_busy != 0 { g_key_note = text; g_key_ui = 1; return }
+    ic_strcpy(g_status_msg, text, 150)
+    g_run_state = 0
+}
+
+fn apk_key_busy() -> u64 {
+    if g_run_busy == 0 { return 0 }
+    apk_key_say("BUSY: TRY AGAIN IN A MOMENT")
+    return 1
+}
+
 fn apk_key_backup() {
+    if apk_key_busy() != 0 { return }
     u8[KEY_PATH] path
     u8[65] hex
     u64 ok = 0
     if apk_key_find(path) == KEY_OK { if apk_key_file(path, hex) == FILE_GOOD { ok = apk_os_clip_set(hex, 1) } }
     ic_memset(hex, 0, 65)
-    if ok != 0 { ic_strcpy(g_status_msg, "KEY COPIED: PASTE IT INTO A SAFE PLACE NOW", 150) }
-    else { ic_strcpy(g_status_msg, "THE KEY COULD NOT BE COPIED", 150) }
-}
-
-fn apk_key_busy() -> u64 {
-    if g_run_busy == 0 { return 0 }
-    ic_strcpy(g_status_msg, "BUSY: TRY AGAIN WHEN THE PROGRAM HAS ENDED", 150)
-    return 1
+    if ok != 0 { apk_key_say("KEY COPIED TO THE CLIPBOARD: PASTE IT INTO A SAFE PLACE NOW") }
+    else { apk_key_say("THE KEY COULD NOT BE COPIED") }
 }
 
 fn apk_key_restore() {
@@ -355,11 +363,11 @@ fn apk_key_restore() {
         ok = key_from_text(g_clip_buf, g_clip_len, hex)
         if ok != 0 { ic_memset(g_clip_buf, 0, g_clip_len); g_clip_len = 0 }   // not for the editor's own paste
     }
-    if ok == 0 { ic_strcpy(g_status_msg, "NO KEY ON THE CLIPBOARD (64 HEX CHARACTERS)", 150); return }
+    if ok == 0 { apk_key_say("NO KEY ON THE CLIPBOARD (64 HEX CHARACTERS)"); return }
     g_run_busy = 1                                             // before the file: the compile thread uses it too
     ok = apk_key_stage(hex)
     ic_memset(hex, 0, 65)
-    if ok == 0 { g_run_busy = 0; ic_strcpy(g_status_msg, "THE KEY COULD NOT BE SAVED", 150); return }
+    if ok == 0 { g_run_busy = 0; apk_key_say("THE KEY COULD NOT BE SAVED"); return }
     job_give(JOB_KEY_TAKE)
 }
 
@@ -371,6 +379,7 @@ fn apk_key_new() {
 
 // What ide_core asked for, on the render thread; the keyboard (4) is the shell's.
 fn apk_actions(u64 act) {
+    if (act & 0x1E000) != 0 { g_key_note = 0 }
     if (act & 2)  != 0 { apk_save_all_tabs() }
     if (act & 16) != 0 { ide_host_scan() }
     if (act & 8)  != 0 { ide_open_requested() }

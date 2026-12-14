@@ -1438,9 +1438,13 @@ def key_store(tmp, a):
     check("key: only for the user", (os.stat(key).st_mode & 0o777, os.stat(nb).st_mode & 0o777), (0o600, 0o700))
     check("key: looked at", go(INFO, "do", "key"), ["job 3 busy 0", "key 2 found 2", *fp])
     check("key: looked at again each time", go(INFO, "do", INFO, "do"), ["job 3 busy 0", "job 3 busy 0"])
-    check("key: copied, and marked as a secret", go(BACKUP, "status"), ["copied, secret 1", first.strip(), "KEY COPIED: PASTE IT INTO A SAFE PLACE NOW"])
-    check("key: while a program runs", go("busy=1", INFO, "key", RESTORE, "status", NEWKEY, "status", "busy=0", "do", "panel=1", "act=0", "do", "key"),
-          ["key 4 found 2", "", *["BUSY: TRY AGAIN WHEN THE PROGRAM HAS ENDED"] * 2, "job 0 busy 0", "job 3 busy 0", "key 2 found 2", *fp])
+    check("key: copied, and marked as a secret", go(BACKUP, "status"), ["copied, secret 1", first.strip(), "KEY COPIED TO THE CLIPBOARD: PASTE IT INTO A SAFE PLACE NOW"])
+    note = "BUSY: TRY AGAIN IN A MOMENT"
+    for what in (BACKUP, RESTORE, NEWKEY):
+        check(f"key: while a program runs: {what}", go("busy=1", INFO, "key", "note", "panel=0", what, "status", "note", INFO, "note", "busy=0", "do", "act=0", "do", "key"),
+              ["key 4 found 2", "", "panel 0 ", "", "panel 1 " + note, "panel 1 ", "job 0 busy 0", "job 3 busy 0", "key 2 found 2", *fp])
+    r = go("start", "tab=main.kr=" + a.put(os.path.join(a.dir, "prog"), 'fn main() { println("out") }'), RUN, "do", "state", BACKUP, "state", "status", "con")
+    check("key: the message is seen after a run, and the console stays", (r[1], r[4:]), ("run 2 exit 0", ["run 0 exit 0", "KEY COPIED TO THE CLIPBOARD: PASTE IT INTO A SAFE PLACE NOW", "out"]))
     r = go("make")
     check("key: one that exists is never made again", (r, open(key).read(), a.keys()),
           (["error: there is a signing key already; it was not replaced", ""], first, ["no_backup/apk-signing.key"]))

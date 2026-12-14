@@ -23,6 +23,7 @@ static u64 g_key_ui    = 0
 static u64 g_key_state = 0 // 0 = not looked yet, 1 = no key, 2 = there is a key, 3 = there is one but it cannot be used,
                             // 4 = busy, not looked yet, 5 = a file cannot be read, 6 = there are two keys, 7 = there is none, but an
                             // earlier one is kept, 8 = there is one, and krc could not check it
+static u64 g_key_note  = 0 // why the last button did nothing, or 0
 static u8[65] g_key_fp     // SHA-256 of its certificate, 64 hex characters; "" = not known
 static u64 g_sel_mode  = 0 // mobile touch-selection mode (1 = tap/drag selects instead of scrolling)
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
@@ -3459,8 +3460,8 @@ fn ic_key_y() -> i64 {                                                // moved u
 }
 fn ic_key_w() -> i64 { return g_cw - 72 }
 fn ic_key_h() -> i64 {                                                // room for the lines that wrap
-    i64 h = 330
-    if g_cw < 600 { h = 460 }
+    i64 h = 430
+    if g_cw < 600 { h = 560 }
     if h > g_ch - 12 { h = g_ch - 12 }
     return h
 }
@@ -3521,9 +3522,9 @@ fn ic_key_render(u64 blob, u64 big) {
     if tw > w - 30 { tscale = 256 * (w - 30) / tw }
     ic_text(x + 18, y + 33, title, big, tscale, 0xE6EDF3)
 
-    u64[7] t
+    u64[12] t
     u64 i = 0
-    while i < 7 { t[i] = ""; i = i + 1 }
+    while i < 12 { t[i] = ""; i = i + 1 }
     u8[33] fp1
     u8[33] fp2
     if g_key_ui == 1 {
@@ -3567,9 +3568,10 @@ fn ic_key_render(u64 blob, u64 big) {
             t[4] = "If you still need it, go back and use BACK UP first."
         }
     }
+    if g_key_ui == 1 && g_key_note != 0 { t[11] = g_key_note }
     i64 ly = y + 80
     i = 0
-    while i < 7 {
+    while i < 12 {
         if load8(t[i]) == 0 { ly = ly + 26 } else { ly = ic_text_wrap(x + 18, ly, w - 30, t[i], blob, 0xC9D1D9) }
         i = i + 1
     }

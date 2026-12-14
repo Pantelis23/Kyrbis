@@ -12,7 +12,7 @@
 //   clipbuf          the length and first byte of the editor's own clipboard
 //   log              from now on print what is done to files: @open, @write, @fsync, @mkdir, @rename, @unlink, and @krc
 //   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count
-//   state key        print; make = what the first export does with the key; panel=<n> busy=<n> set g_key_ui, g_run_busy
+//   state key        print; make = what the first export does with the key; note = the panel and its message; panel=<n> busy=<n> set g_key_ui, g_run_busy
 // and those of host_steps.kr.
 import "../src/font_data_24.kr"
 import "../src/fb_renderer.kr"
@@ -193,6 +193,7 @@ fn step(u64 s) {
     if ic_streq(s, "log") != 0 { logging = 1; return }
     v = arg(s, "crash", rest); if v != 0 { crash = num(v); return }
     if ic_streq(s, "state") != 0 { println(f"run {g_run_state} exit {g_run_exit}"); return }
+    if ic_streq(s, "note") != 0 { print_str(f"panel {g_key_ui} "); if g_key_note != 0 { print_str(g_key_note) } println(""); return }
     if ic_streq(s, "key") != 0 { u8[KEY_PATH] p; println(f"key {g_key_state} found {apk_key_find(p)}"); say(g_key_fp); return }
     v = arg(s, "sdk", rest); if v != 0 { g_sdk = num(v); return }
     if ic_streq(s, "make") != 0 {
