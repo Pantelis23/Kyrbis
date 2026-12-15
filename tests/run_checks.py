@@ -1296,7 +1296,7 @@ def axml(data):
 FAKE = """#!/bin/sh
 echo "$@" >> "$LOG"
 case "$1" in --version) echo "krc $V (KernRift self-hosted compiler)"; exit 0;; esac
-for a; do case "$a" in --apk-key=*) [ -f "${a#--apk-key=}" ] || exit 9;; --emit=apk) cp "$APK" Kyrbis.apk;; build/*) : > "$a";; esac; done
+for a; do case "$a" in --apk-key=*) [ -f "${a#--apk-key=}" ] || exit 9;; --emit=apk) [ -z "$NOAPK" ] || exit 1; cp "$APK" Kyrbis.apk;; build/*) : > "$a";; esac; done
 exit 0
 """
 NOTE = "note: no keys/kyrbis.key: signed with krc's own key"
@@ -1308,7 +1308,7 @@ def making(tmp):
     tree = os.path.join(top, "tree")
     for d in ("src", "tools", "assets"): shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d))
     shutil.copy(os.path.join(ROOT, "Makefile"), tree)
-    env = dict(os.environ, HOME=top, XDG_CONFIG_HOME=top, LOG=os.path.join(top, "log"), V="2.12.1")
+    env = dict(os.environ, HOME=top, XDG_CONFIG_HOME=top, LOG=os.path.join(top, "log"), V="2.12.1", NOAPK="")
     for n in ("KYRBIS_APK_KEY", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "CI"): env.pop(n, None)
     own = os.path.join(top, "own.key")
     subprocess.run([KRC, "--apk-keygen=" + own], capture_output=True, env=env)
@@ -1414,6 +1414,10 @@ def making(tmp):
     os.remove(keys)
     check("make: no APK without the rules is left, nor an older one", run(APK=rules), (2, [], False, False, True))
     check("make: krc writes no APK", run(APK="/none"), (2, [], False, False, True))
+    check("make: krc fails: no APK is left, nor an older one", (run(NOAPK="1")[:3], os.path.exists(apk)), ((2, [], False), False))
+    odd = os.path.join(top, "it's.key")
+    shutil.copy(own, odd)
+    check("make: an apostrophe in the key's path", run("KYRBIS_APK_KEY=" + odd), (0, [odd], True, False, False))
 
 
 def signer(apk):

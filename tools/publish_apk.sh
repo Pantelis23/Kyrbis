@@ -34,7 +34,7 @@ rm -rf build Kyrbis.apk          # the compiler in it is not one that was left f
 make apk KRC="$T/krc" KERNRIFT_DIR="$KERNRIFT_DIR" KYRBIS_APK_KEY="$KEY"
 
 gh release download "$TAG" --pattern SHA256SUMS.txt --dir "$T"
-grep -v ' Kyrbis\.apk$' "$T/SHA256SUMS.txt" > "$T/sums"
+grep -v ' [ *]Kyrbis\.apk$' "$T/SHA256SUMS.txt" > "$T/sums"
 sha256sum Kyrbis.apk >> "$T/sums"
 mv "$T/sums" "$T/SHA256SUMS.txt"
 gh release upload "$TAG" Kyrbis.apk "$T/SHA256SUMS.txt" --clobber
