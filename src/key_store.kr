@@ -230,27 +230,38 @@ fn apk_key_keep(u64 path, u64 kind) -> u64 {
     return ok
 }
 
-// The empty file no_backup/apk-signing.copied says that the user has a copy of the key that signs. It goes before that key
-// changes, so after a crash the reminder comes once too often, and is never missing.
-fn key_copied_path(u64 out) -> u64 { return key_path(g_int_dir, "no_backup/apk-signing.copied", out, KEY_PATH) }
-fn key_copied() -> u64 {
+// Empty files in no_backup. apk-signing.copied says that the user has a copy of the key that signs. It goes before that key
+// changes, so after a crash the reminder comes once too often, and is never missing. apk-signing.made says that the first
+// export made the key that signs and its notice was not shown yet.
+fn key_flag(u64 rel) -> u64 {
     u8[KEY_PATH] p
-    if key_copied_path(p) == 0 { return 0 }
+    if key_path(g_int_dir, rel, p, KEY_PATH) == 0 { return 0 }
     if access(p, 0) != 0 { return 0 }
     return 1
 }
-fn key_copied_set() {
+// 1 = it is there, and on the disk
+fn key_flag_set(u64 rel) -> u64 {
     u8[KEY_PATH] p
-    if key_copied_path(p) == 0 || key_mkdir("no_backup") == 0 { return }    // gone after a restore by Android
+    if key_path(g_int_dir, rel, p, KEY_PATH) == 0 || key_mkdir("no_backup") == 0 { return 0 }    // gone after a restore by Android
     i64 fd = open(p, 0x80041, 0x180)                       // O_WRONLY|O_CREAT|O_CLOEXEC
-    if fd >= 0 { close(fd); key_sync_parent(p) }
-}
-fn key_copied_clear() -> u64 {
-    u8[KEY_PATH] p
-    if key_copied_path(p) == 0 { return 0 }
-    if unlink(p) != 0 { if load32(__errno()) != 2 { return 0 } }
+    if fd < 0 { return 0 }
+    close(fd)
     return key_sync_parent(p)
 }
+fn key_flag_clear(u64 rel) -> u64 {
+    u8[KEY_PATH] p
+    if key_path(g_int_dir, rel, p, KEY_PATH) == 0 { return 0 }
+    if unlink(p) != 0 { if load32(__errno()) != 2 { return 0 } }
+    if key_sync_parent(p) != 0 { return 1 }
+    if load32(__errno()) == 2 { return 1 }                 // no folder, so no such file either
+    return 0
+}
+fn key_copied() -> u64 { return key_flag("no_backup/apk-signing.copied") }
+fn key_copied_set() { key_flag_set("no_backup/apk-signing.copied") }
+fn key_copied_clear() -> u64 { return key_flag_clear("no_backup/apk-signing.copied") }
+fn key_notice_due() -> u64 { return key_flag("no_backup/apk-signing.made") }
+fn key_notice_set() -> u64 { return key_flag_set("no_backup/apk-signing.made") }
+fn key_notice_clear() -> u64 { return key_flag_clear("no_backup/apk-signing.made") }
 
 // Moves the good key `src` to LIVE's place, if it is not there, and then empties the other place, whose key is the same or
 // was kept. 0 = not moved.
@@ -373,7 +384,11 @@ fn apk_key_facts(u64 found) {
     u64 big = 0
     if g_sdk >= 23 { if own_files_size() > BACKUP_MAX { big = 1 } }        // Android 6 is the first with such a backup
     u64 may = 0
-    if g_sdk >= 28 && big == 0 { may = apk_backup_possible() }
+    u8[KEY_PATH] p
+    u8[KEY_PATH] q
+    if g_sdk >= 28 && big == 0 && apk_key_find(p) == KEY_OK && key_new(q) != 0 {      // not where a failed move left it
+        if ic_streq(p, q) != 0 { may = apk_backup_possible() }
+    }
     g_key_big = big
     g_key_may = may
     apk_key_marks(found)
@@ -388,12 +403,13 @@ fn apk_key_look(u64 out, u64 cap) {
     store8(g_key_fp2, 0)
     apk_key_facts(st)
     if st == KEY_OK { if apk_key_krc("--apk-key-info=", path, g_key_fp, out, cap) != 0 { st = KEY_UNCHECKED } }
-    if st == KEY_TWO {
+    g_key_two = 0
+    if st == KEY_TWO || st == KEY_UNREADABLE {
         u64 good = 0
         key_new(path)
-        if apk_key_file(path, hex) == FILE_GOOD { good = 1; apk_key_krc("--apk-key-info=", path, g_key_fp, out, cap) }
+        if apk_key_file(path, hex) == FILE_GOOD { good = 1; if st == KEY_TWO { apk_key_krc("--apk-key-info=", path, g_key_fp, out, cap) } }
         key_old(path)
-        if apk_key_file(path, hex) == FILE_GOOD { good = good | 2; apk_key_krc("--apk-key-info=", path, g_key_fp2, out, cap) }
+        if apk_key_file(path, hex) == FILE_GOOD { good = good | 2; if st == KEY_TWO { apk_key_krc("--apk-key-info=", path, g_key_fp2, out, cap) } }
         ic_memset(hex, 0, 65)
         g_key_two = good
     }
@@ -431,6 +447,7 @@ fn key_refusal(u64 found) -> u64 {
 fn key_change(u64 src, u64 out, u64 cap) -> u64 {
     u8[65] fp
     if apk_key_krc("--apk-key-info=", src, fp, out, cap) != 0 { key_refuse("error: this is not a usable signing key; nothing was changed\n", out); return 0 }
+    if key_notice_clear() == 0 { key_refuse("error: the signing key could not be saved; nothing was changed\n", ""); return 0 }   // its notice is no longer true
     u64 why = apk_key_install(src)
     if why != 0 { key_refuse(why, ""); return 0 }
     ic_memcpy(g_key_fp, fp, 65)
@@ -499,7 +516,8 @@ fn apk_key_renew(u64 out, u64 cap) {
     if was == KEY_NONE { key_refuse("There is no key yet. Kyrbis makes one with your first APK.\n", ""); return }
     if was != KEY_DAMAGED && was != KEY_LOST { key_refuse(key_refusal(was), ""); return }
     if apk_key_make(stage, out, cap) == 0 { key_refuse(out, ""); return }
-    u64 why = apk_key_adopt(stage, was)
+    u64 why = "error: the signing key could not be saved; nothing was changed\n"
+    if key_notice_clear() != 0 { why = apk_key_adopt(stage, was) }
     if why != 0 { key_refuse(why, ""); return }
     key_report("NEW SIGNING KEY MADE", "Copy it now: FILES > SIGNING KEY > BACK UP.\n", "")
 }

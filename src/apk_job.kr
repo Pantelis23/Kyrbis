@@ -219,10 +219,13 @@ fn job_apk(u64 comp_out) {
         return
     }
     if key_made != 0 {                                     // the key must last before an APK that needs it leaves
-        u64 why = apk_key_adopt(key_file, KEY_NONE)
-        if why != 0 { unlink(apk_path); job_error(why); return }
+        u64 why = "error: the signing key could not be saved\n"
+        if key_notice_set() != 0 { why = apk_key_adopt(key_file, KEY_NONE) }       // its notice comes after a crash too
+        if why != 0 { key_notice_clear(); key_unstage(); store8(g_key_fp, 0); unlink(apk_path); job_error(why); return }
         g_key_state = KEY_OK
     }
+    u64 notice = key_made | key_notice_due()
+    if notice != 0 && key_made == 0 { u8[600] o; apk_key_krc("--apk-key-info=", key_file, g_key_fp, o, 600) }
     apk_key_facts(KEY_OK)
     u64 cp = 0
     u64 st = 2
@@ -235,7 +238,7 @@ fn job_apk(u64 comp_out) {
         g_run_exit = 1
         st = 3
     }
-    if key_made != 0 {
+    if notice != 0 {
         cp = ic_strcat(g_con_buf, cp, "\nThis is your first APK here, so Kyrbis made a NEW signing key:\n", 32760)
         cp = ic_strcat(g_con_buf, cp, g_key_fp, 32760)
         cp = ic_strcat(g_con_buf, cp, "\nCopy it now: FILES > SIGNING KEY > BACK UP. You need it to update\nyour apps from another phone or after reinstalling Kyrbis.\n\n", 32760)
@@ -251,6 +254,7 @@ fn job_apk(u64 comp_out) {
     if alen > 0 { cp = ic_strcat(g_con_buf, cp, comp_out, 32760) }
     g_con_len = cp
     g_run_state = st
+    if notice != 0 { key_notice_clear() }
 }
 
 fn job_run(u64 comp_out) {
@@ -358,9 +362,15 @@ fn apk_key_backup() {
     u8[KEY_PATH] path
     u8[65] hex
     u64 ok = 0
-    if apk_key_find(path) == KEY_OK { if apk_key_file(path, hex) == FILE_GOOD { ok = apk_os_clip_set(hex, 1) } }
+    u64 found = apk_key_find(path)
+    if found == KEY_OK { if apk_key_file(path, hex) == FILE_GOOD { ok = apk_os_clip_set(hex, 1) } }
+    if found == KEY_UNREADABLE {                           // the file that can be read; it may not be the one that signs
+        key_live(path)
+        if apk_key_file(path, hex) != FILE_GOOD { if g_sdk >= 28 { key_old(path) } else { key_new(path) } }
+        if apk_key_file(path, hex) == FILE_GOOD { ok = apk_os_clip_set(hex, 1) }
+    }
     ic_memset(hex, 0, 65)
-    if ok != 0 { key_copied_set(); g_key_copied = 1; g_key_mark = 0 }
+    if ok != 0 && found == KEY_OK { key_copied_set(); g_key_copied = 1; g_key_mark = 0 }
     if ok != 0 { apk_key_say("KEY COPIED TO THE CLIPBOARD: PASTE IT INTO A SAFE PLACE NOW") }
     else { apk_key_say("THE KEY COULD NOT BE COPIED") }
 }

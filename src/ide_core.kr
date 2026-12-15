@@ -27,7 +27,7 @@ static u64 g_key_state = 0 // 0 = not looked yet, 1 = no key, 2 = there is a key
 static u64 g_key_note  = 0 // why the last button did nothing, or 0
 static u8[65] g_key_fp     // SHA-256 of its certificate, 64 hex characters; "" = not known
 static u8[65] g_key_fp2    // with two keys: g_key_fp is the new place's, this the old one's
-static u64 g_key_two   = 0 // ... and which of them are good: 1, 2 or both bits
+static u64 g_key_two   = 0 // ... and which of them are good: 1, 2 or both bits; also when one cannot be read
 static u64 g_key_copied = 0 // 1 = the user has a copy of it
 static u64 g_key_may   = 0 // 1 = Android's backup may hold it, encrypted
 static u64 g_key_big   = 0 // 1 = the projects are too big for that backup
@@ -35,7 +35,6 @@ static u64 g_key_mark  = 0 // 1 = FILES marks the key
 static u64 g_key_kept  = 0 // 1 = there is an earlier key to go back to ...
 static u64 g_key_kept_n = 100 // ... the number of the one that is shown; 100 = not looked yet, 0 = none, 101 = krc failed ...
 static u8[65] g_key_kept_fp   // ... and its fingerprint, "" until krc gave it
-static i64 g_key_text_end = 0 // where the text of the window ends
 static u64 g_key_req   = 0 // what KEY_PICK is about: 1, 2 = use that one of two keys, 3 = show the next kept one, 4 = use it
 static u64 g_sel_mode  = 0 // mobile touch-selection mode (1 = tap/drag selects instead of scrolling)
 static u64 g_zoom_q8   = 256 // editor font scale in Q8 (160..448, default 256 = 100%)
@@ -3520,30 +3519,16 @@ fn ic_key_button(i64 x, i64 y, i64 w, u64 txt, u64 rgb) {
     ic_text(x + (w - tw) / 2, y + 21, txt, blob, 256, 0xFFFFFF)
 }
 
-fn ic_key_render(u64 blob, u64 big) {
-    ic_rect(0, 0, g_cw, g_ch, 0x000000, 175)
-    i64 x = ic_key_x(); i64 y = ic_key_y(); i64 w = ic_key_w(); i64 h = ic_key_h()
-    ic_rect(x - 1, y - 1, w + 2, h + 2, 0x30363D, 255)
-    ic_rect(x, y, w, h, 0x161B22, 255)
-    ic_rect(x, y, w, 50, 0x21262D, 255)
-    u64 title = "APP SIGNING KEY"
-    if g_key_ui == 2 { title = "COPY THE KEY TO THE CLIPBOARD?" }
-    if g_key_ui == 3 { title = "RESTORE A KEY?" }
-    if g_key_ui == 4 { title = "MAKE A NEW KEY?" }
-    if g_key_ui == 5 { title = "USE AN EARLIER KEY?" }
-    u64 tscale = 256
-    i64 tw = kr_fb_measure_text(big, title, 256)
-    if tw > w - 30 { tscale = 256 * (w - 30) / tw }
-    ic_text(x + 18, y + 33, title, big, tscale, 0xE6EDF3)
-
+// The lines of the window's text, to t[12]; room has 200 bytes for what they need
+fn ic_key_texts(u64 out, u64 room) {
     u64[12] t
     u64 i = 0
     while i < 12 { t[i] = ""; i = i + 1 }
-    u8[33] fp1
-    u8[33] fp2
-    u8[33] fp3
-    u8[33] fp4
-    u8[64] num
+    u64 fp1 = room
+    u64 fp2 = room + 33
+    u64 fp3 = room + 66
+    u64 fp4 = room + 99
+    u64 num = room + 132
     if g_key_ui == 1 && g_key_state == 6 {
         t[0] = "There are two signing keys. Use the one that signed your apps."
         t[1] = "The other one is kept."
@@ -3566,8 +3551,8 @@ fn ic_key_render(u64 blob, u64 big) {
         } else if g_key_state == 5 {
             t[4] = "A key file cannot be read, so nothing is changed."
             t[5] = "Restart the phone and try again."
-            t[6] = "Still the same? Copy your projects and key elsewhere,"
-            t[7] = "then reinstall."
+            if g_key_two != 0 { t[6] = "BACK UP copies the key file that can be read." }
+            t[7] = "Reinstalling Kyrbis deletes the key: do it only with a copy."
         } else if g_key_state == 7 && g_key_kept != 0 {
             t[4] = "There is no key now, but Kyrbis kept an earlier one."
             t[5] = "RESTORE > PREVIOUS KEY brings it back, or make a new one."
@@ -3620,12 +3605,42 @@ fn ic_key_render(u64 blob, u64 big) {
     }
     if g_key_ui == 1 && g_key_big != 0 { t[10] = "TOO BIG FOR ANDROID'S BACKUP: over 24 MB of projects." }
     if g_key_ui == 1 && g_key_note != 0 { t[11] = g_key_note }
-    i64 ly = y + 80
     i = 0
+    while i < 12 { store64(out + i * 8, t[i]); i = i + 1 }
+}
+
+// Draws them below ly and returns where the last one ends
+fn ic_key_lines(i64 x, i64 ly, i64 w, u64 t, u64 blob) -> i64 {
+    i64 end = ly
+    u64 i = 0
     while i < 12 {
-        if load8(t[i]) == 0 { ly = ly + 26 } else { ly = ic_text_wrap(x + 18, ly, w - 30, t[i], blob, 0xC9D1D9); g_key_text_end = ly - 26 }
+        u64 s = load64(t + i * 8)
+        if load8(s) == 0 { ly = ly + 26 } else { ly = ic_text_wrap(x, ly, w, s, blob, 0xC9D1D9); end = ly - 26 }
         i = i + 1
     }
+    return end
+}
+
+fn ic_key_render(u64 blob, u64 big) {
+    ic_rect(0, 0, g_cw, g_ch, 0x000000, 175)
+    i64 x = ic_key_x(); i64 y = ic_key_y(); i64 w = ic_key_w(); i64 h = ic_key_h()
+    ic_rect(x - 1, y - 1, w + 2, h + 2, 0x30363D, 255)
+    ic_rect(x, y, w, h, 0x161B22, 255)
+    ic_rect(x, y, w, 50, 0x21262D, 255)
+    u64 title = "APP SIGNING KEY"
+    if g_key_ui == 2 { title = "COPY THE KEY TO THE CLIPBOARD?" }
+    if g_key_ui == 3 { title = "RESTORE A KEY?" }
+    if g_key_ui == 4 { title = "MAKE A NEW KEY?" }
+    if g_key_ui == 5 { title = "USE AN EARLIER KEY?" }
+    u64 tscale = 256
+    i64 tw = kr_fb_measure_text(big, title, 256)
+    if tw > w - 30 { tscale = 256 * (w - 30) / tw }
+    ic_text(x + 18, y + 33, title, big, tscale, 0xE6EDF3)
+
+    u64[12] t
+    u8[200] room
+    ic_key_texts(t, room)
+    ic_key_lines(x + 18, y + 80, w - 30, t, blob)
     i64 b = y + h - 45
     i64 bw = ic_key_bw()
     i64 rx = x + w - 18 - bw
@@ -3667,6 +3682,7 @@ fn ic_key_fp(u64 fp, u64 a33, u64 b33) {
 fn ic_key_can(u64 which) -> u64 {
     if g_key_ui == 5 { if which == 2 || load8(g_key_kept_fp) != 0 { return 1 } return 0 }
     if g_key_state == 6 { if (g_key_two & which) != 0 { return 1 } return 0 }
+    if g_key_state == 5 && which == 1 && g_key_two != 0 { return 1 }            // BACK UP of the file that can be read
     if g_key_state == 0 || g_key_state == 4 || g_key_state == 5 { return 0 }       // the answer would be no
     if which == 1 && g_key_state == 1 { return 0 }
     return 1

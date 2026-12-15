@@ -4,10 +4,10 @@ All notable changes to **Kyrbis** are documented in this file.
 
 ## [Unreleased]
 
-- **Your signing key can come back with Android's backup (Android 9 and later).** The key moves to a place that the backup can take, but only encrypted with your screen lock, or straight to a new phone. Your projects are backed up without `std`, built programs and APKs, which Kyrbis now keeps elsewhere. From Android 12 on, nothing is backed up without that encryption. The folder with KernRift's source in `Android/data` is no longer in the backup.
+- **Your signing key can come back with Android's backup (Android 9 and later)**, but only encrypted with your screen lock, or straight to a new phone. Built programs and APKs are now kept out of the backup, and from Android 12 on nothing is backed up without that encryption.
   - **Do not go back to 0.9.0 without uninstalling Kyrbis; copy your key and projects first.** It does not find the key, makes another one, and its backup is not told to encrypt the key.
-- **A key is never lost by replacing it.** RESTORE and NEW KEY keep the old one; RESTORE > PREVIOUS KEY brings it back. Nothing is replaced when the old key cannot be kept or a key file cannot be read.
-- **A key is never replaced silently.** When there are two, Kyrbis asks which one signed your apps. When the key is missing but an earlier one was kept, no new one is made unasked. The notice about a new key shows its fingerprint, and now also comes when the first program had an error: before, the key was made all the same, and nothing was said.
+- **A key is never lost by replacing it.** RESTORE and the choice between two keys keep the key they replace; RESTORE > PREVIOUS KEY brings it back. NEW KEY keeps the damaged file that it replaces. Nothing is replaced when the old key cannot be kept or a key file cannot be read.
+- **A key is never replaced silently.** When there are two, Kyrbis asks which one signed your apps. When the key is missing but an earlier one was kept, no new one is made unasked. The notice about a new key shows its fingerprint, and now also comes when the first program had an error: before, the key was made all the same, and nothing was said. If Kyrbis is stopped before the notice is shown, the next export shows it.
 - FILES marks the key, and an export reminds you, until you have copied it with BACK UP. The key window says when your projects are too big for Android's backup.
 - Messages of the key window are shown after a run too. They were hidden until CLR was pressed.
 - `make apk` works without `keys/kyrbis.key`: it signs with krc's own key of this computer. A key file that was named and is not there stays an error. An APK without the backup rules is refused, so `make apk` needs a krc newer than 2.12.1, and `python3`.

@@ -359,6 +359,29 @@ def keys(tmp, run):
                  ("320", "480"), ("800", "480"), ("720", "800"), ("720", "864"), ("1280", "720"), ("720", "1600")):
         r = run("ui", w, h)
         check(f"key panel, {w} x {h}", (r.stdout, r.returncode), (b"ok\n", 0))
+    panel_texts(run)
+
+
+def panel_texts(run):
+    """What the first window of the signing key says, by state."""
+    A, B = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1111111111111111111111111111111b", "cccccccccccccccccccccccccccccccc2222222222222222222222222222222d"
+    rows = {tuple(map(int, l.split("|")[0].split())): l.split("|")[1:] for l in run("texts").stdout.decode().splitlines()}
+    check("texts: every state", (len(rows), all(len(t) == 12 for t in rows.values())), (288, True))
+    for two in range(4):
+        t = rows[(6, two, 0, 0, 0)]
+        k1 = [A[:32], A[32:]] if two & 1 else ["this file is damaged", ""]
+        k2 = [B[:32], B[32:]] if two & 2 else ["this file is damaged", ""]
+        check(f"texts: two keys, good ones {two}", t[3:10], ["KEY 1:", *k1, "", "KEY 2:", *k2])
+    for may in (0, 1):
+        for copied in (0, 1):
+            t = rows[(2, 0, may, copied, 0)]
+            want = ["", ""] if copied else ["If Android's backup is on, it may hold this key, encrypted.", "Kyrbis cannot see whether it does. Keep a copy."] if may else ["Not backed up. Copy this key now.", ""]
+            check(f"texts: a key, may {may}, copied {copied}", (t[4:7], t[8:10]), (["Certificate SHA-256:", A[:32], A[32:]], want))
+    for two in range(4):
+        t = rows[(5, two, 0, 0, 0)]
+        check(f"texts: a file cannot be read, good ones {two}", t[4:8], ["A key file cannot be read, so nothing is changed.", "Restart the phone and try again.",
+              "BACK UP copies the key file that can be read." if two else "", "Reinstalling Kyrbis deletes the key: do it only with a copy."])
+    check("texts: nowhere a reinstall without a copy", [k for k, t in rows.items() if any("reinstall" in x.lower() for x in t) and not any("only with a copy" in x for x in t)], [])
 
 
 class App:
@@ -415,6 +438,7 @@ class App:
 
 RUN, SAVE, APK, MAKE, BACKUP, RESTORE, INFO, NEWKEY, PICK = "act=1", "act=2", "act=1024", "act=4096", "act=8192", "act=16384", "act=32768", "act=65536", "act=131072"
 MARK = "no_backup/apk-signing.copied"
+MADE = "no_backup/apk-signing.made"          # a new key whose notice was not shown yet
 
 
 def app(tmp):
@@ -1110,6 +1134,9 @@ def shells(tmp):
     start = text[text.index("fn ANativeActivity_onCreate("):]
     order = [start.find(t) for t in ("g_run_busy = 1", "g_job = JOB_START", "g_threads_started = 1", "pthread_create(")]
     check("shells: the first job is there before the threads, so that nothing comes between", (min(order) > 0, order == sorted(order)), (True, True))
+    sets = [m for f in sorted(os.listdir(os.path.join(ROOT, "src"))) if f.endswith(".kr") for l in re.sub(r"//.*", "", open(os.path.join(ROOT, "src", f)).read()).splitlines()
+            if not l.startswith("static") for m in re.findall(r"\bg_sdk\s*=(?!=)\s*(.*\S)", l)]
+    check("shells: Android's version comes from the activity, before the first job", (sets, order[1] > start.find("g_sdk = load32(activity + 48)") > 0), (["load32(activity + 48)"], True))
     held, fn, bad = 0, "", []
     for l in text.splitlines():
         m = re.match(r"fn (\w+)\(", l)
@@ -1704,7 +1731,8 @@ def key_changes(a):
         if what in ("use 1", "use 2", "previous") and not changes:
             check(name + ": refused", [l for l in r if l.startswith("error")], ["error: a key file cannot be read; nothing was changed" if v == 5 else "error: this key cannot be used now; nothing was changed"])
         if what == BACKUP:
-            check(name + ": copied", (f"copied, secret 1" in r, was is not None and was.strip() in r), (v == 2, v == 2))
+            can = v == 2 or (v == 5 and "G" in old + new)     # with a file that cannot be read: the one that can
+            check(name + ": copied", (f"copied, secret 1" in r, was is not None and was.strip() in r), (can, can))
         if what in (NEWKEY, RESTORE) and not changes:
             check(name + ": refused", [l for l in r if re.match("error|The signing key|There is no key", l)], [{1: "There is no key yet. Kyrbis makes one with your first APK.", 2: "The signing key is in order; it was not replaced.",
                   5: "error: a key file cannot be read; nothing was changed", 6: "error: there are two signing keys; choose in FILES > SIGNING KEY"}[v]])
@@ -1752,6 +1780,12 @@ def key_kept(a):
     place(a, {OLD: "damaged"})
     r = a.go("sdk=28", "intruder", NEWKEY, "do", "con")
     check("kept: nor by NEW KEY", (r[-1], a.key_files()), ("error: there is a signing key already; it was not replaced", {OLD: "damaged", NEW: KEY2}))
+    prog = a.put(os.path.join(os.path.dirname(a.dir), "prog.kr"), "fn main() { println(1) }\n")
+    place(a, {})
+    r = a.go("sdk=28", "intruder", "start", f"tab=main.kr={prog}", APK, "do", "state", "con")
+    apks = [n for n in os.listdir(a.out) + os.listdir(a.nb + "/out") if n.endswith(".apk")]
+    check("kept: nor by the first export, and its APK does not stay", (r[1:], apks, a.key_files(), os.path.exists(os.path.join(a.dir, MADE))),
+          (["run 3 exit 1", "error: there is a signing key already; it was not replaced"], [], {NEW: KEY2}, False))
     a.reset()
 
 
@@ -1816,7 +1850,7 @@ def key_crash(a):
 
     def one(b, job):
         files, steps = cases[job[0]]
-        sdk, bad, n, rc = f"sdk={job[1]}", [], 0, 77
+        sdk, bad, n, rc, lost = f"sdk={job[1]}", [], 0, 77, []
         while rc == 77 and n < 200:
             n += 1
             place(b, {**files, MARK: ""})
@@ -1833,10 +1867,14 @@ def key_crash(a):
             if not mid <= vals(b): bad.append((n, "lost after the next start", b.key_files()))
             if was != "1" and (NOTICE in r or vals(b) != mid): bad.append((n, "a new key unasked", r))
             if found == "1" and NOTICE not in r: bad.append((n, "a new key without its notice", r))
+            if rc == 77 and was == "1" and APK in steps and NOTICE not in r: lost.append(n)
+            if MADE in b.key_files() and NOTICE in r: bad.append((n, "the notice stays", MADE))
             if STAGE in b.key_files(): bad.append((n, "left", STAGE))
             if r[2] == "run 2 exit 0":
                 if job[1] >= 28 and NEW not in b.keys(): bad.append((n, "not in its place", b.key_files()))
             elif found not in "367" : bad.append((n, "no export", r))
+        # The last change of all removes the mark of the notice, after its text is out
+        bad += [(m, "the notice of the new key is lost") for m in lost if m != n - 1]
         return n, rc, bad[:3]
 
     points = 0
@@ -1895,11 +1933,29 @@ def key_panel(a):
     r = a.go("sdk=28", *look, "req=4", PICK, "do", "facts")
     check("reminder: again after PREVIOUS KEY", r[-1], "copied 0 may 0 big 0 mark 1 kept 1 two 0")
     check("reminder: the mark's permissions", (a.go("sdk=28", BACKUP)[0][:6], os.stat(os.path.join(a.dir, MARK)).st_mode & 0o777, os.path.getsize(os.path.join(a.dir, MARK))), ("copied", 0o600, 0))
+    if os.getuid() != 0:
+        for sdk in (28, 37):
+            place(a, {OLD: KEY1})
+            os.chmod(a.dir, 0o500)
+            r = a.go(f"sdk={sdk}", "backup=1", "boot", "do", "facts", *export, "facts")
+            os.chmod(a.dir, 0o700)
+            check(f"reminder: API {sdk}: the key could not be moved: not in the backup", (a.keys(), r[1], strong in r, r[-1]),
+                  ([OLD], "copied 0 may 0 big 0 mark 1 kept 0 two 0", True, "copied 0 may 0 big 0 mark 1 kept 0 two 0"))
     place(a, {OLD: KEY1, MARK: ""})
     a.go("sdk=28", "boot", "do")
     check("reminder: the move keeps the mark", (a.keys(), a.copied()), ([NEW], True))
     a.reset()
     check("reminder: no key, no mark", a.go("sdk=28", "boot", "do", "facts")[1], "copied 0 may 0 big 0 mark 0 kept 0 two 0")
+
+    # A file that cannot be read: BACK UP copies the one that can, and the reminder stays
+    place(a, {OLD: KEY1, NEW: None})
+    r = a.go("sdk=28", INFO, "do", "key", "facts", BACKUP, "status", "facts")
+    check("unreadable: BACK UP copies the good file", r[1:], ["key 5 found 5", "", "copied 0 may 0 big 0 mark 1 kept 0 two 2", "copied, secret 1", KEY1, "KEY COPIED TO THE CLIPBOARD: PASTE IT INTO A SAFE PLACE NOW", "copied 0 may 0 big 0 mark 1 kept 0 two 2"])
+    check("unreadable: and does not count as a copy of the key in use", a.copied(), False)
+    place(a, {OLD: None, NEW: KEY2})
+    check("unreadable: the other way round", a.go("sdk=28", INFO, "do", "facts", BACKUP)[1:4], ["copied 0 may 0 big 0 mark 1 kept 0 two 1", "copied, secret 1", KEY2])
+    place(a, {OLD: None, NEW: "damaged"})
+    check("unreadable: nothing good to copy", a.go("sdk=28", INFO, "do", "facts", BACKUP, "status")[1:], ["copied 0 may 0 big 0 mark 1 kept 0 two 0", "THE KEY COULD NOT BE COPIED"])
 
     # No key text is left in memory by what handles it
     for what, steps in (("look", (INFO, "do")), ("BACK UP", ("noclip", BACKUP)), ("RESTORE", (RESTORE,)), ("RESTORE, done", (RESTORE, "do")), ("start", ("boot", "do")),
@@ -1936,11 +1992,12 @@ def key_room(a):
     prog = a.put(os.path.join(os.path.dirname(a.dir), "prog.kr"), "fn main() { println(1) }\n")
     for over in (0, 1):
         a.reset()
+        a.put(os.path.join(a.dir, NEW), KEY1)
         a.put("d/data", "")
         os.truncate(os.path.join(a.files, "d/data"), 24 * 1024 * 1024 - 2 * 1536 + over)
         for sdk in (22, 23, 28):
             r = a.go(f"sdk={sdk}", "backup=1", INFO, "do", "facts")
-            check(f"room: {'over' if over else 'just'} 24 MB, API {sdk}", r[1], f"copied 0 may {int(sdk == 28 and not over)} big {int(over and sdk >= 23)} mark 0 kept 0 two 0")
+            check(f"room: {'over' if over else 'just'} 24 MB, API {sdk}", r[1], f"copied 0 may {int(sdk == 28 and not over)} big {int(over and sdk >= 23)} mark 1 kept 0 two 0")
     a.put(os.path.join(a.dir, NEW), KEY1)
     r = a.go("sdk=28", "backup=1", "start", f"tab=main.kr={prog}", APK, "do", "con")
     check("room: said after an export", ("TOO BIG FOR ANDROID'S BACKUP: over 24 MB of projects." in r, "Not backed up: copy your signing key now (FILES > SIGNING KEY)." in r), (True, True))
