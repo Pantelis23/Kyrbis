@@ -16,7 +16,10 @@
 //   find=<key>       the same, right after apk_key_find
 //   install=<key>    the same, right after apk_key_install of apk-signing.new
 //   log              from now on print what is done to files: @open, @write, @fsync, @mkdir, @rename, @unlink, and @krc
-//   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count
+//   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count.
+//                    They are the calls that log prints, and close() of a file opened for writing or with O_CREAT
+//   fail=<n>[,errno] the n-th of them fails instead, with that errno (EIO when none); the others go on; failed  print if it did
+//   exportfile=<cap>=<dir>=<name>   apk_export_file of a 4-byte file into <dir>, with an out_name of <cap> bytes; prints its result
 //   state key        print; make = what the first export does with the key; note = the panel and its message; panel=<n> busy=<n> set g_key_ui, g_run_busy
 // and those of host_steps.kr.
 import "../src/font_data_24.kr"
@@ -40,7 +43,11 @@ static u64 badlist = 0
 static u64 noclip = 0
 static u64 logging = 0
 static u64 crash = 0
+static u64 failn = 0
+static u64 failerr = 5
+static u64 failed = 0
 static u8[16384] fd_name            // the paths of the open files, 256 each
+static u8[64] fd_w                  // 1 = that file was opened for writing or with O_CREAT
 
 // A path of the app without <app data>/ ; that folder itself is "."
 fn short(u64 path) -> u64 {
@@ -50,8 +57,13 @@ fn short(u64 path) -> u64 {
     if load8(path + n) == 0 { return "." }
     return path + n + 1
 }
-// Around every change of a file: ends the process before the one that crash=<n> counts down to, and logs what was done
-fn may() { if crash != 0 { crash = crash - 1; if crash == 0 { syscall_raw(94, 77, 0, 0, 0, 0, 0) } } }
+// Around every change of a file: ends the process before the one that crash=<n> counts down to, and logs what was done.
+// 1 = this one is to fail, as fail=<n> asked; err is set then
+fn may() -> u64 {
+    if crash != 0 { crash = crash - 1; if crash == 0 { syscall_raw(94, 77, 0, 0, 0, 0, 0) } }
+    if failn != 0 { failn = failn - 1; if failn == 0 { failed = 1; store64(err, failerr); return 1 } }
+    return 0
+}
 fn did(i64 r, u64 what, u64 a, u64 b) -> i64 {
     if logging == 0 || r < 0 { return r }
     print_str("@"); print_str(what); print_str(" "); print_str(short(a))
@@ -69,27 +81,41 @@ fn mmap(u64 a, u64 n, i64 p, i64 f, i64 fd, i64 o) -> i64 { return sc(222, a, n,
 fn mprotect(u64 a, u64 n, i64 p) -> i64 { return sc(226, a, n, p, 0, 0, 0) }
 fn _exit(i64 c) { sc(94, c, 0, 0, 0, 0, 0) }
 fn open(u64 p, u64 fl, u64 m) -> i32 {
-    if (fl & 0x40) != 0 { may() }
+    if (fl & 0x40) != 0 { if may() != 0 { return 0 - 1 } }
     i64 fd = sc(56, 0 - 100, p, fl, m, 0, 0)
     if (fl & 0x40) != 0 { did(fd, "open", p, 0) }
-    if fd >= 0 && fd < 64 { ic_strcpy(fd_name + fd * 256, p, 256) }
+    if fd >= 0 && fd < 64 {
+        ic_strcpy(fd_name + fd * 256, p, 256)
+        u64 w = 0
+        if (fl & 0x43) != 0 { w = 1 }
+        store8(fd_w + fd, w)
+    }
     return fd
 }
-fn close(i64 fd) -> i32 { if fd >= 0 && fd < 64 { store8(fd_name + fd * 256, 0) } return sc(57, fd, 0, 0, 0, 0, 0) }
+// A close that fails still closes the file, as Linux does
+fn close(i64 fd) -> i32 {
+    u64 w = 0
+    if fd >= 0 && fd < 64 { store8(fd_name + fd * 256, 0); w = load8(fd_w + fd); store8(fd_w + fd, 0) }
+    u64 f = 0
+    if w != 0 { f = may() }
+    i64 r = sc(57, fd, 0, 0, 0, 0, 0)
+    if f != 0 { store64(err, failerr); return 0 - 1 }
+    return r
+}
 @builtin_override
 fn write(i64 fd, u64 b, u64 n) -> i64 {
     if fd < 0 || fd > 63 { return sc(64, fd, b, n, 0, 0, 0) }
     u64 name = fd_name + fd * 256
     if load8(name) == 0 { return sc(64, fd, b, n, 0, 0, 0) }
-    may()
+    if may() != 0 { return 0 - 1 }
     return did(sc(64, fd, b, n, 0, 0, 0), "write", name, 0)
 }
 fn lseek(i64 fd, i64 o, u64 w) -> i64 { return sc(62, fd, o, w, 0, 0, 0) }
-fn fsync(i64 fd) -> i32 { may(); return did(sc(82, fd, 0, 0, 0, 0, 0), "fsync", fd_name + fd * 256, 0) }
-fn mkdir(u64 p, u64 m) -> i32 { may(); return did(sc(34, 0 - 100, p, m, 0, 0, 0), "mkdir", p, 0) }
-fn unlink(u64 p) -> i32 { may(); return did(sc(35, 0 - 100, p, 0, 0, 0, 0), "unlink", p, 0) }
+fn fsync(i64 fd) -> i32 { if may() != 0 { return 0 - 1 } return did(sc(82, fd, 0, 0, 0, 0, 0), "fsync", fd_name + fd * 256, 0) }
+fn mkdir(u64 p, u64 m) -> i32 { if may() != 0 { return 0 - 1 } return did(sc(34, 0 - 100, p, m, 0, 0, 0), "mkdir", p, 0) }
+fn unlink(u64 p) -> i32 { if may() != 0 { return 0 - 1 } return did(sc(35, 0 - 100, p, 0, 0, 0, 0), "unlink", p, 0) }
 fn rmdir(u64 p) -> i32 { return sc(35, 0 - 100, p, 0x200, 0, 0, 0) }
-fn rename(u64 a, u64 b) -> i32 { may(); return did(sc(38, 0 - 100, a, 0 - 100, b, 0, 0), "rename", a, b) }
+fn rename(u64 a, u64 b) -> i32 { if may() != 0 { return 0 - 1 } return did(sc(38, 0 - 100, a, 0 - 100, b, 0, 0), "rename", a, b) }
 fn access(u64 p, i64 m) -> i32 { return sc(48, 0 - 100, p, m, 0, 0, 0) }
 fn lstat(u64 p, u64 st) -> i32 { return sc(79, 0 - 100, p, st, 0x100, 0, 0) }
 fn pipe(u64 fds) -> i32 { return sc(59, fds, 0, 0, 0, 0, 0) }
@@ -161,13 +187,26 @@ fn apk_os_clip_fetch() -> u64 {
     g_clip_len = n
     return 1
 }
-fn apk_export_to_downloads(u64 src, u64 name) -> u64 {
+// The copy that Android 5.1-9 makes, with the real apk_export_file, into <app data>/out instead of /sdcard/Download/Kyrbis
+fn apk_export_to_downloads(u64 src, u64 name, u64 out_name, u64 out_cap) -> u64 {
+    store8(out_name, 0)
     if noexport != 0 { return 0 }
-    u8[512] p
-    aside(p, "out/")
-    ic_strcat(p, ic_strlen(p), name, 512)
-    if rename(src, p) != 0 { return 0 }
-    return 1
+    i64 fd = open(src, 0, 0)
+    if fd < 0 { return 0 }
+    i64 sz = lseek(fd, 0, 2)
+    lseek(fd, 0, 0)
+    u64 buf = alloc(sz + 1)
+    u64 got = 0
+    while got < sz {
+        i64 n = read(fd, buf + got, sz - got)
+        if n <= 0 { break }
+        got = got + n
+    }
+    close(fd)
+    if got != sz { return 0 }
+    u8[512] dir
+    ic_strcat(dir, ic_strcpy(dir, g_int_dir, ic_strlen(g_int_dir) - 5), "/out", 512)     // <app data>/files without /files
+    return apk_export_file(dir, name, buf, got, out_name, out_cap)
 }
 
 fn act_now() { u64 a = g_act_flags; g_act_flags = 0; apk_actions(a) }
@@ -238,6 +277,29 @@ fn step(u64 s) {
     v = arg(s, "req", rest); if v != 0 { g_key_req = num(v); return }
     if ic_streq(s, "log") != 0 { logging = 1; return }
     v = arg(s, "crash", rest); if v != 0 { crash = num(v); return }
+    v = arg(s, "fail", rest)
+    if v != 0 {
+        u64 i = 0
+        while load8(v + i) != 0 && load8(v + i) != ',' { i = i + 1 }
+        failerr = 5
+        if load8(v + i) == ',' { store8(v + i, 0); failerr = num(v + i + 1) }
+        failn = num(v)
+        return
+    }
+    if ic_streq(s, "failed") != 0 { println(f"failed {failed}"); return }
+    v = arg(s, "exportfile", rest)
+    if v != 0 {
+        u64 cap = num(v)
+        u64 d = load64(rest)
+        u64 i = 0
+        while load8(d + i) != 0 && load8(d + i) != '=' { i = i + 1 }
+        store8(d + i, 0)
+        u8[600] got
+        ic_strcpy(got, "stale", 600)
+        u64 rc = apk_export_file(d, d + i + 1, "APK!", 4, got, cap)
+        print_str(f"exported {rc} "); say(got)
+        return
+    }
     if ic_streq(s, "state") != 0 { println(f"run {g_run_state} exit {g_run_exit}"); return }
     if ic_streq(s, "note") != 0 { print_str(f"panel {g_key_ui} "); if g_key_note != 0 { print_str(g_key_note) } println(""); return }
     if ic_streq(s, "key") != 0 { u8[KEY_PATH] p; println(f"key {g_key_state} found {apk_key_find(p)}"); say(g_key_fp); return }

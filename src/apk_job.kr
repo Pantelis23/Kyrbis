@@ -145,6 +145,25 @@ fn apk_write_cli_wrapper(u64 out_path, u64 app_lbl) -> u64 {
     return rc
 }
 
+// The copy into Downloads/Kyrbis before Android 10: writes the APK beside <dir>/<name> and renames it to that name
+fn apk_export_file(u64 dir, u64 name, u64 buf, u64 len, u64 out_name, u64 out_cap) -> u64 {
+    store8(out_name, 0)
+    u8[256] dst
+    u8[256] tmp
+    u64 dp = ic_strcat(dst, ic_strcpy(dst, dir, 180), "/", 181)
+    ic_strcat(dst, dp, name, 240)
+    ic_strcat(tmp, ic_strcpy(tmp, dst, 240), ".kyrbis-tmp", 255)       // an earlier APK stays until this one is whole
+    u64 ok = 0
+    i64 ofd = open(tmp, 0x80241, 0x1A4)
+    if ofd >= 0 {
+        ok = apk_write_all(ofd, buf, len)
+        if close(ofd) != 0 { ok = 0 }
+        if ok != 0 { if rename(tmp, dst) != 0 { ok = 0 } }
+        if ok == 0 { unlink(tmp) }
+    }
+    return ok
+}
+
 // ---- The jobs, on the compile thread ----
 
 fn job_apk(u64 comp_out) {
@@ -229,7 +248,8 @@ fn job_apk(u64 comp_out) {
     apk_key_facts(KEY_OK)
     u64 cp = 0
     u64 st = 2
-    if apk_export_to_downloads(apk_path, apk_fname) != 0 {
+    u8[128] saved
+    if apk_export_to_downloads(apk_path, apk_fname, saved, 128) != 0 {
         cp = ic_strcpy(g_con_buf, "SIGNED ANDROID APK BUILT ON DEVICE!\nSaved to: Downloads/Kyrbis/", 32760)
         cp = ic_strcat(g_con_buf, cp, apk_fname, 32760)
         cp = ic_strcat(g_con_buf, cp, "\n(Open My Files -> Downloads -> Kyrbis to install!)\n", 32760)
