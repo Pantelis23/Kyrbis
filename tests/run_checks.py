@@ -452,6 +452,7 @@ def app(tmp):
     build("app_host.kr", "arm64", a.host)
     project(a)
     jobs(a)
+    export_names(a)
     key_store(tmp, a)
     key_places(a)
 
@@ -1092,9 +1093,25 @@ PINNED = [
     ("main_ide_apk.kr", "if pausing != 0 { g_pausing = 0 }"),
     ("main_ide_apk.kr", "if g_iq_cur == q { AInputQueue_detachLooper(q); g_iq_cur = 0 }"),
     ("main_ide_apk.kr", "if g_iq_cur != 0 { AInputQueue_detachLooper(g_iq_cur) }"),
-    ("apk_job.kr", "if ok == 0 { unlink(tmp) }"),
-    ("apk_job.kr", 'ic_strcat(tmp, ic_strcpy(tmp, dst, 240), ".kyrbis-tmp", 255)'),
-    ("apk_job.kr", "i64 ofd = open(tmp, 0x80241, 0x1A4)"),
+    # What the host checks cannot run: the copy before Android 10 is apk_export_file, which they do run; and MediaStore's name
+    ("main_ide_apk.kr", 'mkdir("/sdcard/Download/Kyrbis", 0x1ED)\n        ok = apk_export_file("/sdcard/Download/Kyrbis", disp_name, fbuf, got, out_name, out_cap)\n    }\n    free(fbuf)\n    return ok'),
+    ("main_ide_apk.kr", "if ok == 1 { apk_ms_display_name(env, cr, out_uri, out_name, out_cap) }\n                                    if ok == 0 {"),
+    ("main_ide_apk.kr", "u64 fn_call_boo_a  = load64(t + 39 * 8)"),
+    ("main_ide_apk.kr", "u64 fn_get_ulen    = load64(t + 168 * 8)"),
+    ("main_ide_apk.kr", "u64 fn_get_utf     = load64(t + 169 * 8)"),
+    ("main_ide_apk.kr", "u64 fn_rel_utf     = load64(t + 170 * 8)"),
+    ("main_ide_apk.kr", 'call_ptr(fn_get_mid, env, cr_c, "query", "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;")'),
+    ("main_ide_apk.kr", "store64(args + 0, uri); store64(args + 8, 0); store64(args + 16, 0); store64(args + 24, 0); store64(args + 32, 0)\n    u64 cur = call_ptr(fn_call_obj_a, env, cr, m_query, args)"),
+    ("main_ide_apk.kr", 'call_ptr(fn_get_mid, env, cur_c, "getColumnIndex", "(Ljava/lang/String;)I")'),
+    ("main_ide_apk.kr", 'store64(args + 0, call_ptr(fn_new_str, env, "_display_name"))\n        if apk_jni_threw(env) == 0 && load64(args) != 0 {'),
+    ("main_ide_apk.kr", "col = call_ptr(fn_call_int_a, env, cur, m_col, args) & 0xFFFFFFFF"),
+    ("main_ide_apk.kr", "if col < 0x80000000 {\n        u64 first = call_ptr(fn_call_boo_a, env, cur, m_first, 0) & 0xFF"),
+    ("main_ide_apk.kr", 'call_ptr(fn_get_mid, env, cur_c, "moveToFirst", "()Z")'),
+    ("main_ide_apk.kr", 'call_ptr(fn_get_mid, env, cur_c, "getString", "(I)Ljava/lang/String;")'),
+    ("main_ide_apk.kr", "if n < out_cap && cl < out_cap { ic_memcpy(out_name, chars, cl); store8(out_name + cl, 0) }"),
+    ("main_ide_apk.kr", "if chars != 0 { call_ptr(fn_rel_utf, env, js, chars); apk_jni_threw(env) }"),
+    ("main_ide_apk.kr", 'call_ptr(fn_get_mid, env, cur_c, "close", "()V")'),
+    ("main_ide_apk.kr", "if m_close != 0 { call_ptr(fn_call_voi_a, env, cur, m_close, 0); apk_jni_threw(env) }\n}"),
     ("main_ide_apk.kr", "if m_del != 0 { call_ptr(fn_call_int_a, env, cr, m_del, args) }"),
     ("main_ide_apk.kr", "if g_activity == a { g_activity = 0 }"),
     ("main_ide_apk.kr", "if secret != 0 {"),
@@ -1122,6 +1139,11 @@ def shells(tmp):
             check(f"shells: {name}: {call} is wired", len(re.findall(rf"if \(act & {act}\)\s+!= 0 \{{\s*{re.escape(n + call if act == 2 else call)}", open(os.path.join(ROOT, "src", name)).read())), 1)
     for name, line in PINNED:
         check(f"shells: {name}: {line[:60]}", re.sub(r"//.*", "", open(os.path.join(ROOT, "src", name)).read()).count(line), 1)
+    copy = re.sub(r"//.*", "", open(os.path.join(ROOT, "src/apk_job.kr")).read()).split("fn apk_export_file(")[1].split("\n}\n")[0]
+    check("shells: the copy to Downloads renames only to a name that it made, empty, itself",
+          ([f for f in os.listdir(os.path.join(ROOT, "src")) if "rename(tmp, dst)" in open(os.path.join(ROOT, "src", f)).read()], re.findall(r"\brename\([^)]*\)", copy),
+           re.search(r"i64 cfd = open\(cand, 0x800C1, 0x1A4\)\s+if cfd >= 0 \{\s+rc = 0\s+if close\(cfd\) == 0 && rename\(tmp, cand\) == 0", copy) is not None),
+          ([], ["rename(tmp, cand)"], True))
     # A file that appears after the folder was listed: a fresh file is made in a way that fails then
     save = open(os.path.join(ROOT, "src/project.kr")).read().split("fn ide_host_save(")[1].split("\n}\n")[0]
     check("shells: project.kr: a fresh file never replaces one", re.search(r"if fresh != 0 \{[^}]*0x800C1", save) is not None, True)
@@ -1233,14 +1255,16 @@ def jobs(a):
     check("export: the generated file is no project file", ("_kyrbis_apk_entry.kr" in a.go("start", "files"), a.get("main.kr")), (False, cli))
     before = open(key).read()
     r = a.go("start", APK, "do", "state", "con")
-    check("export: the same key again, without the announcement", (r[1], NOTICE in r, open(key).read()), ("run 2 exit 0", False, before))
+    again = out[0][:-4] + " (1).apk" if out else None
+    check("export: the same key again, without the announcement; the first APK stays, this one is numbered",
+          (r[1], NOTICE in r, open(key).read(), sorted(os.listdir(a.out)), [l for l in r if l.startswith("Saved to:")]), ("run 2 exit 0", False, before, sorted([*out, again]), [SAVED + str(again)]))
     r = a.go("start", "noexport", APK, "do", "state", "con")
     check("export: cannot be copied to Downloads", (r[1], r[2][:25]), ("run 3 exit 1", "error: the APK was built,"))
     check("export: nothing but the project is in its folder", (sorted(os.listdir(a.files)), sorted(os.listdir(a.nb + "/out"))),
           (["_kyrbis_apk_entry.kr", "apk_wrapper.kr", "main.kr", "math_utils.kr", "primes.kr"], [*out, "ide_out.elf"]))
     r = a.go("start", "tpl=3", APK, "do", "state")
-    native = [n for n in os.listdir(a.out) if n not in out]
-    check("export: a NativeActivity is exported without the wrapper", (r[1], len(native), a.get("_kyrbis_apk_entry.kr") is not None), ("run 2 exit 0", 1, True))
+    native = [n for n in os.listdir(a.out) if n not in (*out, again)]
+    check("export: a NativeActivity is exported without the wrapper", (r[1], native, a.get("_kyrbis_apk_entry.kr") is not None), ("run 2 exit 0", ["MyApp.apk"], True))
     # main.kr in no tab, and another tab with a main
     app2 = lambda n: f'fn main() -> u64 {{ u64 app_name = "{n}"; return 0 }}\n'
     other = os.path.join(a.dir, "prog2"); a.put(other, app2("Second"))
@@ -1253,7 +1277,8 @@ def jobs(a):
     made = set(os.listdir(a.out)) - before2
     check("export: the active tab's own", (r, made), (["other.kr", "job 2 busy 0", "run 2 exit 0"], {"First.apk", "Second.apk"}))
     r = a.go("start", "open=apk_wrapper.kr", "entry", APK, "do", "state")
-    check("export: from the wrapper's tab too", r, ["main.kr", "job 2 busy 0", "run 2 exit 0"])
+    made = set(os.listdir(a.out)) - before2
+    check("export: from the wrapper's tab too", (r, made), (["main.kr", "job 2 busy 0", "run 2 exit 0"], {"First.apk", "Second.apk", "First (1).apk"}))
     if os.getuid() != 0:
         os.chmod(os.path.join(a.files, "main.kr"), 0)
         r = a.go("start", "open=util.kr", "entry", APK, "con", "state", "do")
@@ -1270,7 +1295,7 @@ def jobs(a):
     os.truncate(os.path.join(a.files, "main.kr"), 16777217)
     check("export: main.kr is too large", a.go("start", "open=util.kr", APK, "con", "do"), ["error: APK export: cannot read main.kr", "job 0 busy 0"])
     for n in ("util.kr", "other.kr"): os.remove(os.path.join(a.files, n))
-    for n in ("First.apk", "Second.apk"): os.remove(os.path.join(a.out, n))
+    for n in ("First.apk", "Second.apk", "First (1).apk"): os.remove(os.path.join(a.out, n))
     a.put("main.kr", cli)
     for what, text, msg in (("no main", "fn x() { }\n", "has no `fn main()`"), ("parameters", "fn main(u64 a) { }\n", "takes parameters")):
         r = a.go("start", f"tab=main.kr={prog(text)}", APK, "do", "state", "con")
@@ -1284,14 +1309,149 @@ def jobs(a):
         os.chmod(key, 0o600)
     check("export: the key is as it was", open(key).read(), before)
     os.remove(os.path.join(a.files, "apk_wrapper.kr"))
-    done = len(os.listdir(a.out))
+    done = set(os.listdir(a.out))
     r = a.go("start", APK, "do", "state")
-    check("export: no wrapper file: the one that comes with Kyrbis", (r[1], a.get("apk_wrapper.kr"), b"ANativeActivity_onCreate" in zipfile.ZipFile(
-        os.path.join(a.out, out[0])).read("lib/arm64-v8a/libmain.so"), len(os.listdir(a.out))), ("run 2 exit 0", None, True, done))
+    again = out[0][:-4] + " (2).apk" if out else None
+    check("export: no wrapper file: the one that comes with Kyrbis", (r[1], a.get("apk_wrapper.kr"), os.path.exists(os.path.join(a.out, str(again))) and b"ANativeActivity_onCreate" in zipfile.ZipFile(
+        os.path.join(a.out, again)).read("lib/arm64-v8a/libmain.so"), set(os.listdir(a.out)) - done), ("run 2 exit 0", None, True, {again}))
     for what, text, msg in (("an import", 'import "x.kr"\n' + tpl, "apk_wrapper.kr has an import"), ("too much", tpl + "//" + "x" * 524288, "cannot read apk_wrapper.kr")):
         a.put("apk_wrapper.kr", text)
         r = a.go("start", APK, "do", "con")
         check(f"export: a wrapper file with {what}", msg in r[1], True)
+    a.reset()
+
+
+FULL = "error: the APK was built, but Downloads/Kyrbis already has 100 files named MyApp...; delete some and export again"
+SAVED = "Saved to: Downloads/Kyrbis/"
+
+
+def export_names(a):
+    """Downloads/Kyrbis before Android 10 (KY-3): an export never replaces a file there, and the console names the file that
+    it made (KY-2). app_host's export runs the real apk_export_file, into <app data>/out."""
+    tmp = os.path.dirname(a.dir)
+    prog = lambda n: a.put(os.path.join(tmp, "prog.kr"), f'fn main() -> u64 {{ u64 app_name = "MyApp"; return {n} }}\n')
+    prog(1)
+    built = lambda b=a: open(os.path.join(b.nb, "out", "MyApp.apk"), "rb").read()
+    files = lambda b=a: {n: open(os.path.join(b.out, n), "rb").read() for n in os.listdir(b.out)}
+    saved = lambda r: [l for l in r if l.startswith("Saved to:")]
+
+    def setup(b, there):
+        """A key in use and copied, the project made, and these files in Downloads/Kyrbis"""
+        place(b, {OLD: KEY1, MARK: ""})
+        b.go("start")
+        for n, data in there.items(): open(os.path.join(b.out, n), "wb").write(data)
+
+    def export(b, n, *s, after=()):
+        return b.go("sdk=27", "start", f"tab=main.kr={os.path.join(tmp, 'prog.kr') if n is None else prog(n)}", *s, APK, "do", "state", "con", *after)
+
+    setup(a, {})
+    r = export(a, 1, "log")
+    first = built()
+    check("names: the first export", ([l for l in r if l[:1] != "@"][:2], saved(r), files()), (["job 2 busy 0", "run 2 exit 0"], [SAVED + "MyApp.apk"], {"MyApp.apk": first}))
+    check("names: what is done in Downloads/Kyrbis, in this order", [l for l in r if l.startswith("@") and l[l.find(" ") + 1:].startswith("out/")],
+          ["@open out/MyApp.apk.kyrbis-tmp", "@write out/MyApp.apk.kyrbis-tmp", "@fsync out/MyApp.apk.kyrbis-tmp", "@open out/MyApp.apk", "@rename out/MyApp.apk.kyrbis-tmp out/MyApp.apk"])
+    r = export(a, 2)
+    check("names: the same name again: a numbered copy, the first one is kept, and the console names the copy",
+          (r[1], saved(r), files(), first != built()), ("run 2 exit 0", [SAVED + "MyApp (1).apk"], {"MyApp.apk": first, "MyApp (1).apk": built()}, True))
+    r = export(a, 3)
+    check("names: and the next number", (r[1], saved(r), sorted(files())), ("run 2 exit 0", [SAVED + "MyApp (2).apk"], ["MyApp (1).apk", "MyApp (2).apk", "MyApp.apk"]))
+
+    setup(a, {"MyApp.apk": b"mine"})
+    r = export(a, 1)
+    check("names: a file of the user's with that name stays as it is", (r[1], saved(r), files()),
+          ("run 2 exit 0", [SAVED + "MyApp (1).apk"], {"MyApp.apk": b"mine", "MyApp (1).apk": built()}))
+    there = {"MyApp.apk": b"0", "MyApp (1).apk": b"1", "MyApp (3).apk": b"3", "MyApp (2)": b"x", "MyApp (2).apk.kyrbis-tmp": b"t"}
+    setup(a, there)
+    r = export(a, 1)
+    check("names: the first free number", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (2).apk"], {**there, "MyApp (2).apk": built()}))
+    full = {"MyApp.apk": b"0", **{f"MyApp ({n}).apk": b"%d" % n for n in range(1, 100)}}
+    setup(a, full)
+    r = export(a, 1)
+    check("names: all 100 names taken: nothing is changed, and it says why", (r[1:3], files()), (["run 3 exit 1", FULL], full))
+    del full["MyApp (99).apk"]
+    setup(a, full)
+    r = export(a, 1)
+    check("names: (99) is the last one", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (99).apk"], {**full, "MyApp (99).apk": built()}))
+    setup(a, {"MyApp.apk": b"mine"})
+    r = export(a, 4, "noname")
+    check("names: the name that it got is not known", (r[1], saved(r), sorted(files())), ("run 2 exit 0", [SAVED + "MyApp.apk (or a numbered copy, if that name was taken)"], ["MyApp (1).apk", "MyApp.apk"]))
+    setup(a, {})
+    r = export(a, 1, "noexport")
+    check("names: a copy that fails says so", (r[1:4], files()), (["run 3 exit 1", "error: the APK was built, but it could not be copied to Downloads/Kyrbis", "(is the phone full?)"], {}))
+
+    # Every change of a file during the export fails once (EIO), or the process ends there
+    def failing(b, there):
+        rows, n = [], 0
+        while n < 200:
+            n += 1
+            setup(b, there)
+            r = export(b, None, f"fail={n}", after=("failed",))
+            if r[-1:] != ["failed 1"]: break
+            rows.append((n, r, files(b), os.path.exists(os.path.join(b.nb, "out", "MyApp.apk")) and built(b)))
+        return n, rows
+
+    def crashing(b, there):
+        bad, n, rc = [], 0, 77
+        while rc == 77 and n < 200:
+            n += 1
+            setup(b, there)
+            r = export(b, None, f"crash={n}")
+            rc = r[0] if r and isinstance(r[0], int) else 0
+            mid = files(b)
+            new = {k: v for k, v in mid.items() if k not in there}
+            if {k: mid.get(k) for k in there} != there: bad.append((n, "changed", mid))
+            if rc == 77:
+                rest = [k for k in new if k != "MyApp.apk.kyrbis-tmp"]
+                if len(rest) > 1 or any(new[k] != b"" for k in rest): bad.append((n, "left", new))
+            elif (r[1], saved(r)) != ("run 2 exit 0", [SAVED + "MyApp (1).apk" if there else SAVED + "MyApp.apk"]): bad.append((n, "the run", r))
+            r = export(b, None)
+            now = files(b)
+            made = [k for k in now if k not in mid]
+            if (r[1], saved(r), made, made and now[made[0]] == built(b)) != ("run 2 exit 0", [SAVED + "".join(made)], made, True) or len(made) != 1: bad.append((n, "the next export", r[1:4], made))
+            if {k: now.get(k) for k in mid if k != "MyApp.apk.kyrbis-tmp"} != {k: v for k, v in mid.items() if k != "MyApp.apk.kyrbis-tmp"} or "MyApp.apk.kyrbis-tmp" in now: bad.append((n, "after the next export", now))
+        return n, rc, bad[:3]
+
+    excl = 0
+    states = (("none there", {}), ("the user's MyApp.apk there", {"MyApp.apk": b"mine"}))
+    jobs = [(how, name, there) for how in ("fail", "crash") for name, there in states]
+    for (how, name, there), res in zip(jobs, parallel(a, jobs, lambda b, j: (failing if j[0] == "fail" else crashing)(b, j[2]))):
+        if how == "crash":
+            n, rc, bad = res
+            check(f"names: the process ends, {name}: at each of {n - 1} points", (rc, bad, n > 10), (0, [], True))
+            continue
+        n, rows = res
+        target = "MyApp (1).apk" if there else "MyApp.apk"
+        ok = lambda r, after, apk: (r[1], after) == ("run 3 exit 1", there) or (r[1], saved(r), after) == ("run 2 exit 0", [SAVED + target], {**there, target: apk})
+        bad = [(m, r[1:3], sorted(after)) for m, r, after, apk in rows if not ok(r, after, apk)]
+        check(f"names: each of {len(rows)} changes fails, {name}: an error and nothing changed or left, or the export as without it", (bad, n < 200), ([], True))
+        copy = [(m, l) for m, r, after, apk in rows for l in r if l.startswith("error: the APK was built")]
+        check(f"names: each change of the copy itself fails, {name}", [l for m, l in copy], ["error: the APK was built, but it could not be copied to Downloads/Kyrbis"] * (8 if there else 7))
+        if not there and len(copy) == 7: excl = copy[4][0]                       # the tmp file's open, write, fsync, close; then the name's
+    # EEXIST there, as when another app made that file meanwhile: the next name
+    setup(a, {})
+    r = export(a, 1, f"fail={excl},17", after=("failed",))
+    check("names: the name taken meanwhile", (r[1], saved(r), r[-1], sorted(files())), ("run 2 exit 0", [SAVED + "MyApp (1).apk"], "failed 1", ["MyApp (1).apk"]))
+
+    # Names that do not fit: 512 bytes for a path, and the caller's room for the name
+    d = os.path.join(a.dir, "deep")
+    while 390 - len(d) > 201: d += "/" + "x" * 200
+    d += "/" + "y" * (390 - len(d) - 1)
+    os.makedirs(d)
+    ef = lambda cap, name: a.go(f"exportfile={cap}={d}={name}")
+    longest = "a" * 100 + ".apk"
+    r = ef(110, longest)
+    check("names: the longest name that fits", (len(d), r, os.listdir(d), os.path.isfile(os.path.join(d, longest)) and open(os.path.join(d, longest), "rb").read()), (390, ["exported 1 " + longest], [longest], b"APK!"))
+    check("names: one more byte for the path", (ef(111, "b" * 101 + ".apk"), os.listdir(d)), (["exported 0 "], [longest]))
+    check("names: one byte less for the name", (ef(109, "c" * 100 + ".apk"), os.listdir(d)), (["exported 0 "], [longest]))
+    check("names: the longest name again: (1)", (ef(110, longest), sorted(os.listdir(d))), (["exported 1 " + "a" * 100 + " (1).apk"], sorted([longest, "a" * 100 + " (1).apk"])))
+    shutil.rmtree(os.path.join(a.dir, "deep"))
+    d = os.path.join(a.dir, "plain")
+    os.makedirs(d)
+    open(os.path.join(d, "data"), "w").write("mine")
+    check("names: a name without .apk", (ef(20, "data"), ef(20, ".apk"), ef(20, ".apk"), sorted(os.listdir(d)), open(os.path.join(d, "data")).read()),
+          (["exported 1 data (1)"], ["exported 1 .apk"], ["exported 1  (1).apk"], [" (1).apk", ".apk", "data", "data (1)"], "mine"))
+    check("names: no name", (ef(20, ""), len(os.listdir(d))), (["exported 0 "], 4))
+    check("names: a folder that is not there", ef(20, "x/y.apk"), ["exported 0 "])
     a.reset()
 
 
@@ -2082,7 +2242,7 @@ def threads(tmp):
 # The places of JNI's functions in its table, from the JNI specification
 JNI = dict(fn_find_cls=6, fn_exc_clear=17, fn_new_gref=21, fn_new_obj_a=30, fn_get_cls=31, fn_get_mid=33, fn_call_obj_a=36,
            fn_call_boo_a=39, fn_call_int_a=51, fn_call_voi_a=63, fn_get_smid=113, fn_call_so_a=116, fn_call_sv_a=143,
-           fn_new_str=167, fn_get_utf=169, fn_rel_utf=170, fn_new_barr=176, fn_set_breg=208, fn_exc_check=228)
+           fn_new_str=167, fn_get_ulen=168, fn_get_utf=169, fn_rel_utf=170, fn_new_barr=176, fn_set_breg=208, fn_exc_check=228)
 
 
 def jni():

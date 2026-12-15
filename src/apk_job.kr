@@ -145,23 +145,66 @@ fn apk_write_cli_wrapper(u64 out_path, u64 app_lbl) -> u64 {
     return rc
 }
 
-// The copy into Downloads/Kyrbis before Android 10: writes the APK beside <dir>/<name> and renames it to that name
+// The copy into Downloads/Kyrbis before Android 10, and after MediaStore failed. It never replaces a file: the APK is written
+// beside <dir>/<name>, and then renamed to the first of <name>, <base> (1)<ext> ... <base> (99)<ext> that it could make
+// as a new empty file (<base><ext> is <name>; <ext> is ".apk" or nothing). Nothing else in Kyrbis takes such a name
+// meanwhile. link() would do it in one step, but FUSE /sdcard on Android 5 and sdcardfs have no hard links.
+// A crash between the two leaves that empty file and the .kyrbis-tmp; the next export takes the next free name, so
+// nothing of the user's is lost, but the empty file may be <name> itself, where the user sees it.
+// On Android 10+ this runs only when MediaStore failed, for example after 32 numbered copies of a name, when it throws.
+// Android 10 then refuses the folder (EACCES); 11+ lets the folder through its FUSE filesystem, where an exclusive open
+// over another app's file that this app cannot see may fail with EPERM or EACCES: the export fails, nothing is replaced.
+// 1 = saved, as the name in out_name; 2 = all 100 names are taken; 0 = failed, or a name does not fit: then nothing
+// is written. out_name is "" unless it is 1.
 fn apk_export_file(u64 dir, u64 name, u64 buf, u64 len, u64 out_name, u64 out_cap) -> u64 {
+    if out_cap == 0 { return 0 }
     store8(out_name, 0)
-    u8[256] dst
-    u8[256] tmp
-    u64 dp = ic_strcat(dst, ic_strcpy(dst, dir, 180), "/", 181)
-    ic_strcat(dst, dp, name, 240)
-    ic_strcat(tmp, ic_strcpy(tmp, dst, 240), ".kyrbis-tmp", 255)       // an earlier APK stays until this one is whole
-    u64 ok = 0
-    i64 ofd = open(tmp, 0x80241, 0x1A4)
-    if ofd >= 0 {
-        ok = apk_write_all(ofd, buf, len)
-        if close(ofd) != 0 { ok = 0 }
-        if ok != 0 { if rename(tmp, dst) != 0 { ok = 0 } }
-        if ok == 0 { unlink(tmp) }
+    u64 dl = ic_strlen(dir)
+    u64 nl = ic_strlen(name)
+    u64 bl = nl
+    u64 ext = ""
+    if nl >= 4 && ic_streq(name + nl - 4, ".apk") != 0 { bl = nl - 4; ext = ".apk" }
+    u64 el = nl - bl
+    // the longest: <dir>/<base> (99)<ext>.kyrbis-tmp and its NUL in 512 bytes, <base> (99)<ext> and its NUL in out_cap
+    if nl == 0 || dl + 1 + bl + 5 + el + 11 + 1 > 512 || bl + 5 + el + 1 > out_cap { return 0 }
+    u8[512] tmp
+    u8[512] cand
+    u64 dp = ic_strcat(cand, ic_strcpy(cand, dir, 512), "/", 512)
+    ic_strcat(tmp, ic_strcat(tmp, ic_strcpy(tmp, cand, 512), name, 512), ".kyrbis-tmp", 512)
+    i64 fd = open(tmp, 0x80241, 0x1A4)                     // O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0644
+    if fd < 0 { return 0 }
+    u64 ok = apk_write_all(fd, buf, len)
+    if fsync(fd) != 0 { ok = 0 }
+    if close(fd) != 0 { ok = 0 }
+    u64 rc = 0
+    if ok != 0 {
+        rc = 2
+        u64 n = 0
+        while n < 100 {
+            u64 cp = dp
+            if n == 0 { cp = ic_strcat(cand, cp, name, 512) }
+            else {
+                ic_memcpy(cand + cp, name, bl)
+                cp = ic_strcat(cand, cp + bl, " (", 512)
+                if n >= 10 { store8(cand + cp, 48 + n / 10); cp = cp + 1 }
+                store8(cand + cp, 48 + n % 10)
+                cp = ic_strcat(cand, cp + 1, ")", 512)
+                cp = ic_strcat(cand, cp, ext, 512)
+            }
+            i64 cfd = open(cand, 0x800C1, 0x1A4)            // O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC: the name is ours, or taken
+            if cfd >= 0 {
+                rc = 0
+                if close(cfd) == 0 && rename(tmp, cand) == 0 { rc = 1 }
+                else { unlink(cand) }                      // our empty file
+                break
+            }
+            if load32(__errno()) != 17 { rc = 0; break }   // only EEXIST means another name
+            n = n + 1
+        }
     }
-    return ok
+    if rc != 1 { unlink(tmp) }
+    else { ic_strcpy(out_name, cand + dp, out_cap) }
+    return rc
 }
 
 // ---- The jobs, on the compile thread ----
@@ -248,11 +291,22 @@ fn job_apk(u64 comp_out) {
     apk_key_facts(KEY_OK)
     u64 cp = 0
     u64 st = 2
-    u8[128] saved
-    if apk_export_to_downloads(apk_path, apk_fname, saved, 128) != 0 {
+    u8[128] saved                                          // the name that it got there: Android may number it
+    u64 ex = apk_export_to_downloads(apk_path, apk_fname, saved, 128)
+    if ex == 1 {
         cp = ic_strcpy(g_con_buf, "SIGNED ANDROID APK BUILT ON DEVICE!\nSaved to: Downloads/Kyrbis/", 32760)
-        cp = ic_strcat(g_con_buf, cp, apk_fname, 32760)
+        if load8(saved) != 0 { cp = ic_strcat(g_con_buf, cp, saved, 32760) }
+        else {
+            cp = ic_strcat(g_con_buf, cp, apk_fname, 32760)
+            cp = ic_strcat(g_con_buf, cp, " (or a numbered copy, if that name was taken)", 32760)
+        }
         cp = ic_strcat(g_con_buf, cp, "\n(Open My Files -> Downloads -> Kyrbis to install!)\n", 32760)
+    } else if ex == 2 {
+        cp = ic_strcpy(g_con_buf, "error: the APK was built, but Downloads/Kyrbis already has 100 files named ", 32760)
+        cp = ic_strcat(g_con_buf, cp, apk_slug, 32760)
+        cp = ic_strcat(g_con_buf, cp, "...; delete some and export again\n", 32760)
+        g_run_exit = 1
+        st = 3
     } else {
         cp = ic_strcpy(g_con_buf, "error: the APK was built, but it could not be copied to Downloads/Kyrbis\n(is the phone full?)\n", 32760)
         g_run_exit = 1

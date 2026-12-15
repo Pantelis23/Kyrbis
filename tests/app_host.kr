@@ -18,6 +18,7 @@
 //   log              from now on print what is done to files: @open, @write, @fsync, @mkdir, @rename, @unlink, and @krc
 //   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count.
 //                    They are the calls that log prints, and close() of a file opened for writing or with O_CREAT
+//   noname           the export does not say which name it got, as when MediaStore's cannot be read
 //   fail=<n>[,errno] the n-th of them fails instead, with that errno (EIO when none); the others go on; failed  print if it did
 //   exportfile=<cap>=<dir>=<name>   apk_export_file of a 4-byte file into <dir>, with an out_name of <cap> bytes; prints its result
 //   state key        print; make = what the first export does with the key; note = the panel and its message; panel=<n> busy=<n> set g_key_ui, g_run_busy
@@ -38,6 +39,7 @@ import "std/args.kr"
 static u64[1] err
 static u64 g_running = 1
 static u64 noexport = 0
+static u64 noname = 0
 static u64 intruder = 0
 static u64 badlist = 0
 static u64 noclip = 0
@@ -206,7 +208,9 @@ fn apk_export_to_downloads(u64 src, u64 name, u64 out_name, u64 out_cap) -> u64 
     if got != sz { return 0 }
     u8[512] dir
     ic_strcat(dir, ic_strcpy(dir, g_int_dir, ic_strlen(g_int_dir) - 5), "/out", 512)     // <app data>/files without /files
-    return apk_export_file(dir, name, buf, got, out_name, out_cap)
+    u64 rc = apk_export_file(dir, name, buf, got, out_name, out_cap)
+    if noname != 0 { store8(out_name, 0) }
+    return rc
 }
 
 fn act_now() { u64 a = g_act_flags; g_act_flags = 0; apk_actions(a) }
@@ -263,6 +267,7 @@ fn step(u64 s) {
     }
     if ic_streq(s, "badlist") != 0 { badlist = 1; return }
     if ic_streq(s, "noexport") != 0 { noexport = 1; return }
+    if ic_streq(s, "noname") != 0 { noname = 1; return }
     if ic_streq(s, "noclip") != 0 { noclip = 1; return }
     if ic_streq(s, "intruder") != 0 { intruder = 1; return }
     if ic_streq(s, "clipbuf") != 0 { println(f"clip {g_clip_len} {load8(g_clip_buf)}"); return }
