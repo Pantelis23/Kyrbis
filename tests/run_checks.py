@@ -1963,7 +1963,7 @@ def key_panel(a):
     # A file that cannot be read: BACK UP copies the one that can, and the reminder stays
     place(a, {OLD: KEY1, NEW: None})
     r = a.go("sdk=28", INFO, "do", "key", "facts", BACKUP, "status", "facts")
-    check("unreadable: BACK UP copies the good file", r[1:], ["key 5 found 5", "", "copied 0 may 0 big 0 mark 1 kept 0 two 2", "copied, secret 1", KEY1, "KEY COPIED TO THE CLIPBOARD: PASTE IT INTO A SAFE PLACE NOW", "copied 0 may 0 big 0 mark 1 kept 0 two 2"])
+    check("unreadable: BACK UP copies the good file", r[1:], ["key 5 found 5", "", "copied 0 may 0 big 0 mark 1 kept 0 two 2", "copied, secret 1", KEY1, "COPIED THE KEY FILE THAT CAN BE READ: KEEP IT SAFE", "copied 0 may 0 big 0 mark 1 kept 0 two 2"])
     check("unreadable: and does not count as a copy of the key in use", a.copied(), False)
     place(a, {OLD: None, NEW: KEY2})
     check("unreadable: the other way round", a.go("sdk=28", INFO, "do", "facts", BACKUP)[1:4], ["copied 0 may 0 big 0 mark 1 kept 0 two 1", "copied, secret 1", KEY2])
