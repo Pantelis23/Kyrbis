@@ -426,7 +426,7 @@ class App:
 
     def keys(self):
         """The key files, wherever they are."""
-        return sorted(os.path.relpath(os.path.join(d, n), self.dir) for d, subs, names in os.walk(self.dir) for n in subs + names if n.startswith("apk-signing") and n != "apk-signing.copied")
+        return sorted(os.path.relpath(os.path.join(d, n), self.dir) for d, subs, names in os.walk(self.dir) for n in subs + names if n.startswith("apk-signing") and n not in ("apk-signing.copied", "apk-signing.made"))
 
     def copied(self):
         return os.path.exists(os.path.join(self.dir, MARK))
@@ -1872,7 +1872,7 @@ def key_crash(a):
             if was != "1" and (NOTICE in r or vals(b) != mid): bad.append((n, "a new key unasked", r))
             if found == "1" and NOTICE not in r: bad.append((n, "a new key without its notice", r))
             if rc == 77 and was == "1" and APK in steps and NOTICE not in r: lost.append(n)
-            if MADE in b.key_files() and NOTICE in r: bad.append((n, "the notice stays", MADE))
+            if os.path.exists(os.path.join(b.dir, MADE)) and NOTICE in r: bad.append((n, "the notice stays", MADE))
             if STAGE in b.key_files(): bad.append((n, "left", STAGE))
             if r[2] == "run 2 exit 0":
                 if job[1] >= 28 and NEW not in b.keys(): bad.append((n, "not in its place", b.key_files()))
@@ -1950,6 +1950,15 @@ def key_panel(a):
     check("reminder: the move keeps the mark", (a.keys(), a.copied()), ([NEW], True))
     a.reset()
     check("reminder: no key, no mark", a.go("sdk=28", "boot", "do", "facts")[1], "copied 0 may 0 big 0 mark 0 kept 0 two 0")
+
+    # The mark of a notice that was not shown: a key that the user chose afterwards was not made by the export
+    for what, files, steps in (("RESTORE", {OLD: KEY1}, (RESTORE, "do")), ("NEW KEY", {OLD: "damaged"}, (NEWKEY, "do")), ("USE KEY 2", {OLD: KEY1, NEW: KEY2}, ("req=2", PICK, "do"))):
+        place(a, {**files, MADE: ""})
+        r = a.go("sdk=28", *steps, *export)
+        check(f"notice: none after {what}", (NOTICE in r, os.path.exists(os.path.join(a.dir, MADE)), "SIGNED ANDROID APK BUILT ON DEVICE!" in r), (False, False, True))
+    place(a, {OLD: KEY1, MADE: ""})
+    r = a.go("sdk=28", *export)
+    check("notice: a mark that is left shows it once, with the fingerprint", (NOTICE in r, info(KEY1, tmp) in r, os.path.exists(os.path.join(a.dir, MADE)), NOTICE in a.go("sdk=28", *export)), (True, True, False, False))
 
     # A file that cannot be read: BACK UP copies the one that can, and the reminder stays
     place(a, {OLD: KEY1, NEW: None})
