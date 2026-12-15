@@ -252,9 +252,7 @@ fn key_flag_clear(u64 rel) -> u64 {
     u8[KEY_PATH] p
     if key_path(g_int_dir, rel, p, KEY_PATH) == 0 { return 0 }
     if unlink(p) != 0 { if load32(__errno()) != 2 { return 0 } }
-    if key_sync_parent(p) != 0 { return 1 }
-    if load32(__errno()) == 2 { return 1 }                 // no folder, so no such file either
-    return 0
+    return key_sync_parent(p)
 }
 fn key_copied() -> u64 { return key_flag("no_backup/apk-signing.copied") }
 fn key_copied_set() { key_flag_set("no_backup/apk-signing.copied") }
