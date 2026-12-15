@@ -1353,6 +1353,10 @@ def making(tmp):
     else:
         skip("make apk needs the KernRift source beside std/")
         return
+    mk = open(os.path.join(ROOT, "Makefile")).read()
+    heads = re.findall(r"^## \[v?([^\]]+)\]", open(os.path.join(ROOT, "CHANGELOG.md")).read(), re.M)
+    check("make: the version is the changelog's newest, its code one above the last release's",
+          (re.findall(r"--apk-version-name=(\S+)", mk), re.findall(r"--apk-version-code=(\d+)", mk), heads[:2]), (["0.9.1"], ["10"], ["0.9.1", "0.9.0"]))
     z = zipfile.ZipFile(apk)
     inc = lambda d, p, **f: ("include", {"domain": d, "path": p, **f}, [])
     key = "signing/apk-signing.key"

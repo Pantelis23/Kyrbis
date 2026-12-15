@@ -2,7 +2,7 @@
 
 All notable changes to **Kyrbis** are documented in this file.
 
-## [Unreleased]
+## [v0.9.1]
 
 - **Your signing key can come back with Android's backup (Android 9 and later)**, but only encrypted with your screen lock, or straight to a new phone. Built programs and APKs are now kept out of the backup, and from Android 12 on nothing is backed up without that encryption.
   - **Do not go back to 0.9.0 without uninstalling Kyrbis; copy your key and projects first.** It does not find the key, makes another one, and its backup is not told to encrypt the key.

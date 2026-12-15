@@ -53,8 +53,8 @@ Kyrbis.apk: FORCE build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pi
 		$${key:+--apk-key="$$key"} \
 		--apk-pkg=org.heniokhos.kyrbis \
 		--apk-label="Kyrbis" \
-		--apk-version-code=9 \
-		--apk-version-name=0.9.0 \
+		--apk-version-code=10 \
+		--apk-version-name=0.9.1 \
 		--apk-icon=assets/icon.png \
 		--apk-perm=WRITE_EXTERNAL_STORAGE \
 		--apk-backup-exclude=std --apk-backup-exclude=_kyrbis_apk_entry.kr \
