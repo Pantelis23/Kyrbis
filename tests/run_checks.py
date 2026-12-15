@@ -1452,6 +1452,22 @@ def export_names(a):
           (["exported 1 data (1)"], ["exported 1 .apk"], ["exported 1  (1).apk"], [" (1).apk", ".apk", "data", "data (1)"], "mine"))
     check("names: no name", (ef(20, ""), len(os.listdir(d))), (["exported 0 "], 4))
     check("names: a folder that is not there", ef(20, "x/y.apk"), ["exported 0 "])
+    # out_name stays "" unless the file was saved: the caller's "stale" text comes back empty
+    d = os.path.join(a.dir, "full")
+    os.makedirs(d)
+    for n in ["data", *(f"data ({k})" for k in range(1, 100))]: open(os.path.join(d, n), "w").write(n)
+    before = {n: open(os.path.join(d, n)).read() for n in os.listdir(d)}
+    left = lambda: {n: open(os.path.join(d, n)).read() for n in os.listdir(d)}
+    check("names: all 100 taken: no name", (ef(20, "data"), left()), (["exported 2 "], before))
+    os.remove(os.path.join(d, "data (99)"))
+    check("names: and with (99) free, (99)", (ef(20, "data"), sorted(set(left()) - set(before)) + sorted(set(before) - set(left()))), (["exported 1 data (99)"], []))
+    e = os.path.join(a.dir, "empty")
+    os.makedirs(e)
+    efail = lambda n: a.go(f"fail={n}", f"exportfile=20={e}=data", "failed")
+    # into an empty folder the points of apk_export_file are 1 open tmp, 2 write, 3 fsync, 4 close, 5 open of the name, 6 its close, 7 rename
+    check("names: the rename fails: no name, and nothing left", (efail(7), os.listdir(e)), (["exported 0 ", "failed 1"], []))
+    check("names: the open of the name fails: no name, and nothing left", (efail(5), os.listdir(e)), (["exported 0 ", "failed 1"], []))
+    check("names: 7 points, and without a failure, the name", (efail(8), os.listdir(e)), (["exported 1 data", "failed 0"], ["data"]))
     a.reset()
 
 
