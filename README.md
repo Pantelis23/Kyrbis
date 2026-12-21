@@ -43,7 +43,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
 
 ## Build
 
-Requires `krc` ([KernRift](https://github.com/Heniokhos-Systems/KernRift)) in `PATH`: `v2.12.1` or later, and for the APK one with `--apk-backup-secret`, which is newer than `v2.12.1`. `make apk` also needs `python3`, which checks that the APK has its backup rules:
+Requires `krc` ([KernRift](https://github.com/Heniokhos-Systems/KernRift)) in `PATH`: `v2.13.0` or later, the first with the `--apk-backup-*` options that `make apk` and `make check` need (the desktop builds alone still work with `v2.12.1`). `make apk` also needs `python3`, which checks that the APK has its backup rules:
 
 ```bash
 make linux        # Linux x86_64 -> ./kyrbis

@@ -43,11 +43,14 @@ Kyrbis.apk: FORCE build/krc_arm64.elf assets/icon.png src/main_ide_apk.kr src/pi
 		if [ '$(origin KYRBIS_APK_KEY)' != file ] || [ -e "$$key" ] || [ -L "$$key" ]; then \
 			echo "error: no signing key $$key"; exit 1; fi; \
 		if { [ -e keys ] || [ -L keys ]; } && [ ! -x keys ]; then echo "error: cannot look into keys/"; exit 1; fi; \
-		v=$$($(KRC) --version | sed -n 's/^krc \([0-9][0-9.]*\).*/\1/p'); \
-		if ! printf '2.12.1\n%s\n' "$$v" | sort -C -V; then \
-			echo "error: krc $$v would sign with a key that everybody has; needs krc 2.12.1 or later"; exit 1; fi; \
 		key=; \
 	fi; \
+	v=$$($(KRC) --version | sed -n 's/^krc \([0-9][0-9.]*\).*/\1/p'); \
+	if ! printf '2.13.0\n%s\n' "$$v" | sort -C -V; then \
+		if [ -z "$$key" ] && ! printf '2.12.1\n%s\n' "$$v" | sort -C -V; then \
+			echo "error: krc $${v:-of an unknown version} has no --apk-backup-* options, and would sign with a key that everybody has; make apk needs krc 2.13.0 or later"; \
+		else echo "error: krc $${v:-of an unknown version} has no --apk-backup-* options; make apk needs krc 2.13.0 or later"; fi; \
+		exit 1; fi; \
 	rm -f Kyrbis.apk; set -x; \
 	$(KRC) --emit=apk --arch=arm64 --target=android --apk-min-sdk=21 --apk-v1 \
 		$${key:+--apk-key="$$key"} \

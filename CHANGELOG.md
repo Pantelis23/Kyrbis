@@ -11,7 +11,8 @@ All notable changes to **Kyrbis** are documented in this file.
 - FILES marks the key, and an export reminds you, until you have copied it with BACK UP. The key window says when your projects are too big for Android's backup.
 - **An export never replaces a file in Downloads/Kyrbis.** On Android 5.1–9 it used to write over a file of the same name, also one of your own: now it saves `MyApp (1).apk` … `MyApp (99).apk`, and says so when all 100 names are taken. A name in another letter case (`myapp.apk`) counts as taken too: Android 5.1 replaced such a file even when asked for a new one. The console names the file that was really saved; on Android 10 and later, where Android numbers a copy itself, it named the older APK.
 - Messages of the key window are shown after a run too. They were hidden until CLR was pressed.
-- `make apk` works without `keys/kyrbis.key`: it signs with krc's own key of this computer. A key file that was named and is not there stays an error. An APK without the backup rules is refused, so `make apk` needs a krc newer than 2.12.1, and `python3`.
+- `make apk` works without `keys/kyrbis.key`: it signs with krc's own key of this computer. A key file that was named and is not there stays an error. An APK without the backup rules is refused, so `make apk` needs krc 2.13.0 or later, the first with the `--apk-backup-*` options, and `python3`; it says so when krc is older.
+- Built with KernRift v2.13.0 (was v2.12.1).
 
 ## [v0.9.0] — 2026-12-14
 

@@ -13,7 +13,7 @@ permissions:
 
 # The compiler that builds Kyrbis: one fixed KernRift release, started from one fixed binary.
 env:
-  KERNRIFT_REF: ced363373ab4a532f9172e61cf45c17aa6f06e1d # v2.12.1
+  KERNRIFT_REF: fe44948f76b1952656eed9007a657266bd261d2f # v2.13.0
   SEED_URL: https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
   SEED_SHA256: c745db1d65264f8b71345e209909a8187807d8121485f53e565668fe2156b676
 

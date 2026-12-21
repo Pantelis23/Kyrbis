@@ -1544,7 +1544,7 @@ def making(tmp):
     tree = os.path.join(top, "tree")
     for d in ("src", "tools", "assets"): shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d))
     shutil.copy(os.path.join(ROOT, "Makefile"), tree)
-    env = dict(os.environ, HOME=top, XDG_CONFIG_HOME=top, LOG=os.path.join(top, "log"), V="2.12.1", NOAPK="")
+    env = dict(os.environ, HOME=top, XDG_CONFIG_HOME=top, LOG=os.path.join(top, "log"), V="2.13.0", NOAPK="")
     for n in ("KYRBIS_APK_KEY", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "CI"): env.pop(n, None)
     own = os.path.join(top, "own.key")
     subprocess.run([KRC, "--apk-keygen=" + own], capture_output=True, env=env)
@@ -1615,11 +1615,14 @@ def making(tmp):
     rules = without("res/xml-v28/backup.xml")
     keys = os.path.join(tree, "keys")
 
+    said = []
+
     def run(*args, **more):
         for p in (env["LOG"], apk): 
             if os.path.exists(p): os.remove(p)
         open(apk, "w").write("an older one")
         rc, text = make("KRC=" + fake, "KERNRIFT_DIR=" + kr, *args, **{"APK": good, **more})
+        said[:] = [l for l in text.splitlines() if l.startswith("error:")]
         log = open(env["LOG"]).read() if os.path.exists(env["LOG"]) else ""
         signed = re.findall(r"--apk-key=(\S*)", log) if "--emit=apk" in log else None
         left = os.path.exists(apk) and open(apk, "rb").read(2) == b"PK"
@@ -1628,8 +1631,13 @@ def making(tmp):
     stop, plain = (2, None, False, False, True), (0, [], True, True, False)
     check("make: no key: krc's own, and a note", run(), plain)
     check("make: and no keys folder", os.path.exists(keys), False)
-    for v in ("2.12.2", "2.13.0", "3.0", "2.12.10"): check(f"make: krc {v}", run(V=v), plain)
-    for v in ("2.11.0", "2.12.0", "2.9.9", "", "dev"): check(f"make: krc {v!r} would sign with a public key", run(V=v), stop)
+    # 2.13.0 is the first krc with the --apk-backup-* options; before 2.12.1, krc's own key was one that everybody has
+    for v in ("2.13.0", "2.13.1", "2.14.0", "3.0", "2.13.10"): check(f"make: krc {v}", run(V=v), plain)
+    for v in ("2.12.1", "2.12.2", "2.12.10"):
+        check(f"make: krc {v} has no backup options", (run(V=v), said), (stop, [f"error: krc {v} has no --apk-backup-* options; make apk needs krc 2.13.0 or later"]))
+    for v in ("2.11.0", "2.12.0", "2.9.9", "", "dev"):
+        check(f"make: krc {v!r} would also sign with a public key", (run(V=v), said),
+              (stop, [f"error: krc {v if v[:1].isdigit() else 'of an unknown version'} has no --apk-backup-* options, and would sign with a key that everybody has; make apk needs krc 2.13.0 or later"]))
     check("make: a key that was named and is not there: command line", run("KYRBIS_APK_KEY=/none.key"), stop)
     check("make: environment", run(KYRBIS_APK_KEY="/none.key"), stop)
     check("make: the default one, named", run("KYRBIS_APK_KEY=keys/kyrbis.key"), stop)
@@ -1643,7 +1651,8 @@ def making(tmp):
     check("make: or a folder", run(), stop)
     os.rmdir(keys + "/kyrbis.key")
     shutil.copy(own, keys + "/kyrbis.key")
-    check("make: the key is there", run(V="2.11.0"), (0, ["keys/kyrbis.key"], True, False, False))
+    check("make: the key is there", run(), (0, ["keys/kyrbis.key"], True, False, False))
+    check("make: the key is there, but krc has no backup options", (run(V="2.11.0"), said), (stop, ["error: krc 2.11.0 has no --apk-backup-* options; make apk needs krc 2.13.0 or later"]))
     if os.getuid() != 0:
         os.chmod(keys, 0)
         check("make: the keys folder is closed", run(), stop)
