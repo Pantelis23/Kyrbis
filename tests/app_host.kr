@@ -20,7 +20,8 @@
 //                    They are the calls that log prints, and close() of a file opened for writing or with O_CREAT
 //   race             just before the next exclusive open, a file with 4 bytes appears at that name, and the open lands
 //                    on it, as on Android 5.1's FUSE when another letter case of the name is there
-//   dirbuf=<n>       readdir reads at most n bytes of entries at a time
+//   dirbuf=<n>       readdir reads at most n bytes of entries at a time (32768 at most: the size of its buffer)
+//   dirs             print how many folders opendir opened and closedir has not closed yet
 //   noname           the export does not say which name it got, as when MediaStore's cannot be read
 //   fail=<n>[,errno] the n-th of them fails instead, with that errno (EIO when none); the others go on
 //   failed           print "failed 1" if a fail=<n> point was reached
@@ -46,6 +47,7 @@ static u64 noexport = 0
 static u64 noname = 0
 static u64 race = 0
 static u64 dirbuf = 32768
+static u64 dirs_open = 0
 static u64 intruder = 0
 static u64 badlist = 0
 static u64 noclip = 0
@@ -168,6 +170,7 @@ fn opendir(u64 path) -> u64 {
     if fd < 0 { return 0 }
     u64 d = alloc(32768 + 24)
     store64(d, fd); store64(d + 8, 0); store64(d + 16, 0)
+    dirs_open = dirs_open + 1
     return d
 }
 fn readdir(u64 d) -> u64 {
@@ -181,7 +184,7 @@ fn readdir(u64 d) -> u64 {
     store64(d + 8, load64(d + 8) + load16(e + 16))
     return e
 }
-fn closedir(u64 d) -> i32 { close(load64(d)); dealloc(d); return 0 }
+fn closedir(u64 d) -> i32 { close(load64(d)); dealloc(d); dirs_open = dirs_open - 1; return 0 }
 
 fn say(u64 s) { write(1, s, ic_strlen(s)); write(1, "\n", 1) }
 fn aside(u64 out, u64 name) { ic_strcat(out, ic_strcat(out, ic_strcpy(out, g_int_dir, 400), "/../", 420), name, 500) }
@@ -283,7 +286,8 @@ fn step(u64 s) {
     if ic_streq(s, "noexport") != 0 { noexport = 1; return }
     if ic_streq(s, "noname") != 0 { noname = 1; return }
     if ic_streq(s, "race") != 0 { race = 1; return }
-    v = arg(s, "dirbuf", rest); if v != 0 { dirbuf = num(v); return }
+    v = arg(s, "dirbuf", rest); if v != 0 { dirbuf = num(v); if dirbuf > 32768 { dirbuf = 32768 } return }
+    if ic_streq(s, "dirs") != 0 { println(f"dirs {dirs_open}"); return }
     if ic_streq(s, "noclip") != 0 { noclip = 1; return }
     if ic_streq(s, "intruder") != 0 { intruder = 1; return }
     if ic_streq(s, "clipbuf") != 0 { println(f"clip {g_clip_len} {load8(g_clip_buf)}"); return }

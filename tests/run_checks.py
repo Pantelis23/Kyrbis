@@ -1386,11 +1386,11 @@ def export_names(a):
     check("case: 100 names in other letter cases are all taken", (r[1:3], files()), (["run 3 exit 1", FULL], full))
     many = {**{f"other{n:03}.txt": b"o" for n in range(300)}, **{f"{'MYAPP' if n % 2 else 'myapp'}{f' ({n})' if n else ''}.apk": b"%d" % n for n in range(5)}}
     setup(a, many)
-    r = export(a, 1, "dirbuf=200")
-    check("case: a folder read in many parts", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (5).apk"], {**many, "MyApp (5).apk": built()}))
+    r = export(a, 1, "dirbuf=200", after=("dirs",))
+    check("case: a folder read in many parts, and closed", (r[1], saved(r), r[-1], files()), ("run 2 exit 0", [SAVED + "MyApp (5).apk"], "dirs 0", {**many, "MyApp (5).apk": built()}))
     setup(a, {"MyApp (1).apk": b"1"})
-    r = export(a, 1, "badlist")
-    check("case: the folder cannot be read to its end: nothing is saved, nothing left", (r[1:3], files()), (["run 3 exit 1", "error: the APK was built, but it could not be copied to Downloads/Kyrbis"], {"MyApp (1).apk": b"1"}))
+    r = export(a, 1, "badlist", after=("dirs",))
+    check("case: the folder cannot be read to its end: nothing is saved, nothing left, the folder closed", (r[1:3], r[-1], files()), (["run 3 exit 1", "error: the APK was built, but it could not be copied to Downloads/Kyrbis"], "dirs 0", {"MyApp (1).apk": b"1"}))
     if os.getuid() != 0:
         setup(a, {"myapp.apk": b"decoy"})
         os.chmod(a.out, 0o300)
