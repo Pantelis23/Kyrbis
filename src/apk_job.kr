@@ -145,17 +145,52 @@ fn apk_write_cli_wrapper(u64 out_path, u64 app_lbl) -> u64 {
     return rc
 }
 
+// Candidate n of a name in out (no folder): <base><ext> for 0, <base> (n)<ext> for 1..99; its length
+fn apk_export_cand(u64 out, u64 name, u64 bl, u64 ext, u64 n) -> u64 {
+    ic_memcpy(out, name, bl)
+    u64 cp = bl
+    if n != 0 {
+        cp = ic_strcat(out, cp, " (", 512)
+        if n >= 10 { store8(out + cp, 48 + n / 10); cp = cp + 1 }
+        store8(out + cp, 48 + n % 10)
+        cp = ic_strcat(out, cp + 1, ")", 512)
+    }
+    return ic_strcat(out, cp, ext, 512)
+}
+
+// 1 = a and b are the same text, ignoring the case of A-Z
+fn apk_same_caseless(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while 1 == 1 {
+        u64 x = load8(a + i)
+        u64 y = load8(b + i)
+        if x >= 65 && x <= 90 { x = x + 32 }
+        if y >= 65 && y <= 90 { y = y + 32 }
+        if x != y { return 0 }
+        if x == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
 // The copy into Downloads/Kyrbis before Android 10, and after MediaStore failed. It never replaces a file: the APK is written
 // beside <dir>/<name>, and then renamed to the first of <name>, <base> (1)<ext> ... <base> (99)<ext> that it could make
 // as a new empty file (<base><ext> is <name>; <ext> is ".apk" or nothing). Nothing else in Kyrbis takes such a name
 // meanwhile. link() would do it in one step, but FUSE /sdcard on Android 5 and sdcardfs have no hard links.
 // A crash between the two leaves that empty file and the .kyrbis-tmp; the next export takes the next free name, so
 // nothing of the user's is lost, but the empty file may be <name> itself, where the user sees it.
+// /sdcard ignores the letter case of names, and an exclusive open does not always know it: on Android 5.1's FUSE
+// (Lenovo A6020) O_EXCL on ABC.txt with abc.txt there gave an fd of abc.txt, where the exact name gave EEXIST; take
+// sdcardfs (8-9) to be the same. So the folder is listed first, and every name that equals a candidate, ignoring the
+// case of A-Z, takes it. Only ASCII: Android 11+ folds more (the Kelvin sign is a K), but these names are ASCII. A file
+// made in another case between the listing and the open is still not replaced: the open lands on it, it is not empty,
+// and the name counts as taken; an EMPTY one made in that moment can be lost, which loses nothing. The tmp file's own
+// O_TRUNC open can land on another case of <name>.kyrbis-tmp the same way; that suffix is Kyrbis's own.
 // On Android 10+ this runs only when MediaStore failed, for example after 32 numbered copies of a name, when it throws.
 // Android 10 then refuses the folder (EACCES); 11+ lets the folder through its FUSE filesystem, where an exclusive open
 // over another app's file that this app cannot see may fail with EPERM or EACCES: the export fails, nothing is replaced.
-// 1 = saved, as the name in out_name; 2 = all 100 names are taken; 0 = failed, or a name does not fit: then nothing
-// is written. out_name is "" unless it is 1.
+// 1 = saved, as the name in out_name; 2 = all 100 names are taken; 0 = failed, the folder cannot be listed to its end,
+// or a name does not fit: then nothing is written. out_name is "" unless it is 1.
 fn apk_export_file(u64 dir, u64 name, u64 buf, u64 len, u64 out_name, u64 out_cap) -> u64 {
     if out_cap == 0 { return 0 }
     store8(out_name, 0)
@@ -169,6 +204,7 @@ fn apk_export_file(u64 dir, u64 name, u64 buf, u64 len, u64 out_name, u64 out_ca
     if nl == 0 || dl + 1 + bl + 5 + el + 11 + 1 > 512 || bl + 5 + el + 1 > out_cap { return 0 }
     u8[512] tmp
     u8[512] cand
+    u8[100] taken
     u64 dp = ic_strcat(cand, ic_strcpy(cand, dir, 512), "/", 512)
     ic_strcat(tmp, ic_strcat(tmp, ic_strcpy(tmp, cand, 512), name, 512), ".kyrbis-tmp", 512)
     i64 fd = open(tmp, 0x80241, 0x1A4)                     // O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0644
@@ -176,23 +212,38 @@ fn apk_export_file(u64 dir, u64 name, u64 buf, u64 len, u64 out_name, u64 out_ca
     u64 ok = apk_write_all(fd, buf, len)
     if fsync(fd) != 0 { ok = 0 }
     if close(fd) != 0 { ok = 0 }
+    u64 n = 0
+    while n < 100 { store8(taken + n, 0); n = n + 1 }
+    u64 dh = 0
+    if ok != 0 { dh = opendir(dir) }
+    if dh == 0 { ok = 0 }
+    while dh != 0 {
+        store32(__errno(), 0)
+        u64 ent = readdir(dh)
+        if ent == 0 { if load32(__errno()) != 0 { ok = 0 } break }
+        n = 0
+        while n < 100 {
+            apk_export_cand(cand + dp, name, bl, ext, n)
+            if apk_same_caseless(ent + 19, cand + dp) != 0 { store8(taken + n, 1) }
+            n = n + 1
+        }
+    }
+    if dh != 0 { closedir(dh) }
     u64 rc = 0
     if ok != 0 {
         rc = 2
-        u64 n = 0
+        n = 0
         while n < 100 {
-            u64 cp = dp
-            if n == 0 { cp = ic_strcat(cand, cp, name, 512) }
-            else {
-                ic_memcpy(cand + cp, name, bl)
-                cp = ic_strcat(cand, cp + bl, " (", 512)
-                if n >= 10 { store8(cand + cp, 48 + n / 10); cp = cp + 1 }
-                store8(cand + cp, 48 + n % 10)
-                cp = ic_strcat(cand, cp + 1, ")", 512)
-                cp = ic_strcat(cand, cp, ext, 512)
-            }
+            if load8(taken + n) != 0 { n = n + 1; continue }
+            apk_export_cand(cand + dp, name, bl, ext, n)
             i64 cfd = open(cand, 0x800C1, 0x1A4)            // O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC: the name is ours, or taken
             if cfd >= 0 {
+                u8[256] st
+                if fstat(cfd, st) != 0 || load64(st + 48) != 0 {   // st_size: it landed on a file that is there
+                    close(cfd)
+                    n = n + 1
+                    continue
+                }
                 rc = 0
                 if close(cfd) == 0 && rename(tmp, cand) == 0 { rc = 1 }
                 else { unlink(cand) }                      // our empty file

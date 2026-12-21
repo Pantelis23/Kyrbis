@@ -65,6 +65,7 @@ extern fn unlink(u64 path) -> i32
 extern fn rmdir(u64 path) -> i32
 extern fn access(u64 path, i64 mode) -> i32
 extern fn lstat(u64 path, u64 st) -> i32
+extern fn fstat(i64 fd, u64 st) -> i32
 extern fn fsync(i64 fd) -> i32
 extern fn __errno() -> u64
 extern fn pipe(u64 fds) -> i32

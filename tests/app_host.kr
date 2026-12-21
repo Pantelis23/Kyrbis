@@ -18,6 +18,9 @@
 //   log              from now on print what is done to files: @open, @write, @fsync, @mkdir, @rename, @unlink, and @krc
 //   crash=<n>        the process ends instead of doing the n-th of these from now on (exit code 77); krc's own do not count.
 //                    They are the calls that log prints, and close() of a file opened for writing or with O_CREAT
+//   race             just before the next exclusive open, a file with 4 bytes appears at that name, and the open lands
+//                    on it, as on Android 5.1's FUSE when another letter case of the name is there
+//   dirbuf=<n>       readdir reads at most n bytes of entries at a time
 //   noname           the export does not say which name it got, as when MediaStore's cannot be read
 //   fail=<n>[,errno] the n-th of them fails instead, with that errno (EIO when none); the others go on
 //   failed           print "failed 1" if a fail=<n> point was reached
@@ -41,6 +44,8 @@ static u64[1] err
 static u64 g_running = 1
 static u64 noexport = 0
 static u64 noname = 0
+static u64 race = 0
+static u64 dirbuf = 32768
 static u64 intruder = 0
 static u64 badlist = 0
 static u64 noclip = 0
@@ -85,6 +90,13 @@ fn mprotect(u64 a, u64 n, i64 p) -> i64 { return sc(226, a, n, p, 0, 0, 0) }
 fn _exit(i64 c) { sc(94, c, 0, 0, 0, 0, 0) }
 fn open(u64 p, u64 fl, u64 m) -> i32 {
     if (fl & 0x40) != 0 { if may() != 0 { return 0 - 1 } }
+    if race != 0 && (fl & 0x80) != 0 {
+        race = 0
+        i64 rfd = sc(56, 0 - 100, p, 0x241, 0x1A4, 0, 0)
+        sc(64, rfd, "user", 4, 0, 0, 0)
+        sc(57, rfd, 0, 0, 0, 0, 0)
+        fl = fl - 0x80
+    }
     i64 fd = sc(56, 0 - 100, p, fl, m, 0, 0)
     if (fl & 0x40) != 0 { did(fd, "open", p, 0) }
     if fd >= 0 && fd < 64 {
@@ -120,6 +132,7 @@ fn unlink(u64 p) -> i32 { if may() != 0 { return 0 - 1 } return did(sc(35, 0 - 1
 fn rmdir(u64 p) -> i32 { return sc(35, 0 - 100, p, 0x200, 0, 0, 0) }
 fn rename(u64 a, u64 b) -> i32 { if may() != 0 { return 0 - 1 } return did(sc(38, 0 - 100, a, 0 - 100, b, 0, 0), "rename", a, b) }
 fn access(u64 p, i64 m) -> i32 { return sc(48, 0 - 100, p, m, 0, 0, 0) }
+fn fstat(i64 fd, u64 st) -> i32 { return sc(80, fd, st, 0, 0, 0, 0) }
 fn lstat(u64 p, u64 st) -> i32 { return sc(79, 0 - 100, p, st, 0x100, 0, 0) }
 fn pipe(u64 fds) -> i32 { return sc(59, fds, 0, 0, 0, 0, 0) }
 fn fork() -> i32 {
@@ -159,7 +172,7 @@ fn opendir(u64 path) -> u64 {
 }
 fn readdir(u64 d) -> u64 {
     if load64(d + 8) >= load64(d + 16) {
-        i64 n = sc(61, load64(d), d + 24, 32768, 0, 0, 0)
+        i64 n = sc(61, load64(d), d + 24, dirbuf, 0, 0, 0)
         if badlist != 0 && n == 0 { store64(err, 5); return 0 }
         if n <= 0 { return 0 }
         store64(d + 8, 0); store64(d + 16, n)
@@ -269,6 +282,8 @@ fn step(u64 s) {
     if ic_streq(s, "badlist") != 0 { badlist = 1; return }
     if ic_streq(s, "noexport") != 0 { noexport = 1; return }
     if ic_streq(s, "noname") != 0 { noname = 1; return }
+    if ic_streq(s, "race") != 0 { race = 1; return }
+    v = arg(s, "dirbuf", rest); if v != 0 { dirbuf = num(v); return }
     if ic_streq(s, "noclip") != 0 { noclip = 1; return }
     if ic_streq(s, "intruder") != 0 { intruder = 1; return }
     if ic_streq(s, "clipbuf") != 0 { println(f"clip {g_clip_len} {load8(g_clip_buf)}"); return }

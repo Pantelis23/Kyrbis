@@ -1140,9 +1140,9 @@ def shells(tmp):
     for name, line in PINNED:
         check(f"shells: {name}: {line[:60]}", re.sub(r"//.*", "", open(os.path.join(ROOT, "src", name)).read()).count(line), 1)
     copy = re.sub(r"//.*", "", open(os.path.join(ROOT, "src/apk_job.kr")).read()).split("fn apk_export_file(")[1].split("\n}\n")[0]
-    check("shells: the copy to Downloads renames only to a name that it made, empty, itself",
+    check("shells: the copy to Downloads renames only to a name that it made, empty, itself, and leaves a file that is not empty",
           ([f for f in os.listdir(os.path.join(ROOT, "src")) if "rename(tmp, dst)" in open(os.path.join(ROOT, "src", f)).read()], re.findall(r"\brename\([^)]*\)", copy),
-           re.search(r"i64 cfd = open\(cand, 0x800C1, 0x1A4\)\s+if cfd >= 0 \{\s+rc = 0\s+if close\(cfd\) == 0 && rename\(tmp, cand\) == 0", copy) is not None),
+           re.search(r"i64 cfd = open\(cand, 0x800C1, 0x1A4\)\s+if cfd >= 0 \{\s+u8\[256\] st\s+if fstat\(cfd, st\) != 0 \|\| load64\(st \+ 48\) != 0 \{\s+close\(cfd\)\s+n = n \+ 1\s+continue\s+\}\s+rc = 0\s+if close\(cfd\) == 0 && rename\(tmp, cand\) == 0", copy) is not None),
           ([], ["rename(tmp, cand)"], True))
     # A file that appears after the folder was listed: a fresh file is made in a way that fails then
     save = open(os.path.join(ROOT, "src/project.kr")).read().split("fn ide_host_save(")[1].split("\n}\n")[0]
@@ -1372,6 +1372,35 @@ def export_names(a):
     setup(a, full)
     r = export(a, 1)
     check("names: (99) is the last one", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (99).apk"], {**full, "MyApp (99).apk": built()}))
+    # Another letter case of a name is the same file on Android's FUSE (5.1: O_EXCL even opens it): such names are taken
+    setup(a, {"myapp.apk": b"decoy"})
+    r = export(a, 1)
+    check("case: myapp.apk takes MyApp.apk", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (1).apk"], {"myapp.apk": b"decoy", "MyApp (1).apk": built()}))
+    there = {"MYAPP (1).APK": b"1", "MyApp.apk": b"0", "MyApp (01).apk": b"01", "myapp (3).apk ": b"x", "MyApp (2)apk": b"y"}
+    setup(a, there)
+    r = export(a, 1)
+    check("case: the candidates themselves, not a number in a name", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (2).apk"], {**there, "MyApp (2).apk": built()}))
+    full = {"myapp.apk": b"0", **{f"{'MYAPP' if n % 2 else 'myApp'} ({n}).{'APK' if n % 3 else 'apk'}": b"%d" % n for n in range(1, 100)}}
+    setup(a, full)
+    r = export(a, 1)
+    check("case: 100 names in other letter cases are all taken", (r[1:3], files()), (["run 3 exit 1", FULL], full))
+    many = {**{f"other{n:03}.txt": b"o" for n in range(300)}, **{f"{'MYAPP' if n % 2 else 'myapp'}{f' ({n})' if n else ''}.apk": b"%d" % n for n in range(5)}}
+    setup(a, many)
+    r = export(a, 1, "dirbuf=200")
+    check("case: a folder read in many parts", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (5).apk"], {**many, "MyApp (5).apk": built()}))
+    setup(a, {"MyApp (1).apk": b"1"})
+    r = export(a, 1, "badlist")
+    check("case: the folder cannot be read to its end: nothing is saved, nothing left", (r[1:3], files()), (["run 3 exit 1", "error: the APK was built, but it could not be copied to Downloads/Kyrbis"], {"MyApp (1).apk": b"1"}))
+    if os.getuid() != 0:
+        setup(a, {"myapp.apk": b"decoy"})
+        os.chmod(a.out, 0o300)
+        r = export(a, 1)
+        os.chmod(a.out, 0o700)
+        check("case: a folder that cannot be listed", (r[1:3], files()), (["run 3 exit 1", "error: the APK was built, but it could not be copied to Downloads/Kyrbis"], {"myapp.apk": b"decoy"}))
+    setup(a, {})
+    r = export(a, 1, "race")
+    check("case: the exclusive open lands on a file that is not empty: kept, and the next name", (r[1], saved(r), files()), ("run 2 exit 0", [SAVED + "MyApp (1).apk"], {"MyApp.apk": b"user", "MyApp (1).apk": built()}))
+
     setup(a, {"MyApp.apk": b"mine"})
     r = export(a, 4, "noname")
     check("names: the name that it got is not known", (r[1], saved(r), sorted(files())), ("run 2 exit 0", [SAVED + "MyApp.apk (or a numbered copy, if that name was taken)"], ["MyApp (1).apk", "MyApp.apk"]))
@@ -1425,7 +1454,7 @@ def export_names(a):
         bad = [(m, r[1:3], sorted(after)) for m, r, after, apk in rows if not ok(r, after, apk)]
         check(f"names: each of {len(rows)} changes fails, {name}: an error and nothing changed or left, or the export as without it", (bad, n < 200), ([], True))
         copy = [(m, l) for m, r, after, apk in rows for l in r if l.startswith("error: the APK was built")]
-        check(f"names: each change of the copy itself fails, {name}", [l for m, l in copy], ["error: the APK was built, but it could not be copied to Downloads/Kyrbis"] * (8 if there else 7))
+        check(f"names: each change of the copy itself fails, {name}", [l for m, l in copy], ["error: the APK was built, but it could not be copied to Downloads/Kyrbis"] * 7)
         if not there and len(copy) == 7: excl = copy[4][0]                       # the tmp file's open, write, fsync, close; then the name's
     # EEXIST there, as when another app made that file meanwhile: the next name
     setup(a, {})
@@ -1468,6 +1497,10 @@ def export_names(a):
     check("names: the rename fails: no name, and nothing left", (efail(7), os.listdir(e)), (["exported 0 ", "failed 1"], []))
     check("names: the open of the name fails: no name, and nothing left", (efail(5), os.listdir(e)), (["exported 0 ", "failed 1"], []))
     check("names: 7 points, and without a failure, the name", (efail(8), os.listdir(e)), (["exported 1 data", "failed 0"], ["data"]))
+    # 1-4 the tmp file, 5 the open that lands on the file that appeared, 6 its close, 7 the next name's open, 8 its close, 9 rename
+    os.remove(os.path.join(e, "data"))
+    check("case: the rename to the next name fails: the file that the open landed on is not removed",
+          (a.go("race", "fail=9", f"exportfile=20={e}=data", "failed"), {n: open(os.path.join(e, n)).read() for n in os.listdir(e)}), (["exported 0 ", "failed 1"], {"data": "user"}))
     a.reset()
 
 
