@@ -1545,7 +1545,7 @@ def making(tmp):
     for d in ("src", "tools", "assets"): shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d))
     shutil.copy(os.path.join(ROOT, "Makefile"), tree)
     env = dict(os.environ, HOME=top, XDG_CONFIG_HOME=top, LOG=os.path.join(top, "log"), V="2.13.0", NOAPK="")
-    for n in ("KYRBIS_APK_KEY", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "CI"): env.pop(n, None)
+    for n in ("KYRBIS_APK_KEY", "KRC_STD", "KERNRIFT_DIR", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "CI"): env.pop(n, None)   # make check passes them on, maybe relative to another folder
     own = os.path.join(top, "own.key")
     subprocess.run([KRC, "--apk-keygen=" + own], capture_output=True, env=env)
 
